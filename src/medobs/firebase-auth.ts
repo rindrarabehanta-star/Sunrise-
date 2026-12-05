@@ -1,0 +1,672 @@
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import {
+  EmailAuthProvider,
+  createUserWithEmailAndPassword,
+  getAuth,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword,
+  type Auth,
+  type Unsubscribe,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDocs,
+  getFirestore,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+  type Firestore,
+} from 'firebase/firestore';
+import type { AccountProfile, GroupRecord, PatientRecord } from './types';
+import {
+  $,
+  $input,
+  STORAGE_KEYS,
+  safeJsonParse,
+  setHidden,
+  setText,
+  setValue,
+  showToast,
+} from './utils';
+
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyDIFxrQMQyx6sB9vvNPe1sTZeS1DMdbXvY',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'pulse-77283.firebaseapp.com',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'pulse-77283',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'pulse-77283.firebasestorage.app',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '5062047853',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:5062047853:web:1f2a8887f9fbf14619e764',
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || 'G-44W7SKHX93',
+};
+
+let app: FirebaseApp | null = null;
+let auth: Auth | null = null;
+let db: Firestore | null = null;
+
+try {
+  app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+} catch (e) {
+  console.warn('Mode local de secours activé :', e);
+}
+
+export interface AuthCallbacks {
+  onPatientsMerged: (patients: PatientRecord[]) => void;
+  onGroupsUpdated: (groups: GroupRecord[]) => void;
+  onAuthReady: (user: User | null) => void;
+  onSwitchView: (view: 'rooms' | 'list' | 'form') => void;
+  getExportSnapshot: () => {
+    patients: PatientRecord[];
+    groups: GroupRecord[];
+    roomsCatalog: unknown[];
+  };
+}
+
+let callbacks: AuthCallbacks | null = null;
+let unsubscribeOwn: Unsubscribe | null = null;
+let unsubscribeShared: Unsubscribe | null = null;
+let unsubscribeGroups: Unsubscribe | null = null;
+let offlineMode = false;
+
+let accountProfile: AccountProfile = safeJsonParse<AccountProfile>(
+  localStorage.getItem(STORAGE_KEYS.accountProfile),
+  { displayName: '', matricule: '', backupEmail: '', mode: 'local' }
+);
+
+export function normalizeMatricule(raw: string): string {
+  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+export function getAccountProfile(): AccountProfile {
+  return accountProfile;
+}
+
+export function isOfflineMode(): boolean {
+  return offlineMode || !db || !auth?.currentUser;
+}
+
+export function getOrCreateDeviceId(): string {
+  let devId = localStorage.getItem(STORAGE_KEYS.deviceId);
+  if (!devId) {
+    devId = 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    localStorage.setItem(STORAGE_KEYS.deviceId, devId);
+  }
+  return devId;
+}
+
+export function getCurrentAuthorLabel(): string {
+  const mat = normalizeMatricule(accountProfile?.matricule || '');
+  const name = (accountProfile?.displayName || '').trim();
+  const email = auth?.currentUser?.email || '';
+  if (name && mat) return `${name} (${mat})`;
+  if (mat) return mat;
+  if (name) return name;
+  if (email) return email;
+  return 'Utilisateur local';
+}
+
+export function getActiveUserId(): string {
+  return auth?.currentUser?.uid || 'local_user';
+}
+
+export function buildAuthEmailFromInput(matriculeRaw: string, backupEmailRaw: string): string {
+  const cleanEmail = String(backupEmailRaw || '').trim().toLowerCase();
+  if (cleanEmail && cleanEmail.includes('@') && !cleanEmail.endsWith('@medobs.local')) {
+    return cleanEmail;
+  }
+  const mat = normalizeMatricule(matriculeRaw);
+  if (!mat) return cleanEmail;
+  const slug = mat.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return `${slug || 'user'}@medobs.local`;
+}
+
+export function updateAccountHeaderUI(user: User | null = null): void {
+  const activeUser = user || auth?.currentUser || null;
+  const savedName = accountProfile?.displayName || '';
+  const savedMat = normalizeMatricule(accountProfile?.matricule || '');
+
+  if (activeUser && !offlineMode) {
+    setText('header-account-label', savedMat || savedName || activeUser.email || 'Compte');
+    setText('sync-status', 'Cloud actif');
+  } else {
+    setText('header-account-label', savedMat || savedName || 'Mode Local');
+    setText('sync-status', 'Mode Local');
+  }
+}
+
+export function openAccountModal(): void {
+  const activeUser = auth?.currentUser || null;
+  const savedName = accountProfile?.displayName || '';
+  const savedMat = normalizeMatricule(accountProfile?.matricule || '');
+  const savedBackupEmail = accountProfile?.backupEmail || '';
+  const devId = getOrCreateDeviceId();
+
+  if (activeUser && !offlineMode) {
+    const realEmail =
+      savedBackupEmail ||
+      (activeUser.email && !activeUser.email.endsWith('@medobs.local') ? activeUser.email : 'Compte par matricule');
+    setText('account-current-email', `${savedName ? savedName + ' · ' : ''}${realEmail}`);
+    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'}`);
+    setText('account-current-uid', `UID : ${activeUser.uid} · Appareil : ${devId}`);
+  } else {
+    setText('account-current-email', `${savedName || 'Utilisateur local'} (Mode Local / Hors-ligne)`);
+    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'}`);
+    setText('account-current-uid', `UID : local_user · Appareil : ${devId}`);
+  }
+
+  setValue('account-display-name', savedName);
+  setValue('account-recovery-email', savedBackupEmail);
+  setValue('account-current-password', '');
+  setValue('account-new-password', '');
+
+  setHidden('account-modal', false);
+}
+
+export function closeAccountModal(): void {
+  setHidden('account-modal', true);
+}
+
+export function switchToLoginScreen(): void {
+  closeAccountModal();
+  setHidden('app-container', true);
+  setHidden('auth-screen', false);
+}
+
+function saveProfileLocal(partial: Partial<AccountProfile>): void {
+  accountProfile = {
+    ...accountProfile,
+    ...partial,
+  };
+  localStorage.setItem(STORAGE_KEYS.accountProfile, JSON.stringify(accountProfile));
+}
+
+export async function handleUpdateDisplayName(): Promise<void> {
+  const nameVal = ($input('account-display-name')?.value || '').trim();
+  if (!nameVal) {
+    showToast('Saisissez un nom ou identifiant clinique');
+    return;
+  }
+  saveProfileLocal({ displayName: nameVal });
+  updateAccountHeaderUI();
+  openAccountModal();
+  if (auth?.currentUser && !offlineMode) {
+    await syncUserProfile(auth.currentUser, { forceDevice: true });
+  }
+  showToast('Nom clinique enregistré');
+}
+
+export async function handleUpdateRecoveryEmail(): Promise<void> {
+  const emailVal = ($input('account-recovery-email')?.value || '').trim().toLowerCase();
+  if (!emailVal || !emailVal.includes('@')) {
+    showToast('Saisissez une adresse e-mail valide');
+    return;
+  }
+  saveProfileLocal({ backupEmail: emailVal });
+  openAccountModal();
+  if (auth?.currentUser && !offlineMode) {
+    await syncUserProfile(auth.currentUser, { forceDevice: true });
+  }
+  showToast('E-mail de secours enregistré');
+}
+
+export async function handleSendResetForCurrentUser(): Promise<void> {
+  const savedBackup = (accountProfile?.backupEmail || '').trim();
+  const userEmail =
+    auth?.currentUser?.email && !auth.currentUser.email.endsWith('@medobs.local')
+      ? auth.currentUser.email
+      : '';
+  const email = savedBackup || userEmail;
+
+  if (!email) {
+    showToast("Renseignez d'abord un e-mail de secours");
+    return;
+  }
+  if (!auth) {
+    showToast('Service de réinitialisation indisponible hors-ligne');
+    return;
+  }
+
+  try {
+    await sendPasswordResetEmail(auth, email);
+    showToast(`Lien de réinitialisation envoyé à ${email}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Erreur envoi e-mail : ${msg}`);
+  }
+}
+
+export async function handleChangePassword(): Promise<void> {
+  const currentPwd = $input('account-current-password')?.value || '';
+  const newPwd = $input('account-new-password')?.value || '';
+  const user = auth?.currentUser;
+
+  if (!user || !user.email) {
+    showToast('Connectez-vous à un compte Firebase pour changer le mot de passe');
+    return;
+  }
+  if (!currentPwd || newPwd.length < 6) {
+    showToast('Mot de passe actuel requis et nouveau mot de passe (min. 6 caractères)');
+    return;
+  }
+
+  try {
+    const credential = EmailAuthProvider.credential(user.email, currentPwd);
+    await reauthenticateWithCredential(user, credential);
+    await updatePassword(user, newPwd);
+    setValue('account-current-password', '');
+    setValue('account-new-password', '');
+    showToast('Mot de passe mis à jour avec succès');
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      showToast('Mot de passe actuel incorrect');
+    } else {
+      showToast('Impossible de modifier le mot de passe');
+    }
+  }
+}
+
+export function exportLocalBackupJSON(): void {
+  const snapshot = callbacks?.getExportSnapshot() || { patients: [], groups: [], roomsCatalog: [] };
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    accountProfile,
+    deviceId: getOrCreateDeviceId(),
+    ...snapshot,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `medobs_sauvegarde_${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast('Sauvegarde JSON téléchargée');
+}
+
+async function checkMatriculeUniqueness(matricule: string): Promise<boolean> {
+  if (!db || !matricule) return true;
+  try {
+    const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matricule)));
+    return snap.empty;
+  } catch {
+    return true;
+  }
+}
+
+async function validateOrClaimSingleDevice(
+  user: User,
+  forceDevice = false
+): Promise<{ ok: boolean; devId?: string; reason?: string }> {
+  const devId = getOrCreateDeviceId();
+  const localLockKey = `medobs_active_device_${user.uid}`;
+  const localLockedDev = localStorage.getItem(localLockKey);
+
+  if (!db) {
+    if (localLockedDev && localLockedDev !== devId && !forceDevice) {
+      return {
+        ok: false,
+        reason: `Ce compte est déjà actif sur un autre appareil. Cochez "Transférer la session sur cet appareil" pour basculer.`,
+      };
+    }
+    localStorage.setItem(localLockKey, devId);
+    return { ok: true, devId };
+  }
+
+  try {
+    const snap = await getDocs(query(collection(db, 'users'), where('uid', '==', user.uid)));
+    const existingDoc = snap.docs[0]?.data() as Record<string, unknown> | undefined;
+    const remoteDev = typeof existingDoc?.activeDeviceId === 'string' ? existingDoc.activeDeviceId : '';
+    const lastSeenStr = typeof existingDoc?.lastDevicePingAt === 'string' ? existingDoc.lastDevicePingAt : '';
+    const lastSeen = lastSeenStr ? new Date(lastSeenStr).getTime() : 0;
+    const isRecent = lastSeen > 0 && Date.now() - lastSeen < 15 * 60 * 1000;
+
+    if (remoteDev && remoteDev !== devId && isRecent && !forceDevice) {
+      return {
+        ok: false,
+        reason:
+          "Compte déjà actif sur un autre appareil. Cochez 'Transférer la session sur cet appareil' pour prendre la main ici.",
+      };
+    }
+    localStorage.setItem(localLockKey, devId);
+    return { ok: true, devId };
+  } catch {
+    if (localLockedDev && localLockedDev !== devId && !forceDevice) {
+      return {
+        ok: false,
+        reason:
+          "Ce compte est déjà lié à un autre appareil. Cochez 'Transférer la session sur cet appareil' pour basculer.",
+      };
+    }
+    localStorage.setItem(localLockKey, devId);
+    return { ok: true, devId };
+  }
+}
+
+export async function syncUserProfile(user: User, opts: { forceDevice?: boolean } = {}): Promise<void> {
+  if (!db || !user) return;
+  try {
+    const devId = getOrCreateDeviceId();
+    const savedMat = normalizeMatricule(accountProfile?.matricule || '');
+    const savedBackupEmail = (accountProfile?.backupEmail || '').trim().toLowerCase();
+    const displayName =
+      accountProfile?.displayName || savedMat || user.email?.split('@')[0] || '';
+    const payload = {
+      uid: user.uid,
+      email: (user.email || '').toLowerCase(),
+      backupEmail:
+        savedBackupEmail ||
+        (user.email && !user.email.endsWith('@medobs.local') ? user.email.toLowerCase() : ''),
+      matricule: savedMat,
+      displayName,
+      activeDeviceId: devId,
+      lastDevicePingAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await setDoc(doc(db, 'users', user.uid), payload, { merge: true });
+    if (opts.forceDevice) {
+      localStorage.setItem(`medobs_active_device_${user.uid}`, devId);
+    }
+  } catch {
+    // Non-blocking
+  }
+}
+
+function detachListeners(): void {
+  [unsubscribeOwn, unsubscribeShared, unsubscribeGroups].forEach((u) => {
+    if (typeof u === 'function') u();
+  });
+  unsubscribeOwn = null;
+  unsubscribeShared = null;
+  unsubscribeGroups = null;
+}
+
+function startCloudListeners(user: User): void {
+  if (!db) return;
+  detachListeners();
+
+  let ownDocs: PatientRecord[] = [];
+  let sharedDocs: PatientRecord[] = [];
+
+  const recompute = () => {
+    const byId = new Map<string, PatientRecord>();
+    [...ownDocs, ...sharedDocs].forEach((item) => {
+      if (item?.id) byId.set(item.id, item);
+    });
+    const merged = Array.from(byId.values());
+    callbacks?.onPatientsMerged(merged);
+  };
+
+  const qOwn = query(collection(db, 'patients_medobs'), where('ownerId', '==', user.uid));
+  unsubscribeOwn = onSnapshot(
+    qOwn,
+    (snapshot) => {
+      ownDocs = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Omit<PatientRecord, 'id'>) }));
+      recompute();
+    },
+    () => {}
+  );
+
+  const qShared = query(collection(db, 'patients_medobs'), where('memberIds', 'array-contains', user.uid));
+  unsubscribeShared = onSnapshot(
+    qShared,
+    (snapshot) => {
+      sharedDocs = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Omit<PatientRecord, 'id'>) }));
+      recompute();
+    },
+    () => {}
+  );
+
+  const qGroups = query(collection(db, 'groups'), where('members', 'array-contains', user.uid));
+  unsubscribeGroups = onSnapshot(
+    qGroups,
+    (snapshot) => {
+      const gList = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Omit<GroupRecord, 'id'>) }));
+      callbacks?.onGroupsUpdated(gList);
+    },
+    () => {}
+  );
+}
+
+export function initFirebaseAuth(cb: AuthCallbacks): void {
+  callbacks = cb;
+  updateAccountHeaderUI(auth?.currentUser || null);
+
+  if (!auth) return;
+
+  onAuthStateChanged(auth, async (user) => {
+    if (user) {
+      offlineMode = false;
+      updateAccountHeaderUI(user);
+      const authScr = $('auth-screen');
+      if (authScr && !authScr.classList.contains('hidden')) {
+        setHidden('auth-screen', true);
+        setHidden('app-container', false);
+        callbacks?.onSwitchView('rooms');
+      }
+      await syncUserProfile(user);
+      startCloudListeners(user);
+      callbacks?.onAuthReady(user);
+    } else {
+      detachListeners();
+      updateAccountHeaderUI(null);
+      callbacks?.onAuthReady(null);
+    }
+  });
+}
+
+function setAuthFeedback(errMsg = '', infoMsg = ''): void {
+  const errorEl = $('auth-error');
+  const infoEl = $('auth-info');
+  if (errorEl) {
+    errorEl.textContent = errMsg || '';
+    errorEl.classList.toggle('hidden', !errMsg);
+  }
+  if (infoEl) {
+    infoEl.textContent = infoMsg || '';
+    infoEl.classList.toggle('hidden', !infoMsg);
+  }
+}
+
+function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: string } {
+  const nameVal = ($input('auth-display-name')?.value || '').trim();
+  const matVal = normalizeMatricule($input('auth-matricule')?.value || '');
+  const emailVal = ($input('auth-email')?.value || '').trim().toLowerCase();
+
+  saveProfileLocal({
+    displayName: nameVal || accountProfile.displayName || '',
+    matricule: matVal || accountProfile.matricule || '',
+    backupEmail: emailVal || accountProfile.backupEmail || '',
+  });
+  return { nameVal, matVal, emailVal };
+}
+
+export function bypassAuth(): void {
+  captureAuthInputs();
+  offlineMode = true;
+  saveProfileLocal({ mode: 'local' });
+  getOrCreateDeviceId();
+  updateAccountHeaderUI(null);
+  setHidden('auth-screen', true);
+  setHidden('app-container', false);
+  callbacks?.onSwitchView('rooms');
+  callbacks?.onAuthReady(null);
+  showToast('Mode local / hors-ligne activé');
+}
+
+async function resolveLoginEmail(matVal: string, emailVal: string): Promise<string> {
+  if (matVal && db) {
+    try {
+      const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matVal)));
+      let foundEmail = '';
+      snap.forEach((d) => {
+        const data = d.data();
+        if (data?.email) foundEmail = String(data.email);
+        else if (data?.backupEmail) foundEmail = String(data.backupEmail);
+      });
+      if (foundEmail) return foundEmail;
+    } catch {
+      // Fallback to generated email
+    }
+  }
+  return buildAuthEmailFromInput(matVal, emailVal);
+}
+
+export async function handleLogin(): Promise<void> {
+  const { matVal, emailVal } = captureAuthInputs();
+  const password = $input('auth-password')?.value || '';
+  const forceDevice = Boolean(($input('auth-force-device') as HTMLInputElement | null)?.checked);
+  setAuthFeedback('', '');
+
+  if (!matVal && !emailVal) {
+    setAuthFeedback("Veuillez saisir votre numéro de matricule (ou votre e-mail de secours).");
+    return;
+  }
+  if (!password) {
+    setAuthFeedback('Veuillez saisir votre mot de passe.');
+    return;
+  }
+
+  try {
+    if (!auth) throw new Error('Firebase Auth indisponible');
+    const loginEmail = await resolveLoginEmail(matVal, emailVal);
+    const cred = await signInWithEmailAndPassword(auth, loginEmail, password);
+    const devCheck = await validateOrClaimSingleDevice(cred.user, forceDevice);
+    if (!devCheck.ok) {
+      await signOut(auth);
+      setAuthFeedback(devCheck.reason || 'Session déjà active sur un autre appareil.');
+      return;
+    }
+    offlineMode = false;
+    saveProfileLocal({ mode: 'cloud' });
+    await syncUserProfile(cred.user, { forceDevice: true });
+    updateAccountHeaderUI(cred.user);
+    setHidden('auth-screen', true);
+    setHidden('app-container', false);
+    callbacks?.onSwitchView('rooms');
+    showToast(`Connecté (${matVal || cred.user.email})`);
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    let msg = err instanceof Error ? err.message : 'Connexion impossible.';
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+      msg = 'Matricule / e-mail ou mot de passe incorrect.';
+    } else if (code === 'auth/invalid-email') {
+      msg = "Format d'identifiant ou d'e-mail invalide.";
+    } else if (code === 'auth/network-request-failed') {
+      msg = "Pas de réseau : vous pouvez utiliser le 'Mode local / hors-ligne'.";
+    }
+    setAuthFeedback(msg);
+  }
+}
+
+export async function handleSignUp(): Promise<void> {
+  const { matVal, emailVal } = captureAuthInputs();
+  const password = $input('auth-password')?.value || '';
+  setAuthFeedback('', '');
+
+  if (!matVal && !emailVal) {
+    setAuthFeedback('Saisissez un numéro de matricule (et/ou un e-mail de secours).');
+    return;
+  }
+  if (password.length < 6) {
+    setAuthFeedback('Le mot de passe doit contenir au moins 6 caractères.');
+    return;
+  }
+
+  try {
+    if (!auth) throw new Error('Firebase Auth indisponible');
+    if (matVal) {
+      const isUnique = await checkMatriculeUniqueness(matVal);
+      if (!isUnique) {
+        setAuthFeedback(`Le matricule ${matVal} est déjà utilisé par un autre compte.`);
+        return;
+      }
+    }
+    const authEmail = buildAuthEmailFromInput(matVal, emailVal);
+    const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
+    offlineMode = false;
+    saveProfileLocal({ mode: 'cloud' });
+    getOrCreateDeviceId();
+    await syncUserProfile(cred.user, { forceDevice: true });
+    updateAccountHeaderUI(cred.user);
+    setHidden('auth-screen', true);
+    setHidden('app-container', false);
+    callbacks?.onSwitchView('rooms');
+    showToast('Compte créé sur cet appareil !');
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    let msg = err instanceof Error ? err.message : 'Création de compte impossible.';
+    if (code === 'auth/email-already-in-use') {
+      msg = "Ce matricule ou cet e-mail est déjà utilisé. Cliquez sur 'Se connecter'.";
+    } else if (code === 'auth/invalid-email') {
+      msg = 'Adresse e-mail de secours invalide.';
+    } else if (code === 'auth/network-request-failed') {
+      msg = "Pas de réseau : utilisez le 'Mode local / hors-ligne'.";
+    }
+    setAuthFeedback(msg);
+  }
+}
+
+export async function handlePasswordReset(): Promise<void> {
+  const { matVal, emailVal } = captureAuthInputs();
+  setAuthFeedback('', '');
+  let targetEmail = emailVal;
+
+  if (!targetEmail && matVal && db) {
+    try {
+      const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matVal)));
+      snap.forEach((d) => {
+        const data = d.data();
+        if (data?.backupEmail) targetEmail = String(data.backupEmail);
+        else if (data?.email && !String(data.email).endsWith('@medobs.local')) {
+          targetEmail = String(data.email);
+        }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!targetEmail || targetEmail.endsWith('@medobs.local')) {
+    setAuthFeedback("Saisissez votre adresse e-mail de secours pour recevoir le lien de réinitialisation.");
+    return;
+  }
+
+  try {
+    if (!auth) throw new Error('Firebase Auth indisponible');
+    await sendPasswordResetEmail(auth, targetEmail);
+    setAuthFeedback('', `E-mail de réinitialisation envoyé à ${targetEmail}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Impossible d'envoyer l'e-mail de réinitialisation.";
+    setAuthFeedback(msg);
+  }
+}
+
+export async function handleLogout(): Promise<void> {
+  detachListeners();
+  const uid = auth?.currentUser?.uid;
+  if (uid) localStorage.removeItem(`medobs_active_device_${uid}`);
+  if (auth) {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+  }
+  offlineMode = false;
+  closeAccountModal();
+  setHidden('app-container', true);
+  setHidden('auth-screen', false);
+}
+
+export { app, auth, db };

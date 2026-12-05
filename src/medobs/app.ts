@@ -1,0 +1,1573 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  query,
+  setDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  db,
+  getAccountProfile,
+  getActiveUserId,
+  getCurrentAuthorLabel,
+  initFirebaseAuth,
+  isOfflineMode,
+  syncUserProfile,
+} from './firebase-auth';
+import {
+  bindMessengerUserSession,
+  getMessengerGroups,
+  initMessenger,
+} from './messenger';
+import {
+  buildObservationFromFormOrPatient,
+  generateEvolutionText,
+  toggleAutoPhyEvo,
+  toggleAutoPsyEvo,
+  toggleAutoPsyOM,
+  toggleGynecoBlock,
+  toggleToxDetails,
+} from './observation';
+import {
+  initRoomsModule,
+  renderRoomsView,
+  syncRoomsCatalogWithPatients,
+} from './rooms';
+import type {
+  EvolutionEntry,
+  GroupRecord,
+  PatientClinicalDetails,
+  PatientRecord,
+  RoomRecord,
+  ToxSubDetail,
+  UserTemplate,
+} from './types';
+import {
+  $,
+  $input,
+  STORAGE_KEYS,
+  escapeHtml,
+  formatDateFr,
+  getCheckedValues,
+  getTodayDateKey,
+  getValue,
+  isEvolutionValidatedOnDate,
+  normalizeRoomsCatalog,
+  safeJsonParse,
+  setHidden,
+  setText,
+  setValue,
+  showToast,
+} from './utils';
+
+const TOX_KEYS = ['alcool', 'tabac', 'cannabis', 'medicaments'] as const;
+
+const DEFAULT_TEMPLATES: Omit<UserTemplate, 'id' | 'ownerUid' | 'updatedAt'>[] = [
+  {
+    name: 'Observation Psychiatrique Standard',
+    category: 'obs',
+    content: `Patient(e) {{NOM}} {{PRENOM}}, âgé(e) de {{AGE}}, hospitalisé(e) en {{SALLE}} / {{LIT}} pour : {{MOTIF}}.
+- Présentation et contact : à préciser.
+- Conduites instinctuelles : sommeil, appétit, sphincters.
+- Fonctions supérieures et pensée : orientation, cours, thème délirant, hallucinations, insight.
+- Affects et humeur : à préciser.`,
+  },
+  {
+    name: 'Évolution Journalière Calme & Observante',
+    category: 'evo',
+    content: `Patient(e) calme, coopérant(e), bonne tolérance et observance du traitement prescrit.
+Sommeil nocturne conservé, appétit satisfaisant. Pas d'idée suicidaire ni d'hétéro-agressivité.`,
+  },
+];
+
+interface AppState {
+  patients: PatientRecord[];
+  rooms: RoomRecord[];
+  groups: GroupRecord[];
+  userTemplates: UserTemplate[];
+  currentPatientId: string | null;
+  currentTab: 'obs' | 'evo' | 'presentation';
+  roomFilter: 'all' | 'pending' | 'done';
+  selectedRoomId: string | null;
+  selectedBedId: string | null;
+  evolutionDaysOffset: number;
+  selectedEvoDateKey: string;
+  editingEvoIndex: number | null;
+  managerPatientId: string | null;
+  pendingDeletePatientId: string | null;
+}
+
+const state: AppState = {
+  patients: [],
+  rooms: [],
+  groups: [],
+  userTemplates: [],
+  currentPatientId: null,
+  currentTab: 'obs',
+  roomFilter: 'all',
+  selectedRoomId: null,
+  selectedBedId: null,
+  evolutionDaysOffset: 10,
+  selectedEvoDateKey: getTodayDateKey(0),
+  editingEvoIndex: null,
+  managerPatientId: null,
+  pendingDeletePatientId: null,
+};
+
+let appInitialized = false;
+let deleteConfirmTimer: ReturnType<typeof setTimeout> | undefined;
+
+function loadLocalPatients(): PatientRecord[] {
+  const parsed = safeJsonParse<unknown>(localStorage.getItem(STORAGE_KEYS.patients), []);
+  return Array.isArray(parsed) ? (parsed as PatientRecord[]) : [];
+}
+
+function saveLocalPatients(): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.patients, JSON.stringify(state.patients));
+  } catch (err) {
+    console.warn('Sauvegarde locale patients impossible :', err);
+  }
+}
+
+function loadLocalRooms(): RoomRecord[] {
+  const parsed = safeJsonParse<unknown>(localStorage.getItem(STORAGE_KEYS.rooms), []);
+  return normalizeRoomsCatalog(parsed);
+}
+
+function saveLocalRooms(): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.rooms, JSON.stringify(state.rooms));
+  } catch (err) {
+    console.warn('Sauvegarde locale salles impossible :', err);
+  }
+}
+
+function createEmptyPatient(): PatientRecord {
+  const uid = getActiveUserId();
+  return {
+    id: 'pat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    ownerId: uid !== 'local_user' ? uid : undefined,
+    memberIds: [],
+    nom: '',
+    prenom: '',
+    age: '',
+    sexe: 'M',
+    etatcivil: '',
+    profession: '',
+    nse: '',
+    scolarite: '',
+    religion: '',
+    fratrie: '',
+    origine: '',
+    nationalite: 'Malagasy',
+    salle: '',
+    lit: '',
+    sharedGroupId: '',
+    motif: '',
+    hdm: '',
+    biographie: '',
+    paracliniqueDemande: '',
+    paracliniqueAttendus: '',
+    traitement: '',
+    hypotheseDiag: '',
+    hypothesePour: '',
+    hypotheseContre: '',
+    observationMedicale: '',
+    clinicalDetails: {},
+    evolutions: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function refreshSharedGroupSelect(groupsOverride?: GroupRecord[]): void {
+  const select = $input('field-shared-group') as HTMLSelectElement | null;
+  if (!select) return;
+
+  const currentVal = select.value;
+  const messengerGroups = getMessengerGroups();
+  const merged = new Map<string, { id: string; name: string }>();
+
+  state.groups.forEach((g) => {
+    if (g?.id) merged.set(g.id, { id: g.id, name: g.name || 'Groupe' });
+  });
+  (groupsOverride || []).forEach((g) => {
+    if (g?.id) merged.set(g.id, { id: g.id, name: g.name || 'Groupe' });
+  });
+  messengerGroups.forEach((g) => {
+    if (g?.id) merged.set(g.id, { id: g.id, name: g.name || 'Groupe' });
+  });
+
+  select.innerHTML =
+    `<option value="">Privé (moi uniquement)</option>` +
+    Array.from(merged.values())
+      .map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name)}</option>`)
+      .join('');
+
+  if (currentVal && merged.has(currentVal)) {
+    select.value = currentVal;
+  }
+}
+
+function resolveGroupMemberIds(groupId: string): string[] {
+  if (!groupId) return [];
+  const mGroup = getMessengerGroups().find((g) => g.id === groupId);
+  if (mGroup?.memberUids?.length) return Array.from(new Set(mGroup.memberUids));
+
+  const legacyGroup = state.groups.find((g) => g.id === groupId);
+  const raw = legacyGroup?.memberUids || legacyGroup?.members || [];
+  return Array.from(new Set(raw.filter(Boolean)));
+}
+
+async function syncPatientToCloud(patient: PatientRecord): Promise<void> {
+  if (isOfflineMode() || !db) return;
+  const uid = getActiveUserId();
+  if (!uid || uid === 'local_user') return;
+
+  const ownerId = patient.ownerId || uid;
+  const groupMembers = resolveGroupMemberIds(patient.sharedGroupId);
+  const memberIds = Array.from(new Set([...(patient.memberIds || []), ...groupMembers])).filter(
+    (id) => Boolean(id) && id !== ownerId
+  );
+
+  const payload: PatientRecord = {
+    ...patient,
+    ownerId,
+    memberIds,
+    updatedAt: new Date().toISOString(),
+  };
+
+  try {
+    await setDoc(doc(db, 'patients_medobs', patient.id), payload, { merge: true });
+    const idx = state.patients.findIndex((p) => p.id === patient.id);
+    if (idx >= 0) {
+      state.patients[idx] = payload;
+      saveLocalPatients();
+    }
+  } catch (err) {
+    console.warn('Synchronisation patient Firestore impossible :', err);
+  }
+}
+
+async function upsertAndSavePatient(patient: PatientRecord): Promise<void> {
+  const uid = getActiveUserId();
+  const normalized: PatientRecord = {
+    ...patient,
+    ownerId: patient.ownerId || (uid !== 'local_user' ? uid : undefined),
+    memberIds: patient.sharedGroupId
+      ? resolveGroupMemberIds(patient.sharedGroupId).filter((id) => id !== (patient.ownerId || uid))
+      : [],
+    updatedAt: new Date().toISOString(),
+  };
+
+  const idx = state.patients.findIndex((p) => p.id === normalized.id);
+  if (idx >= 0) {
+    state.patients[idx] = normalized;
+  } else {
+    state.patients.unshift(normalized);
+  }
+
+  saveLocalPatients();
+  syncRoomsCatalogWithPatients();
+  renderAll();
+  await syncPatientToCloud(normalized);
+}
+
+function setCheckboxGroup(selector: string, values: string[] = []): void {
+  const selected = new Set(values);
+  document.querySelectorAll<HTMLInputElement>(selector).forEach((cb) => {
+    cb.checked = selected.has(cb.value);
+  });
+}
+
+function resetAllClinicalInputs(): void {
+  const textIds = [
+    'field-nom',
+    'field-prenom',
+    'field-age',
+    'field-etatcivil',
+    'field-profession',
+    'field-nse',
+    'field-scolarite',
+    'field-religion',
+    'field-fratrie',
+    'field-origine',
+    'field-salle',
+    'field-lit',
+    'field-motif',
+    'atcd-tox-free',
+    'atcd-psy-free',
+    'atcd-med-free',
+    'atcd-gyneco-free',
+    'bio-grossesse-naissance',
+    'bio-dev-psychomoteur',
+    'bio-vie-scolaire',
+    'bio-personnalite',
+    'field-biographie',
+    'field-hdm',
+    'field-paraclinique-demande',
+    'field-paraclinique-attendus',
+    'om-gen-free',
+    'om-constantes',
+    'om-cardio-free',
+    'om-pulmo-free',
+    'om-abdo-free',
+    'om-neuro-free',
+    'om-gang-free',
+    'om-pres-free',
+    'om-inst-free',
+    'om-soc-free',
+    'om-pens-free',
+    'om-aff-free',
+    'field-traitement',
+    'field-hypothese-diag',
+    'field-hypothese-pour',
+    'field-hypothese-contre',
+    'field-obs-medicale',
+    'evo-jour-tag',
+    'evo-resume-text',
+    'evo-pres-free',
+    'evo-inst-free',
+    'evo-pens-free',
+    'evo-aff-free',
+    'evo-phy-free',
+    'evo-cat-text',
+    'evo-presentation-text',
+  ];
+  textIds.forEach((id) => setValue(id, ''));
+  setValue('field-sexe', 'M');
+  setValue('field-nationalite', 'Malagasy');
+  setValue('field-shared-group', '');
+
+  TOX_KEYS.forEach((key) => {
+    setValue(`tox-${key}-debut`, '');
+    setValue(`tox-${key}-quantite`, '');
+    setValue(`tox-${key}-derniere`, '');
+    setValue(`tox-${key}-arret`, '');
+  });
+
+  document
+    .querySelectorAll<HTMLInputElement>(
+      '.atcd-tox-chip, .atcd-psy-chip, .atcd-med-chip, .om-gen-chip, .om-cardio-chip, .om-pulmo-chip, .om-abdo-chip, .om-neuro-chip, .om-gang-chip, .evo-pres-chip, .evo-inst-chip, .evo-pens-chip, .evo-aff-chip, .evo-phy-chip'
+    )
+    .forEach((cb) => {
+      cb.checked = false;
+    });
+
+  ['atcd-tox-none', 'atcd-psy-none', 'atcd-med-none', 'auto-psy-om-cb', 'auto-psy-evo-cb', 'auto-phy-evo-cb'].forEach(
+    (id) => {
+      const cb = $input(id) as HTMLInputElement | null;
+      if (cb) cb.checked = false;
+    }
+  );
+
+  toggleToxDetails();
+  toggleGynecoBlock();
+}
+
+function collectClinicalDetailsFromForm(): PatientClinicalDetails {
+  const atcdToxDetails: Record<string, ToxSubDetail> = {};
+  document.querySelectorAll<HTMLInputElement>('.atcd-tox-chip').forEach((cb) => {
+    const key = cb.dataset.toxKey;
+    if (!key) return;
+    atcdToxDetails[key] = {
+      checked: cb.checked,
+      debut: getValue(`tox-${key}-debut`),
+      quantite: getValue(`tox-${key}-quantite`),
+      derniere: getValue(`tox-${key}-derniere`),
+      arret: getValue(`tox-${key}-arret`),
+    };
+  });
+
+  return {
+    atcdToxNone: Boolean(($input('atcd-tox-none') as HTMLInputElement | null)?.checked),
+    atcdToxDetails,
+    atcdToxFree: getValue('atcd-tox-free'),
+    atcdPsyNone: Boolean(($input('atcd-psy-none') as HTMLInputElement | null)?.checked),
+    atcdPsyChips: getCheckedValues('.atcd-psy-chip'),
+    atcdPsyFree: getValue('atcd-psy-free'),
+    atcdMedNone: Boolean(($input('atcd-med-none') as HTMLInputElement | null)?.checked),
+    atcdMedChips: getCheckedValues('.atcd-med-chip'),
+    atcdMedFree: getValue('atcd-med-free'),
+    atcdGynecoFree: getValue('atcd-gyneco-free'),
+
+    bioGrossesse: getValue('bio-grossesse-naissance'),
+    bioDev: getValue('bio-dev-psychomoteur'),
+    bioScolaire: getValue('bio-vie-scolaire'),
+    bioPersonnalite: getValue('bio-personnalite'),
+
+    omGenChips: getCheckedValues('.om-gen-chip'),
+    omGenFree: getValue('om-gen-free'),
+    omConstantes: getValue('om-constantes'),
+    omCardioChips: getCheckedValues('.om-cardio-chip'),
+    omCardioFree: getValue('om-cardio-free'),
+    omPulmoChips: getCheckedValues('.om-pulmo-chip'),
+    omPulmoFree: getValue('om-pulmo-free'),
+    omAbdoChips: getCheckedValues('.om-abdo-chip'),
+    omAbdoFree: getValue('om-abdo-free'),
+    omNeuroChips: getCheckedValues('.om-neuro-chip'),
+    omNeuroFree: getValue('om-neuro-free'),
+    omGangChips: getCheckedValues('.om-gang-chip'),
+    omGangFree: getValue('om-gang-free'),
+
+    omPresFree: getValue('om-pres-free'),
+    omInstFree: getValue('om-inst-free'),
+    omSocFree: getValue('om-soc-free'),
+    omPensFree: getValue('om-pens-free'),
+    omAffFree: getValue('om-aff-free'),
+  };
+}
+
+export function fillFormFromPatient(patient: PatientRecord): void {
+  resetAllClinicalInputs();
+
+  setValue('field-nom', patient.nom || '');
+  setValue('field-prenom', patient.prenom || '');
+  setValue('field-age', patient.age || '');
+  setValue('field-sexe', patient.sexe || 'M');
+  setValue('field-etatcivil', patient.etatcivil || '');
+  setValue('field-profession', patient.profession || '');
+  setValue('field-nse', patient.nse || '');
+  setValue('field-scolarite', patient.scolarite || '');
+  setValue('field-religion', patient.religion || '');
+  setValue('field-fratrie', patient.fratrie || '');
+  setValue('field-origine', patient.origine || '');
+  setValue('field-nationalite', patient.nationalite || 'Malagasy');
+  setValue('field-salle', patient.salle || '');
+  setValue('field-lit', patient.lit || '');
+  refreshSharedGroupSelect();
+  setValue('field-shared-group', patient.sharedGroupId || '');
+  setValue('field-motif', patient.motif || '');
+  setValue('field-biographie', patient.biographie || '');
+  setValue('field-hdm', patient.hdm || '');
+  setValue('field-paraclinique-demande', patient.paracliniqueDemande || '');
+  setValue('field-paraclinique-attendus', patient.paracliniqueAttendus || '');
+  setValue('field-traitement', patient.traitement || '');
+  setValue('field-hypothese-diag', patient.hypotheseDiag || '');
+  setValue('field-hypothese-pour', patient.hypothesePour || '');
+  setValue('field-hypothese-contre', patient.hypotheseContre || '');
+  setValue('field-obs-medicale', patient.observationMedicale || patient.obs_medicale || '');
+
+  const d = patient.clinicalDetails || {};
+  const toxNone = $input('atcd-tox-none') as HTMLInputElement | null;
+  if (toxNone) toxNone.checked = Boolean(d.atcdToxNone);
+
+  document.querySelectorAll<HTMLInputElement>('.atcd-tox-chip').forEach((cb) => {
+    const key = cb.dataset.toxKey;
+    const sub = key ? d.atcdToxDetails?.[key] : undefined;
+    cb.checked = Boolean(sub?.checked);
+    if (key && sub) {
+      setValue(`tox-${key}-debut`, sub.debut || '');
+      setValue(`tox-${key}-quantite`, sub.quantite || '');
+      setValue(`tox-${key}-derniere`, sub.derniere || '');
+      setValue(`tox-${key}-arret`, sub.arret || '');
+    }
+  });
+  setValue('atcd-tox-free', d.atcdToxFree || '');
+
+  const psyNone = $input('atcd-psy-none') as HTMLInputElement | null;
+  if (psyNone) psyNone.checked = Boolean(d.atcdPsyNone);
+  setCheckboxGroup('.atcd-psy-chip', d.atcdPsyChips || []);
+  setValue('atcd-psy-free', d.atcdPsyFree || '');
+
+  const medNone = $input('atcd-med-none') as HTMLInputElement | null;
+  if (medNone) medNone.checked = Boolean(d.atcdMedNone);
+  setCheckboxGroup('.atcd-med-chip', d.atcdMedChips || []);
+  setValue('atcd-med-free', d.atcdMedFree || '');
+
+  setValue('atcd-gyneco-free', d.atcdGynecoFree || '');
+
+  setValue('bio-grossesse-naissance', d.bioGrossesse || '');
+  setValue('bio-dev-psychomoteur', d.bioDev || '');
+  setValue('bio-vie-scolaire', d.bioScolaire || '');
+  setValue('bio-personnalite', d.bioPersonnalite || '');
+
+  setCheckboxGroup('.om-gen-chip', d.omGenChips || []);
+  setValue('om-gen-free', d.omGenFree || '');
+  setValue('om-constantes', d.omConstantes || '');
+  setCheckboxGroup('.om-cardio-chip', d.omCardioChips || []);
+  setValue('om-cardio-free', d.omCardioFree || '');
+  setCheckboxGroup('.om-pulmo-chip', d.omPulmoChips || []);
+  setValue('om-pulmo-free', d.omPulmoFree || '');
+  setCheckboxGroup('.om-abdo-chip', d.omAbdoChips || []);
+  setValue('om-abdo-free', d.omAbdoFree || '');
+  setCheckboxGroup('.om-neuro-chip', d.omNeuroChips || []);
+  setValue('om-neuro-free', d.omNeuroFree || '');
+  setCheckboxGroup('.om-gang-chip', d.omGangChips || []);
+  setValue('om-gang-free', d.omGangFree || '');
+
+  setValue('om-pres-free', d.omPresFree || '');
+  setValue('om-inst-free', d.omInstFree || '');
+  setValue('om-soc-free', d.omSocFree || '');
+  setValue('om-pens-free', d.omPensFree || '');
+  setValue('om-aff-free', d.omAffFree || '');
+
+  toggleToxDetails();
+  toggleGynecoBlock();
+
+  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Nouveau Patient';
+  setText('display-patient-name', fullName);
+  setText(
+    'display-patient-info',
+    [patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ') ||
+      'Observation psychiatrique & suivi'
+  );
+  setText('evo-count', String((patient.evolutions || []).length));
+  setText('form-save-status-badge', 'Enregistré');
+  renderEvoHistoryList(patient);
+}
+
+function collectPatientFromForm(): PatientRecord {
+  const existing = state.patients.find((p) => p.id === state.currentPatientId) || createEmptyPatient();
+  const obsText = getValue('field-obs-medicale') || buildObservationFromFormOrPatient(existing);
+
+  return {
+    ...existing,
+    nom: getValue('field-nom'),
+    prenom: getValue('field-prenom'),
+    age: getValue('field-age'),
+    sexe: getValue('field-sexe') || 'M',
+    etatcivil: getValue('field-etatcivil'),
+    profession: getValue('field-profession'),
+    nse: getValue('field-nse'),
+    scolarite: getValue('field-scolarite'),
+    religion: getValue('field-religion'),
+    fratrie: getValue('field-fratrie'),
+    origine: getValue('field-origine'),
+    nationalite: getValue('field-nationalite') || 'Malagasy',
+    salle: getValue('field-salle'),
+    lit: getValue('field-lit'),
+    sharedGroupId: getValue('field-shared-group'),
+    motif: getValue('field-motif'),
+    biographie: getValue('field-biographie'),
+    hdm: getValue('field-hdm'),
+    paracliniqueDemande: getValue('field-paraclinique-demande'),
+    paracliniqueAttendus: getValue('field-paraclinique-attendus'),
+    traitement: getValue('field-traitement'),
+    hypotheseDiag: getValue('field-hypothese-diag'),
+    hypothesePour: getValue('field-hypothese-pour'),
+    hypotheseContre: getValue('field-hypothese-contre'),
+    observationMedicale: obsText,
+    clinicalDetails: collectClinicalDetailsFromForm(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function switchView(view: 'rooms' | 'list' | 'form'): void {
+  setHidden('view-rooms', view !== 'rooms');
+  setHidden('view-list', view !== 'list');
+  setHidden('view-form', view !== 'form');
+
+  const navBtns: Record<'rooms' | 'list' | 'new', string> = {
+    rooms: 'nav-btn-rooms',
+    list: 'nav-btn-list',
+    new: 'nav-btn-new',
+  };
+
+  Object.entries(navBtns).forEach(([key, id]) => {
+    const el = $(id);
+    if (!el) return;
+    const isActive =
+      (key === 'rooms' && view === 'rooms') ||
+      (key === 'list' && view === 'list') ||
+      (key === 'new' && view === 'form');
+    el.className = isActive
+      ? 'py-2 flex flex-col items-center text-medical-600 font-bold text-xs rounded-xl bg-sky-50'
+      : 'py-2 flex flex-col items-center text-slate-500 font-medium text-xs rounded-xl hover:bg-slate-50';
+  });
+
+  if (view === 'rooms') renderRoomsView();
+  if (view === 'list') renderPatientsList();
+}
+
+export function switchFormTab(tab: 'obs' | 'evo' | 'presentation'): void {
+  state.currentTab = tab;
+  setHidden('tab-content-obs', tab !== 'obs');
+  setHidden('tab-content-evo', tab !== 'evo');
+  setHidden('tab-content-presentation', tab !== 'presentation');
+
+  (['obs', 'evo', 'presentation'] as const).forEach((t) => {
+    const btn = $(`tab-btn-${t}`);
+    if (!btn) return;
+    btn.className =
+      t === tab
+        ? 'py-2.5 rounded-xl bg-white text-medical-700 shadow flex items-center justify-center gap-1.5 transition'
+        : 'py-2.5 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition';
+  });
+
+  if (tab === 'evo') {
+    updateEvoDateDisplay();
+    const current = state.patients.find((p) => p.id === state.currentPatientId);
+    if (current) renderEvoHistoryList(current);
+  }
+  if (tab === 'presentation') {
+    refreshPresentationTab();
+  }
+}
+
+function updateEvoDateDisplay(): void {
+  const todayStr = new Date().toLocaleDateString('fr-FR', {
+    weekday: 'short',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+  setText('evo-date-display', todayStr);
+}
+
+export function openPatientEditor(
+  patientId: string,
+  tab: 'obs' | 'evo' | 'presentation' = 'obs'
+): void {
+  const patient = state.patients.find((p) => p.id === patientId);
+  if (!patient) return;
+
+  state.currentPatientId = patient.id;
+  fillFormFromPatient(patient);
+  switchView('form');
+  switchFormTab(tab);
+}
+
+export function startNewPatient(): void {
+  const fresh = createEmptyPatient();
+  state.currentPatientId = fresh.id;
+  fillFormFromPatient(fresh);
+  setText('form-save-status-badge', 'Brouillon');
+  switchView('form');
+  switchFormTab('obs');
+}
+
+export async function saveCurrentPatient(silent = false): Promise<PatientRecord> {
+  const collected = collectPatientFromForm();
+  state.currentPatientId = collected.id;
+  await upsertAndSavePatient(collected);
+
+  const fullName = `${collected.nom || ''} ${collected.prenom || ''}`.trim() || 'Nouveau Patient';
+  setText('display-patient-name', fullName);
+  setText(
+    'display-patient-info',
+    [collected.age, collected.salle, collected.lit, collected.motif].filter(Boolean).join(' · ') ||
+      'Observation psychiatrique & suivi'
+  );
+  setText('form-save-status-badge', isOfflineMode() ? 'Enregistré (Local)' : 'Synchronisé');
+  if (!silent) {
+    showToast('Dossier patient enregistré');
+  }
+  return collected;
+}
+
+function renderEvoHistoryList(patient: PatientRecord): void {
+  const container = $('evo-history-list');
+  if (!container) return;
+
+  const evos = [...(patient.evolutions || [])]
+    .map((ev, origIdx) => ({ ev, origIdx }))
+    .reverse();
+
+  if (!evos.length) {
+    container.innerHTML = `<div class="bg-white p-4 rounded-2xl border border-slate-200 text-center text-xs text-slate-400">Aucune évolution enregistrée pour le moment.</div>`;
+    return;
+  }
+
+  container.innerHTML = evos
+    .map(
+      ({ ev, origIdx }) => `
+      <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm space-y-1.5 text-xs">
+        <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+          <div>
+            <span class="font-bold text-slate-900">${escapeHtml(ev.jour || 'Évolution')}</span>
+            <span class="ml-2 text-[11px] text-slate-500">${escapeHtml(ev.date || '')}</span>
+            ${ev.author ? `<span class="ml-2 text-[10px] text-medical-700 font-semibold">${escapeHtml(ev.author)}</span>` : ''}
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" data-evo-del="${origIdx}" class="evo-hist-del-btn px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px]">
+              Supprimer
+            </button>
+          </div>
+        </div>
+        ${ev.resume ? `<div class="font-semibold text-medical-700">${escapeHtml(ev.resume)}</div>` : ''}
+        <div class="whitespace-pre-line font-mono text-[11px] text-slate-700">${escapeHtml(ev.presentation || '')}</div>
+        ${ev.cat ? `<div class="text-[11px] font-semibold text-emerald-800">CAT : ${escapeHtml(ev.cat)}</div>` : ''}
+      </div>
+    `
+    )
+    .join('');
+
+  container.querySelectorAll<HTMLButtonElement>('.evo-hist-del-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.evoDel);
+      if (!Number.isNaN(idx)) {
+        void deleteEvolutionAt(patient.id, idx);
+      }
+    });
+  });
+}
+
+export async function addEvolutionEntry(): Promise<void> {
+  const patient = await saveCurrentPatient(true);
+  if (!getValue('evo-presentation-text')) {
+    generateEvolutionText();
+  }
+
+  const jour = getValue('evo-jour-tag') || `J${(patient.evolutions || []).length + 1}`;
+  const resume = getValue('evo-resume-text');
+  const presentation = getValue('evo-presentation-text');
+  const cat = getValue('evo-cat-text');
+
+  if (!presentation && !resume && !cat) {
+    showToast("Remplissez ou générez l'évolution avant d'enregistrer");
+    return;
+  }
+
+  const now = new Date();
+  const dateKey = getTodayDateKey(0);
+  const entry: EvolutionEntry = {
+    id: 'evo_' + Date.now(),
+    date: `${now.toLocaleDateString('fr-FR')} ${now.toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`,
+    dateISO: now.toISOString(),
+    dateKey,
+    jour,
+    resume,
+    presentation,
+    cat,
+    author: getCurrentAuthorLabel(),
+    authorId: getActiveUserId(),
+    validee: true,
+  };
+
+  const updated: PatientRecord = {
+    ...patient,
+    evolutions: [...(patient.evolutions || []), entry],
+    updatedAt: now.toISOString(),
+  };
+
+  // Marque aussi le lit comme validé aujourd'hui si le patient est assigné
+  if (updated.salle && updated.lit) {
+    state.rooms = state.rooms.map((r) => {
+      if (r.name.toLowerCase() !== updated.salle.trim().toLowerCase()) return r;
+      return {
+        ...r,
+        beds: r.beds.map((b) =>
+          b.name.toLowerCase() === updated.lit.trim().toLowerCase()
+            ? { ...b, validatedDate: dateKey }
+            : b
+        ),
+      };
+    });
+    saveLocalRooms();
+  }
+
+  await upsertAndSavePatient(updated);
+  setText('evo-count', String(updated.evolutions.length));
+  renderEvoHistoryList(updated);
+
+  // Réinitialiser les champs de saisie évolution du jour
+  [
+    'evo-jour-tag',
+    'evo-resume-text',
+    'evo-pres-free',
+    'evo-inst-free',
+    'evo-pens-free',
+    'evo-aff-free',
+    'evo-phy-free',
+    'evo-cat-text',
+    'evo-presentation-text',
+  ].forEach((id) => setValue(id, ''));
+  document
+    .querySelectorAll<HTMLInputElement>(
+      '.evo-pres-chip, .evo-inst-chip, .evo-pens-chip, .evo-aff-chip, .evo-phy-chip'
+    )
+    .forEach((cb) => {
+      cb.checked = false;
+    });
+  toggleAutoPsyEvo(null);
+  toggleAutoPhyEvo(null);
+
+  showToast('Évolution enregistrée et validée pour la tournée');
+}
+
+export function copyEvolutionForAI(): void {
+  if (!getValue('evo-presentation-text')) {
+    generateEvolutionText();
+  }
+  const txt = getValue('evo-presentation-text');
+  if (!txt) {
+    showToast("Aucune évolution à copier pour l'IA");
+    return;
+  }
+  navigator.clipboard?.writeText?.(txt);
+  showToast("Évolution copiée pour l'IA");
+}
+
+export function extendEvolutionHistory(days = 7): void {
+  state.evolutionDaysOffset += days;
+  refreshPresentationTab();
+}
+
+export function jumpToTodayEvolution(): void {
+  state.selectedEvoDateKey = getTodayDateKey(0);
+  refreshPresentationTab();
+}
+
+export function refreshPresentationTab(): void {
+  const patient = state.patients.find((p) => p.id === state.currentPatientId) || collectPatientFromForm();
+  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient sans nom';
+
+  setText('pres-patient-title', fullName);
+  setText(
+    'pres-patient-meta',
+    [patient.age, patient.sexe, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ') ||
+      'Dossier clinique'
+  );
+
+  const liveObs = getValue('field-obs-medicale');
+  const obsOutput = liveObs || patient.observationMedicale || patient.obs_medicale || buildObservationFromFormOrPatient(patient);
+  setText('pres-obs-output', obsOutput);
+
+  const datesBar = $('evo-dates-bar');
+  const cardsStream = $('evo-cards-stream');
+  const evoOutput = $('pres-evo-output');
+  const evos = patient.evolutions || [];
+
+  if (datesBar) {
+    const days: string[] = [];
+    for (let i = state.evolutionDaysOffset; i >= 0; i--) {
+      days.push(getTodayDateKey(-i));
+    }
+
+    datesBar.innerHTML = days
+      .map((dateKey) => {
+        const hasEvo = evos.some((e) => isEvolutionValidatedOnDate(e, dateKey));
+        const isSelected = state.selectedEvoDateKey === dateKey;
+        const label = dateKey === getTodayDateKey(0) ? "Aujourd'hui" : formatDateFr(dateKey);
+        return `
+          <button type="button" data-pres-date="${escapeHtml(dateKey)}"
+            class="pres-date-btn shrink-0 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+              isSelected
+                ? 'bg-sky-600 text-white border-sky-600'
+                : hasEvo
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }">
+            ${escapeHtml(label)} ${hasEvo ? '✓' : ''}
+          </button>
+        `;
+      })
+      .join('');
+
+    datesBar.querySelectorAll<HTMLButtonElement>('.pres-date-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedEvoDateKey = btn.dataset.presDate || getTodayDateKey(0);
+        refreshPresentationTab();
+      });
+    });
+  }
+
+  const matchingEvos = evos.filter((e) => isEvolutionValidatedOnDate(e, state.selectedEvoDateKey));
+  const displayEvos = matchingEvos.length > 0 ? matchingEvos : [...evos].reverse();
+
+  if (cardsStream) {
+    cardsStream.innerHTML = displayEvos.length
+      ? displayEvos
+          .map(
+            (ev, idx) => `
+          <button type="button" data-card-idx="${idx}"
+            class="pres-evo-card-btn shrink-0 w-64 text-left p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white transition space-y-1">
+            <div class="flex items-center justify-between text-[11px] font-bold text-slate-800">
+              <span>${escapeHtml(ev.jour || 'Évolution')}</span>
+              <span class="text-slate-400">${escapeHtml(ev.date || '')}</span>
+            </div>
+            <div class="text-xs font-semibold text-medical-700 truncate">${escapeHtml(ev.resume || 'Sans résumé')}</div>
+            <div class="text-[11px] text-slate-600 line-clamp-2">${escapeHtml(ev.presentation || '')}</div>
+          </button>
+        `
+          )
+          .join('')
+      : `<div class="text-xs text-slate-400 italic py-2">Aucune évolution enregistrée pour ce patient.</div>`;
+
+    cardsStream.querySelectorAll<HTMLButtonElement>('.pres-evo-card-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.cardIdx);
+        const ev = displayEvos[idx];
+        if (ev && evoOutput) {
+          evoOutput.textContent = [
+            `${ev.jour || 'Évolution'} (${ev.date || ''})`,
+            ev.resume ? `Résumé : ${ev.resume}` : '',
+            ev.presentation || '',
+            ev.cat ? `CAT : ${ev.cat}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+        }
+      });
+    });
+  }
+
+  if (evoOutput) {
+    const selected = displayEvos[0];
+    if (selected) {
+      evoOutput.textContent = [
+        `${selected.jour || 'Évolution'} (${selected.date || ''})`,
+        selected.resume ? `Résumé : ${selected.resume}` : '',
+        selected.presentation || '',
+        selected.cat ? `CAT : ${selected.cat}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    } else {
+      evoOutput.textContent = 'Aucune évolution enregistrée.';
+    }
+  }
+}
+
+export function copyElementText(id: string): void {
+  const txt = $(id)?.textContent || '';
+  if (!txt) {
+    showToast('Rien à copier');
+    return;
+  }
+  navigator.clipboard?.writeText?.(txt);
+  showToast('Texte copié dans le presse-papiers');
+}
+
+export function copyPresentationFull(): void {
+  const obs = $('pres-obs-output')?.textContent || '';
+  const evo = $('pres-evo-output')?.textContent || '';
+  const combined = [obs, evo ? `\n=== ÉVOLUTION ===\n${evo}` : ''].filter(Boolean).join('\n');
+  navigator.clipboard?.writeText?.(combined);
+  showToast('Présentation complète copiée');
+}
+
+export function renderPatientsList(): void {
+  const container = $('patients-container');
+  if (!container) return;
+
+  const queryText = getValue('search-patient').toLowerCase();
+  const filtered = state.patients.filter((p) => {
+    if (!queryText) return true;
+    const hay = `${p.nom || ''} ${p.prenom || ''} ${p.motif || ''} ${p.age || ''} ${p.salle || ''} ${p.lit || ''}`.toLowerCase();
+    return hay.includes(queryText);
+  });
+
+  setText('patient-count', String(filtered.length));
+
+  if (!filtered.length) {
+    container.innerHTML = `<div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-400">Aucun dossier patient trouvé.</div>`;
+    return;
+  }
+
+  container.innerHTML = filtered
+    .map((p) => {
+      const fullName = `${p.nom || ''} ${p.prenom || ''}`.trim() || 'Patient sans nom';
+      const isPendingDelete = state.pendingDeletePatientId === p.id;
+      return `
+        <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-bold text-sm text-slate-900">${escapeHtml(fullName)}</span>
+              ${p.age ? `<span class="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">${escapeHtml(p.age)}</span>` : ''}
+              ${
+                p.salle || p.lit
+                  ? `<span class="text-[11px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 font-semibold">${escapeHtml([p.salle, p.lit].filter(Boolean).join(' · '))}</span>`
+                  : ''
+              }
+              <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">${(p.evolutions || []).length} évol.</span>
+            </div>
+            <div class="text-xs text-slate-500 truncate mt-0.5">${escapeHtml(p.motif || 'Motif non précisé')}</div>
+          </div>
+
+          <div class="flex items-center gap-1.5 text-xs shrink-0">
+            <button type="button" data-pat-open="${escapeHtml(p.id)}" class="pat-open-btn px-3 py-1.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn">
+              Ouvrir
+            </button>
+            <button type="button" data-pat-evo="${escapeHtml(p.id)}" class="pat-evo-btn px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-xl font-bold touch-btn">
+              Évol.
+            </button>
+            <button type="button" data-pat-mgr="${escapeHtml(p.id)}" class="pat-mgr-btn px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold touch-btn">
+              Gérer
+            </button>
+            <button type="button" data-pat-del="${escapeHtml(p.id)}" class="pat-del-btn px-2.5 py-1.5 rounded-xl font-bold touch-btn ${
+              isPendingDelete ? 'bg-rose-600 text-white' : 'bg-rose-50 hover:bg-rose-100 text-rose-700'
+            }">
+              ${isPendingDelete ? 'Confirmer' : 'Suppr.'}
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  container.querySelectorAll<HTMLButtonElement>('.pat-open-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.patOpen) openPatientEditor(btn.dataset.patOpen, 'obs');
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.pat-evo-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.patEvo) openPatientEditor(btn.dataset.patEvo, 'evo');
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.pat-mgr-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.patMgr) openRecordsManager(btn.dataset.patMgr);
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.pat-del-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pid = btn.dataset.patDel;
+      if (!pid) return;
+      if (state.pendingDeletePatientId !== pid) {
+        state.pendingDeletePatientId = pid;
+        if (deleteConfirmTimer) clearTimeout(deleteConfirmTimer);
+        deleteConfirmTimer = setTimeout(() => {
+          state.pendingDeletePatientId = null;
+          renderPatientsList();
+        }, 3500);
+        renderPatientsList();
+        showToast('Cliquez à nouveau sur Confirmer pour supprimer ce dossier');
+        return;
+      }
+      state.pendingDeletePatientId = null;
+      void deletePatientById(pid);
+    });
+  });
+}
+
+async function deletePatientById(patientId: string): Promise<void> {
+  state.patients = state.patients.filter((p) => p.id !== patientId);
+  if (state.currentPatientId === patientId) state.currentPatientId = null;
+  if (state.managerPatientId === patientId) closeRecordsManager();
+  saveLocalPatients();
+  renderAll();
+
+  if (!isOfflineMode() && db) {
+    try {
+      await deleteDoc(doc(db, 'patients_medobs', patientId));
+    } catch (err) {
+      console.warn('Suppression Firestore impossible :', err);
+    }
+  }
+  showToast('Dossier supprimé');
+}
+
+export function openRecordsManager(patientId: string): void {
+  const patient = state.patients.find((p) => p.id === patientId);
+  if (!patient) return;
+
+  state.managerPatientId = patient.id;
+  state.editingEvoIndex = null;
+  setHidden('records-manager-panel', false);
+  setHidden('mgr-evo-edit-box', true);
+
+  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient';
+  setText('mgr-patient-title', `Gestion — ${fullName}`);
+  setText(
+    'mgr-patient-meta',
+    [patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ')
+  );
+
+  const editObsBtn = $('mgr-edit-obs-btn');
+  if (editObsBtn) editObsBtn.onclick = () => openPatientEditor(patient.id, 'obs');
+
+  const syncBtn = $('mgr-sync-btn');
+  if (syncBtn) {
+    syncBtn.onclick = async () => {
+      await syncPatientToCloud(patient);
+      showToast('Dossier synchronisé');
+    };
+  }
+
+  const listEl = $('mgr-evolutions-list');
+  if (!listEl) return;
+  const evos = patient.evolutions || [];
+  listEl.innerHTML = evos.length
+    ? evos
+        .map(
+          (ev, idx) => `
+        <div class="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200">
+          <div class="min-w-0 flex-1">
+            <div class="font-bold text-slate-800 truncate">${escapeHtml(ev.jour || 'Évolution')} — ${escapeHtml(ev.date || '')}</div>
+            <div class="text-[11px] text-slate-500 truncate">${escapeHtml(ev.resume || ev.presentation || '')}</div>
+          </div>
+          <div class="flex gap-1.5 shrink-0">
+            <button type="button" data-mgr-edit="${idx}" class="mgr-edit-evo-btn px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg font-bold text-[11px]">Modifier</button>
+            <button type="button" data-mgr-del="${idx}" class="mgr-del-evo-btn px-2 py-1 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded-lg font-bold text-[11px]">Suppr.</button>
+          </div>
+        </div>
+      `
+        )
+        .join('')
+    : `<div class="text-slate-400 italic py-2">Aucune évolution enregistrée.</div>`;
+
+  listEl.querySelectorAll<HTMLButtonElement>('.mgr-edit-evo-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.mgrEdit);
+      if (!Number.isNaN(idx)) startEditEvolution(patient.id, idx);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>('.mgr-del-evo-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.mgrDel);
+      if (!Number.isNaN(idx)) void deleteEvolutionAt(patient.id, idx);
+    });
+  });
+}
+
+export function closeRecordsManager(): void {
+  state.managerPatientId = null;
+  state.editingEvoIndex = null;
+  setHidden('records-manager-panel', true);
+  setHidden('mgr-evo-edit-box', true);
+}
+
+function startEditEvolution(patientId: string, evoIndex: number): void {
+  const patient = state.patients.find((p) => p.id === patientId);
+  const ev = patient?.evolutions?.[evoIndex];
+  if (!patient || !ev) return;
+
+  state.managerPatientId = patientId;
+  state.editingEvoIndex = evoIndex;
+  setValue('mgr-edit-evo-jour', ev.jour || '');
+  setValue('mgr-edit-evo-resume', ev.resume || '');
+  setValue('mgr-edit-evo-pres', ev.presentation || '');
+  setValue('mgr-edit-evo-cat', ev.cat || '');
+  setHidden('mgr-evo-edit-box', false);
+}
+
+export function cancelEditEvolution(): void {
+  state.editingEvoIndex = null;
+  setHidden('mgr-evo-edit-box', true);
+}
+
+export async function saveEditedEvolution(): Promise<void> {
+  if (!state.managerPatientId || state.editingEvoIndex === null) return;
+  const patient = state.patients.find((p) => p.id === state.managerPatientId);
+  if (!patient) return;
+
+  const evos = [...(patient.evolutions || [])];
+  const target = evos[state.editingEvoIndex];
+  if (!target) return;
+
+  evos[state.editingEvoIndex] = {
+    ...target,
+    jour: getValue('mgr-edit-evo-jour'),
+    resume: getValue('mgr-edit-evo-resume'),
+    presentation: getValue('mgr-edit-evo-pres'),
+    cat: getValue('mgr-edit-evo-cat'),
+  };
+
+  const updated: PatientRecord = { ...patient, evolutions: evos };
+  await upsertAndSavePatient(updated);
+  state.editingEvoIndex = null;
+  setHidden('mgr-evo-edit-box', true);
+  openRecordsManager(updated.id);
+  showToast('Évolution mise à jour');
+}
+
+async function deleteEvolutionAt(patientId: string, evoIndex: number): Promise<void> {
+  const patient = state.patients.find((p) => p.id === patientId);
+  if (!patient) return;
+
+  const evos = [...(patient.evolutions || [])];
+  evos.splice(evoIndex, 1);
+  const updated: PatientRecord = { ...patient, evolutions: evos };
+  await upsertAndSavePatient(updated);
+
+  if (state.currentPatientId === patientId) {
+    setText('evo-count', String(updated.evolutions.length));
+    renderEvoHistoryList(updated);
+  }
+  if (state.managerPatientId === patientId) {
+    openRecordsManager(patientId);
+  }
+  showToast('Évolution supprimée');
+}
+
+function getTemplatesStorageKey(): string {
+  return `medobs_user_templates_${getActiveUserId()}`;
+}
+
+function saveLocalUserTemplates(): void {
+  try {
+    localStorage.setItem(getTemplatesStorageKey(), JSON.stringify(state.userTemplates));
+  } catch (err) {
+    console.warn('Sauvegarde locale templates impossible :', err);
+  }
+}
+
+export async function syncUserTemplatesFromCloud(): Promise<void> {
+  const uid = getActiveUserId();
+  const local = safeJsonParse<UserTemplate[]>(localStorage.getItem(getTemplatesStorageKey()), []);
+
+  if (local.length > 0) {
+    state.userTemplates = local;
+  } else {
+    state.userTemplates = DEFAULT_TEMPLATES.map((tpl, idx) => ({
+      id: `tpl_default_${idx}_${uid}`,
+      ownerUid: uid,
+      name: tpl.name,
+      category: tpl.category,
+      content: tpl.content,
+      updatedAt: new Date().toISOString(),
+    }));
+    saveLocalUserTemplates();
+  }
+
+  if (!isOfflineMode() && db && uid !== 'local_user') {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'user_templates'), where('ownerUid', '==', uid))
+      );
+      if (!snap.empty) {
+        state.userTemplates = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<UserTemplate, 'id'>),
+        }));
+        saveLocalUserTemplates();
+      }
+    } catch (err) {
+      console.warn('Chargement templates Firestore impossible :', err);
+    }
+  }
+
+  renderUserTemplatesUI();
+}
+
+function renderUserTemplatesUI(): void {
+  const select = $input('user-template-select') as HTMLSelectElement | null;
+  if (select) {
+    const cur = select.value;
+    select.innerHTML =
+      `<option value="">-- Insérer un modèle de mon compte --</option>` +
+      state.userTemplates
+        .map(
+          (t) =>
+            `<option value="${escapeHtml(t.id)}">[${escapeHtml(t.category.toUpperCase())}] ${escapeHtml(t.name)}</option>`
+        )
+        .join('');
+    if (cur && state.userTemplates.some((t) => t.id === cur)) {
+      select.value = cur;
+    }
+  }
+
+  setText('user-templates-count', `${state.userTemplates.length} modèle(s)`);
+  const listEl = $('user-templates-list');
+  if (!listEl) return;
+
+  listEl.innerHTML = state.userTemplates.length
+    ? state.userTemplates
+        .map(
+          (t) => `
+        <div class="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 border border-slate-200">
+          <div class="min-w-0 flex-1">
+            <div class="font-bold text-slate-800 truncate">${escapeHtml(t.name)}</div>
+            <div class="text-[10px] text-slate-500 uppercase">${escapeHtml(t.category)}</div>
+          </div>
+          <div class="flex gap-1.5 shrink-0">
+            <button type="button" data-tpl-edit="${escapeHtml(t.id)}" class="tpl-edit-btn px-2 py-1 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded font-bold text-[10px]">Éditer</button>
+            <button type="button" data-tpl-del="${escapeHtml(t.id)}" class="tpl-del-btn px-2 py-1 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded font-bold text-[10px]">Suppr.</button>
+          </div>
+        </div>
+      `
+        )
+        .join('')
+    : `<div class="text-slate-400 italic text-[11px]">Aucun modèle enregistré.</div>`;
+
+  listEl.querySelectorAll<HTMLButtonElement>('.tpl-edit-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.tplEdit) editUserTemplate(btn.dataset.tplEdit);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>('.tpl-del-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.tplDel) void deleteUserTemplate(btn.dataset.tplDel);
+    });
+  });
+}
+
+function editUserTemplate(tplId: string): void {
+  const tpl = state.userTemplates.find((t) => t.id === tplId);
+  if (!tpl) return;
+  setValue('tpl-edit-id', tpl.id);
+  setValue('tpl-name-input', tpl.name);
+  setValue('tpl-category-input', tpl.category);
+  setValue('tpl-content-input', tpl.content);
+}
+
+export async function saveUserTemplateFromUI(): Promise<void> {
+  const name = getValue('tpl-name-input');
+  const category = getValue('tpl-category-input') || 'obs';
+  const content = getValue('tpl-content-input');
+  const editId = getValue('tpl-edit-id');
+
+  if (!name || !content) {
+    showToast('Renseignez un nom et un contenu pour le modèle');
+    return;
+  }
+
+  const uid = getActiveUserId();
+  const tpl: UserTemplate = {
+    id: editId || `tpl_${Date.now()}`,
+    ownerUid: uid,
+    name,
+    category,
+    content,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const idx = state.userTemplates.findIndex((t) => t.id === tpl.id);
+  if (idx >= 0) {
+    state.userTemplates[idx] = tpl;
+  } else {
+    state.userTemplates.unshift(tpl);
+  }
+
+  saveLocalUserTemplates();
+  renderUserTemplatesUI();
+
+  if (!isOfflineMode() && db && uid !== 'local_user') {
+    try {
+      await setDoc(doc(db, 'user_templates', tpl.id), tpl, { merge: true });
+    } catch (err) {
+      console.warn('Sauvegarde template Firestore impossible :', err);
+    }
+  }
+
+  setValue('tpl-edit-id', '');
+  setValue('tpl-name-input', '');
+  setValue('tpl-content-input', '');
+  showToast('Modèle enregistré');
+}
+
+export function loadCurrentFormAsNewTemplate(): void {
+  const content = getValue('field-obs-medicale') || buildObservationFromFormOrPatient();
+  setValue('tpl-edit-id', '');
+  setValue('tpl-name-input', `Modèle ${getValue('field-motif') || 'Clinique'}`);
+  setValue('tpl-category-input', 'obs');
+  setValue('tpl-content-input', content);
+  showToast('Observation actuelle copiée dans l’éditeur de modèle');
+}
+
+async function deleteUserTemplate(tplId: string): Promise<void> {
+  state.userTemplates = state.userTemplates.filter((t) => t.id !== tplId);
+  saveLocalUserTemplates();
+  renderUserTemplatesUI();
+
+  if (!isOfflineMode() && db && getActiveUserId() !== 'local_user') {
+    try {
+      await deleteDoc(doc(db, 'user_templates', tplId));
+    } catch {
+      // ignore
+    }
+  }
+  showToast('Modèle supprimé');
+}
+
+export async function resetAccountTemplates(): Promise<void> {
+  const uid = getActiveUserId();
+  state.userTemplates = DEFAULT_TEMPLATES.map((tpl, idx) => ({
+    id: `tpl_default_${idx}_${uid}`,
+    ownerUid: uid,
+    name: tpl.name,
+    category: tpl.category,
+    content: tpl.content,
+    updatedAt: new Date().toISOString(),
+  }));
+  saveLocalUserTemplates();
+  renderUserTemplatesUI();
+  setValue('tpl-edit-id', '');
+  setValue('tpl-name-input', '');
+  setValue('tpl-content-input', '');
+  showToast('Modèles réinitialisés');
+}
+
+export function applySelectedUserTemplate(targetTextareaId = 'field-obs-medicale'): void {
+  const tplId = getValue('user-template-select');
+  if (!tplId) {
+    showToast('Sélectionnez un modèle dans la liste');
+    return;
+  }
+  const tpl = state.userTemplates.find((t) => t.id === tplId);
+  if (!tpl) return;
+
+  const filled = tpl.content
+    .replace(/\{\{NOM\}\}/gi, getValue('field-nom') || '-')
+    .replace(/\{\{PRENOM\}\}/gi, getValue('field-prenom') || '-')
+    .replace(/\{\{AGE\}\}/gi, getValue('field-age') || '-')
+    .replace(/\{\{MOTIF\}\}/gi, getValue('field-motif') || '-')
+    .replace(/\{\{SALLE\}\}/gi, getValue('field-salle') || '-')
+    .replace(/\{\{LIT\}\}/gi, getValue('field-lit') || '-');
+
+  const targetId =
+    tpl.category === 'evo'
+      ? 'evo-presentation-text'
+      : tpl.category === 'cat'
+      ? 'field-traitement'
+      : targetTextareaId;
+
+  const el = $input(targetId);
+  if (el) {
+    el.value = el.value.trim() ? `${el.value.trim()}\n\n${filled}` : filled;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  showToast(`Modèle "${tpl.name}" inséré`);
+}
+
+function applyTheme(dark: boolean): void {
+  document.documentElement.classList.toggle('dark', dark);
+  localStorage.setItem(STORAGE_KEYS.theme, dark ? 'dark' : 'light');
+
+  const icon = $('header-theme-icon');
+  if (icon) {
+    icon.className = dark ? 'fa-solid fa-sun text-amber-300' : 'fa-solid fa-moon text-sky-200';
+  }
+  setText('header-theme-label', dark ? 'Clair' : 'Sombre');
+}
+
+export function toggleThemeMode(): void {
+  const isDark = document.documentElement.classList.contains('dark');
+  applyTheme(!isDark);
+}
+
+export function renderAll(): void {
+  renderPatientsList();
+  renderRoomsView();
+  if (state.currentTab === 'presentation') {
+    refreshPresentationTab();
+  }
+}
+
+export function initMedObsApp(): void {
+  if (appInitialized) return;
+  appInitialized = true;
+
+  const savedTheme = localStorage.getItem(STORAGE_KEYS.theme) || localStorage.getItem('medobs_theme');
+  applyTheme(savedTheme === 'dark');
+
+  const savedKey = localStorage.getItem(STORAGE_KEYS.apiKey);
+  if (savedKey) setValue('openrouter-api-key', savedKey);
+  const savedModel = localStorage.getItem(STORAGE_KEYS.apiModel);
+  if (savedModel) setValue('openrouter-model', savedModel);
+
+  $input('openrouter-api-key')?.addEventListener('input', (e) => {
+    localStorage.setItem(STORAGE_KEYS.apiKey, (e.target as HTMLInputElement).value);
+  });
+  $input('openrouter-model')?.addEventListener('change', (e) => {
+    localStorage.setItem(STORAGE_KEYS.apiModel, (e.target as HTMLSelectElement).value);
+  });
+
+  state.patients = loadLocalPatients();
+  state.rooms = loadLocalRooms();
+  state.selectedRoomId = state.rooms[0]?.id || null;
+  state.selectedBedId = state.rooms[0]?.beds?.[0]?.id || null;
+  updateEvoDateDisplay();
+
+  initRoomsModule({
+    getRooms: () => state.rooms,
+    setRooms: (rooms) => {
+      state.rooms = normalizeRoomsCatalog(rooms);
+    },
+    getPatients: () => state.patients,
+    getRoomFilter: () => state.roomFilter,
+    setRoomFilterState: (filter) => {
+      state.roomFilter = filter;
+    },
+    getSelectedRoomId: () => state.selectedRoomId,
+    getSelectedBedId: () => state.selectedBedId,
+    setSelectedRoomBed: (roomId, bedId) => {
+      state.selectedRoomId = roomId;
+      state.selectedBedId = bedId;
+    },
+    getCurrentPatientId: () => state.currentPatientId,
+    setCurrentPatientId: (patientId) => {
+      state.currentPatientId = patientId;
+    },
+    createEmptyPatient,
+    upsertAndSavePatient,
+    saveRoomsOnly: saveLocalRooms,
+    openPatientEditor,
+    fillFormFromPatient,
+    switchFormTab,
+    renderAll,
+  });
+
+  initMessenger({
+    db,
+    getUser: () => {
+      const profile = getAccountProfile();
+      const uid = getActiveUserId();
+      if (isOfflineMode() || uid === 'local_user') {
+        return isOfflineMode()
+          ? {
+              uid: 'local-user',
+              displayName: profile.displayName || 'Mode Local',
+              matricule: profile.matricule || '',
+              email: profile.backupEmail || '',
+            }
+          : null;
+      }
+      return {
+        uid,
+        displayName: profile.displayName || '',
+        matricule: profile.matricule || '',
+        email: profile.backupEmail || '',
+      };
+    },
+    isOffline: isOfflineMode,
+    showToast,
+    onGroupsChanged: (groups) => {
+      refreshSharedGroupSelect(
+        groups.map((g) => ({
+          id: g.id,
+          name: g.name,
+          memberUids: g.memberUids,
+          members: g.memberUids,
+        }))
+      );
+    },
+  });
+
+  initFirebaseAuth({
+    onPatientsMerged: (merged) => {
+      state.patients = merged;
+      saveLocalPatients();
+      syncRoomsCatalogWithPatients();
+      renderAll();
+    },
+    onGroupsUpdated: (groups) => {
+      state.groups = groups;
+      refreshSharedGroupSelect(groups);
+    },
+    onAuthReady: (user) => {
+      bindMessengerUserSession();
+      void syncUserTemplatesFromCloud();
+      if (user) {
+        void syncUserProfile(user);
+      }
+      refreshSharedGroupSelect();
+      renderAll();
+    },
+    onSwitchView: (view) => {
+      switchView(view);
+    },
+    getExportSnapshot: () => ({
+      patients: state.patients,
+      groups: state.groups,
+      roomsCatalog: state.rooms,
+    }),
+  });
+
+  void syncUserTemplatesFromCloud();
+  refreshSharedGroupSelect();
+  renderAll();
+}
