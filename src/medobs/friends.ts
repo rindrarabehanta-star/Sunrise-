@@ -11,10 +11,56 @@ import {
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { isUserCurrentlyOnline, normalizeMatricule } from './firebase-auth';
+import {
+  getAccountProfile,
+  getProfileSyncDiagnostic,
+  isUserCurrentlyOnline,
+  normalizeMatricule,
+} from './firebase-auth';
 import { refreshMessengerPresence, startDirectMessageWithMember } from './messenger';
-import type { FriendUser, PediatrieSubPole, StageId } from './types';
+import type { FriendUser, MessengerConversation, PediatrieSubPole, StageId } from './types';
 import { $, $input, escapeHtml, safeJsonParse, setText, showToast } from './utils';
+
+export const RECOMMENDED_FIRESTORE_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == userId;
+
+      match /{subcol=**} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
+    }
+
+    match /conversations/{convId} {
+      allow read, write: if isSignedIn();
+      match /messages/{msgId} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    match /patients_medobs/{patientId} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /groups/{groupId} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /user_templates/{tplId} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /user_settings/{settingId} {
+      allow read, write: if isSignedIn();
+    }
+  }
+}`;
 
 interface FriendsInitOptions {
   db: Firestore | null;
@@ -34,8 +80,13 @@ const friendsState = {
   searchQuery: '',
   directoryUsers: [] as FriendUser[],
   savedFriends: [] as FriendUser[],
+  conversationPeers: [] as FriendUser[],
   searchResults: [] as FriendUser[],
   searching: false,
+  directoryStatus: 'idle' as 'idle' | 'loading' | 'ok' | 'permission-denied' | 'error',
+  directoryErrorMsg: '',
+  ownDocPresent: false,
+  totalRemoteDocs: 0,
   unsubDirectory: null as Unsubscribe | null,
   unsubFriends: null as Unsubscribe | null,
   refreshTimer: null as ReturnType<typeof setInterval> | null,
@@ -67,10 +118,10 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
   const email = String(data.email || '').trim().toLowerCase();
   const backupEmail = String(data.backupEmail || '').trim().toLowerCase();
   const matricule = normalizeMatricule(String(data.matricule || ''));
+  const rawName = String(data.displayName || '').trim();
   const displayName =
-    String(data.displayName || '').trim() ||
+    (rawName && !rawName.includes('@') ? rawName : '') ||
     matricule ||
-    (email && !email.endsWith('@medobs.local') ? email : '') ||
     'Clinicien';
 
   return {
@@ -89,8 +140,67 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
   };
 }
 
+export function getDirectoryDiagnostic(): {
+  status: string;
+  message: string;
+  totalRemoteDocs: number;
+  ownDocPresent: boolean;
+  otherCount: number;
+} {
+  return {
+    status: friendsState.directoryStatus,
+    message: friendsState.directoryErrorMsg,
+    totalRemoteDocs: friendsState.totalRemoteDocs,
+    ownDocPresent: friendsState.ownDocPresent,
+    otherCount: friendsState.directoryUsers.length,
+  };
+}
+
+export function getKnownDirectoryUsers(): FriendUser[] {
+  const friendIds = new Set(friendsState.savedFriends.map((f) => f.uid));
+  return getAllKnownUsers().sort((a, b) => {
+    const aOn = isUserCurrentlyOnline(a.isOnline, a.lastSeenMs) ? 1 : 0;
+    const bOn = isUserCurrentlyOnline(b.isOnline, b.lastSeenMs) ? 1 : 0;
+    if (aOn !== bOn) return bOn - aOn;
+    const aF = friendIds.has(a.uid) ? 1 : 0;
+    const bF = friendIds.has(b.uid) ? 1 : 0;
+    if (aF !== bF) return bF - aF;
+    return a.displayName.localeCompare(b.displayName, 'fr');
+  });
+}
+
 export function getDirectoryUsersSnapshot(): FriendUser[] {
-  return friendsState.directoryUsers;
+  return getKnownDirectoryUsers();
+}
+
+export function syncPeersFromConversations(convs: MessengerConversation[]): void {
+  const myUid = friendsState.getActiveUid();
+  const peerMap = new Map<string, FriendUser>();
+
+  (convs || []).forEach((conv) => {
+    (conv.membersMeta || []).forEach((m) => {
+      if (!m?.uid || m.uid === myUid || m.uid === 'local-user') return;
+      if (!peerMap.has(m.uid)) {
+        const cleanMat = normalizeMatricule(m.matricule || '');
+        const cleanName = m.name && !m.name.includes('@') ? m.name : '';
+        peerMap.set(m.uid, {
+          uid: m.uid,
+          displayName: cleanName || cleanMat || 'Clinicien',
+          matricule: cleanMat,
+          email: (m.email || '').toLowerCase(),
+          isOnline: false,
+        });
+      }
+    });
+  });
+
+  friendsState.conversationPeers = Array.from(peerMap.values());
+  updateOnlineHeaderBadge();
+  const viewEl = $('view-friends');
+  if (viewEl && !viewEl.classList.contains('hidden')) {
+    renderFriendsViewContent();
+  }
+  friendsState.onDirectoryUpdated?.();
 }
 
 export function isFriendUser(uid: string): boolean {
@@ -110,20 +220,27 @@ function getAllKnownUsers(): FriendUser[] {
   const friendIds = new Set(friendsState.savedFriends.map((f) => f.uid));
   const map = new Map<string, FriendUser>();
 
-  friendsState.directoryUsers.forEach((u) => {
-    if (u.uid && u.uid !== myUid) {
-      map.set(u.uid, { ...u, isFriend: friendIds.has(u.uid) });
+  friendsState.conversationPeers.forEach((p) => {
+    if (p.uid && p.uid !== myUid && p.uid !== 'local-user') {
+      map.set(p.uid, { ...p, isFriend: friendIds.has(p.uid) });
     }
   });
 
   friendsState.savedFriends.forEach((f) => {
-    if (f.uid && f.uid !== myUid && !map.has(f.uid)) {
-      map.set(f.uid, { ...f, isFriend: true });
+    if (f.uid && f.uid !== myUid && f.uid !== 'local-user') {
+      const existing = map.get(f.uid);
+      map.set(f.uid, { ...(existing || f), ...f, isFriend: true });
+    }
+  });
+
+  friendsState.directoryUsers.forEach((u) => {
+    if (u.uid && u.uid !== myUid && u.uid !== 'local-user') {
+      map.set(u.uid, { ...u, isFriend: friendIds.has(u.uid) });
     }
   });
 
   friendsState.searchResults.forEach((r) => {
-    if (r.uid && r.uid !== myUid) {
+    if (r.uid && r.uid !== myUid && r.uid !== 'local-user') {
       const existing = map.get(r.uid);
       map.set(r.uid, { ...(existing || r), ...r, isFriend: friendIds.has(r.uid) });
     }
@@ -211,23 +328,39 @@ export function bindFriendsSession(): void {
   friendsState.savedFriends = loadLocalFriends();
   friendsState.directoryUsers = [];
   friendsState.searchResults = [];
+  friendsState.ownDocPresent = false;
+  friendsState.totalRemoteDocs = 0;
 
   if (canUseCloud() && friendsState.db) {
     const uid = friendsState.getActiveUid();
+    friendsState.directoryStatus = 'loading';
+    friendsState.directoryErrorMsg = '';
     const qUsers = query(collection(friendsState.db, 'users'), limit(500));
     friendsState.unsubDirectory = onSnapshot(
       qUsers,
       (snap) => {
-        friendsState.directoryUsers = snap.docs
-          .map((d) => normalizeUserDoc(String(d.data().uid || d.id), d.data()))
-          .filter((u) => u.uid !== uid);
+        const mapped = snap.docs.map((d) => normalizeUserDoc(String(d.data().uid || d.id), d.data()));
+        friendsState.totalRemoteDocs = mapped.length;
+        friendsState.ownDocPresent = mapped.some((u) => u.uid === uid);
+        friendsState.directoryUsers = mapped.filter((u) => u.uid !== uid);
+        friendsState.directoryStatus = 'ok';
+        friendsState.directoryErrorMsg = '';
         updateOnlineHeaderBadge();
         renderFriendsViewContent();
         refreshMessengerPresence();
         friendsState.onDirectoryUpdated?.();
       },
       (err) => {
-        console.warn('Écoute annuaire utilisateurs impossible :', err);
+        const code = (err as { code?: string })?.code || '';
+        const msg = err instanceof Error ? err.message : String(err);
+        friendsState.directoryStatus =
+          code.includes('permission-denied') || msg.toLowerCase().includes('permission')
+            ? 'permission-denied'
+            : 'error';
+        friendsState.directoryErrorMsg = msg;
+        console.warn('Écoute annuaire utilisateurs impossible :', code, msg);
+        renderFriendsViewContent();
+        friendsState.onDirectoryUpdated?.();
       }
     );
 
@@ -249,6 +382,9 @@ export function bindFriendsSession(): void {
         console.warn('Écoute liste amis impossible :', err);
       }
     );
+  } else {
+    friendsState.directoryStatus = 'idle';
+    friendsState.directoryErrorMsg = '';
   }
 
   friendsState.refreshTimer = setInterval(() => {
@@ -276,18 +412,34 @@ export async function refreshFirebaseDirectory(): Promise<void> {
 
   const uid = friendsState.getActiveUid();
   friendsState.searching = true;
+  friendsState.directoryStatus = 'loading';
   renderFriendsViewContent();
   try {
     const snap = await getDocs(query(collection(friendsState.db, 'users'), limit(500)));
-    friendsState.directoryUsers = snap.docs
-      .map((d) => normalizeUserDoc(String(d.data().uid || d.id), d.data()))
-      .filter((u) => u.uid !== uid);
+    const mapped = snap.docs.map((d) => normalizeUserDoc(String(d.data().uid || d.id), d.data()));
+    friendsState.totalRemoteDocs = mapped.length;
+    friendsState.ownDocPresent = mapped.some((u) => u.uid === uid);
+    friendsState.directoryUsers = mapped.filter((u) => u.uid !== uid);
+    friendsState.directoryStatus = 'ok';
+    friendsState.directoryErrorMsg = '';
     updateOnlineHeaderBadge();
     friendsState.onDirectoryUpdated?.();
-    showToast(`${friendsState.directoryUsers.length} utilisateur(s) inscrit(s) chargés`);
+    showToast(`${friendsState.directoryUsers.length} autre(s) inscrit(s) chargés`);
   } catch (err) {
-    console.warn('Chargement annuaire Firebase impossible :', err);
-    showToast("Impossible de lire l'annuaire Firebase");
+    const code = (err as { code?: string })?.code || '';
+    const msg = err instanceof Error ? err.message : String(err);
+    friendsState.directoryStatus =
+      code.includes('permission-denied') || msg.toLowerCase().includes('permission')
+        ? 'permission-denied'
+        : 'error';
+    friendsState.directoryErrorMsg = msg;
+    console.warn('Chargement annuaire Firebase impossible :', code, msg);
+    friendsState.onDirectoryUpdated?.();
+    showToast(
+      friendsState.directoryStatus === 'permission-denied'
+        ? "Accès bloqué par les règles Firestore sur 'users'"
+        : "Impossible de lire l'annuaire Firebase"
+    );
   } finally {
     friendsState.searching = false;
     renderFriendsViewContent();
@@ -357,9 +509,27 @@ async function queryUsersByIdentifier(raw: string, preferredMethod: 'auto' | 'ma
     }
   });
 
-  // 2. Requêtes exactes Firestore
+  // 2. Requêtes Firestore (exactes + lecture annuaire si non encore chargé)
   if (canUseCloud() && friendsState.db) {
     const queries: Promise<void>[] = [];
+
+    if (friendsState.directoryUsers.length === 0 && friendsState.directoryStatus !== 'permission-denied') {
+      queries.push(
+        getDocs(query(collection(friendsState.db, 'users'), limit(500))).then((snap) => {
+          const mapped = snap.docs.map((d) => normalizeUserDoc(String(d.data().uid || d.id), d.data()));
+          friendsState.totalRemoteDocs = mapped.length;
+          friendsState.ownDocPresent = mapped.some((u) => u.uid === myUid);
+          friendsState.directoryUsers = mapped.filter((u) => u.uid !== myUid);
+          friendsState.directoryStatus = 'ok';
+          friendsState.directoryErrorMsg = '';
+          mapped.forEach((u) => {
+            if (u.uid !== myUid && matchesSearchQuery(u, clean)) {
+              foundMap.set(u.uid, u);
+            }
+          });
+        })
+      );
+    }
 
     if (preferredMethod === 'email' || (preferredMethod === 'auto' && lower.includes('@'))) {
       queries.push(
@@ -545,9 +715,10 @@ export async function removeFriendUser(friendUid: string): Promise<void> {
 }
 
 async function openChatWithFriend(user: FriendUser): Promise<void> {
+  const safeName = user.displayName && !user.displayName.includes('@') ? user.displayName : '';
   await startDirectMessageWithMember({
     uid: user.uid,
-    name: user.displayName || user.matricule || user.email || 'Collègue',
+    name: safeName || user.matricule || 'Collègue',
     matricule: user.matricule || '',
     email: user.email || user.backupEmail || '',
   });
@@ -557,6 +728,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
   const online = isUserCurrentlyOnline(u.isOnline, u.lastSeenMs);
   const isFriend = friendIds.has(u.uid);
   const statusLabel = formatLastSeen(u);
+  const safeDisplayName = u.displayName && !u.displayName.includes('@') ? u.displayName : u.matricule || 'Clinicien';
 
   return `
     <div class="p-3 rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-wrap items-center justify-between gap-3">
@@ -565,7 +737,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
           <div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-xs ${
             online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
           }">
-            ${escapeHtml((u.displayName || '?').slice(0, 2).toUpperCase())}
+            ${escapeHtml((safeDisplayName || '?').slice(0, 2).toUpperCase())}
           </div>
           <span class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
             online ? 'bg-emerald-500' : 'bg-slate-400'
@@ -573,7 +745,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
         </div>
         <div class="min-w-0 flex-1 space-y-0.5">
           <div class="flex items-center gap-1.5 flex-wrap">
-            <span class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(u.displayName)}</span>
+            <span class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(safeDisplayName)}</span>
             ${
               u.matricule
                 ? `<span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-medical-700 border border-sky-200">${escapeHtml(u.matricule)}</span>`
@@ -600,7 +772,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
             }
           </div>
           <div class="text-[11px] text-slate-500 truncate">
-            ${escapeHtml(u.email || u.backupEmail || 'Inscrit par matricule sur Firebase')}
+            ${escapeHtml(u.matricule ? `Matricule : ${u.matricule}` : 'Inscrit Firebase')}
           </div>
         </div>
       </div>
@@ -630,6 +802,81 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
   `;
 }
 
+function renderSelfStatusBanner(cloudOk: boolean): void {
+  const el = $('friends-self-status');
+  if (!el) return;
+
+  const profile = getAccountProfile();
+  const profileSync = getProfileSyncDiagnostic();
+  const myUid = friendsState.getActiveUid();
+  const myName = profile.displayName || profile.matricule || 'Clinicien';
+  const myMat = normalizeMatricule(profile.matricule || '');
+
+  if (!cloudOk) {
+    el.innerHTML = `
+      <div class="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <span class="font-bold">Mode local actif</span> — Connectez-vous avec un compte Firebase pour publier votre profil et voir les collègues inscrits.
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const syncBlocked =
+    profileSync.status === 'permission-denied' || friendsState.directoryStatus === 'permission-denied';
+  const isPublished = profileSync.status === 'ok' || friendsState.ownDocPresent;
+
+  el.innerHTML = `
+    <div class="p-2.5 rounded-xl ${
+      syncBlocked
+        ? 'bg-rose-50 border-rose-200 text-rose-900'
+        : isPublished
+        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+        : 'bg-sky-50 border-sky-200 text-sky-900'
+    } border text-xs flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <span class="font-bold">Mon profil : ${escapeHtml(myName)}</span>
+        ${
+          myMat
+            ? `<span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">${escapeHtml(myMat)}</span>`
+            : `<span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900">Matricule non renseigné</span>`
+        }
+        <span class="text-[11px] opacity-85 truncate">
+          ${
+            syncBlocked
+              ? 'Lecture/écriture bloquée par les règles Firestore.'
+              : isPublished
+              ? `Visible dans l'annuaire Firebase (${friendsState.totalRemoteDocs} profil(s) au total).`
+              : 'Synchronisation du profil en cours...'
+          }
+        </span>
+      </div>
+      <span class="font-mono text-[10px] opacity-70 truncate">UID : ${escapeHtml(myUid)}</span>
+    </div>
+  `;
+}
+
+function buildPermissionDeniedCard(): string {
+  return `
+    <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 space-y-2.5 text-xs">
+      <div class="font-extrabold text-sm flex items-center gap-2">
+        <i class="fa-solid fa-shield-halved text-rose-600"></i>
+        <span>Accès à l&apos;annuaire bloqué par les règles Firestore</span>
+      </div>
+      <p class="leading-relaxed">
+        Votre projet Firebase (<span class="font-mono font-bold">pulse-77283</span>) refuse actuellement la lecture de la collection <span class="font-mono font-bold">users</span> aux autres comptes connectés.
+        Pour que chacun voie les inscrits Firebase et puisse leur envoyer des messages, mettez à jour les règles dans la console Firebase (Firestore Database &gt; Règles).
+      </p>
+      <div class="flex flex-wrap gap-2">
+        <button type="button" id="friends-copy-rules-btn" class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm">
+          <i class="fa-regular fa-copy"></i><span>Copier les règles Firestore recommandées</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 export function renderFriendsViewContent(): void {
   const container = $('friends-list-container');
   if (!container) return;
@@ -637,11 +884,19 @@ export function renderFriendsViewContent(): void {
   const cloudOk = canUseCloud();
   const cloudBadge = $('friends-cloud-badge');
   if (cloudBadge) {
-    cloudBadge.textContent = cloudOk ? 'Annuaire Firebase actif' : 'Mode Local (hors-ligne)';
-    cloudBadge.className = cloudOk
-      ? 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800'
-      : 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-900';
+    if (!cloudOk) {
+      cloudBadge.textContent = 'Mode Local (hors-ligne)';
+      cloudBadge.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-900';
+    } else if (friendsState.directoryStatus === 'permission-denied') {
+      cloudBadge.textContent = 'Règles Firestore requises';
+      cloudBadge.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-rose-100 text-rose-800';
+    } else {
+      cloudBadge.textContent = 'Annuaire Firebase actif';
+      cloudBadge.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800';
+    }
   }
+
+  renderSelfStatusBanner(cloudOk);
 
   const friendIds = new Set(friendsState.savedFriends.map((f) => f.uid));
   const allUsers = getAllKnownUsers();
@@ -664,7 +919,7 @@ export function renderFriendsViewContent(): void {
 
   setText('friends-stat-online', String(onlineUsers.length));
   setText('friends-stat-friends', String(friendsList.length));
-  setText('friends-stat-total', String(friendsState.directoryUsers.length));
+  setText('friends-stat-total', String(allUsers.length));
 
   let itemsToRender: FriendUser[] = [];
   const q = friendsState.searchQuery;
@@ -689,6 +944,12 @@ export function renderFriendsViewContent(): void {
     return;
   }
 
+  const profileSync = getProfileSyncDiagnostic();
+  const hasPermissionBlock =
+    cloudOk &&
+    (friendsState.directoryStatus === 'permission-denied' || profileSync.status === 'permission-denied');
+  const diagnosticHtml = hasPermissionBlock ? buildPermissionDeniedCard() : '';
+
   if (!itemsToRender.length) {
     const emptyMsg = q
       ? `Aucun compte trouvé pour "${escapeHtml(q)}".`
@@ -696,15 +957,35 @@ export function renderFriendsViewContent(): void {
       ? 'Aucun autre clinicien en ligne pour le moment.'
       : friendsState.activeTab === 'friends'
       ? "Votre liste d'amis est vide. Ajoutez un collègue par matricule ou e-mail ci-dessus, ou cliquez sur Ajouter dans l'onglet Inscrits Firebase."
+      : hasPermissionBlock
+      ? "Impossible de lister les comptes inscrits tant que la règle Firestore sur 'users' n'est pas autorisée."
       : cloudOk
-      ? 'Aucun autre compte inscrit visible dans Firebase pour le moment.'
+      ? "Aucun autre compte inscrit visible dans la collection 'users' pour le moment. Chaque collègue apparaît automatiquement ici et dans Messenger dès qu'il se connecte avec son compte Firebase."
       : "Connectez-vous à un compte Firebase pour parcourir tous les utilisateurs inscrits par matricule.";
 
-    container.innerHTML = `<div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-400">${emptyMsg}</div>`;
+    container.innerHTML = `
+      ${diagnosticHtml}
+      <div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-500">${emptyMsg}</div>
+    `;
+    const copyBtn = $('friends-copy-rules-btn');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText?.(RECOMMENDED_FIRESTORE_RULES);
+        showToast('Règles Firestore copiées dans le presse-papiers');
+      });
+    }
     return;
   }
 
-  container.innerHTML = itemsToRender.map((u) => renderUserRowHtml(u, friendIds)).join('');
+  container.innerHTML = diagnosticHtml + itemsToRender.map((u) => renderUserRowHtml(u, friendIds)).join('');
+
+  const copyRulesBtn = $('friends-copy-rules-btn');
+  if (copyRulesBtn) {
+    copyRulesBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText?.(RECOMMENDED_FIRESTORE_RULES);
+      showToast('Règles Firestore copiées dans le presse-papiers');
+    });
+  }
 
   const byUid = new Map(itemsToRender.map((u) => [u.uid, u]));
 

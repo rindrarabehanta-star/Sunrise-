@@ -66,10 +66,18 @@ try {
   console.warn('Mode local de secours activé :', e);
 }
 
+export interface ProfileSyncDiagnostic {
+  status: 'idle' | 'ok' | 'permission-denied' | 'error';
+  errorCode: string;
+  errorMessage: string;
+  lastSyncAt: number;
+}
+
 export interface AuthCallbacks {
   onPatientsMerged: (patients: PatientRecord[]) => void;
   onGroupsUpdated: (groups: GroupRecord[]) => void;
   onAuthReady: (user: User | null) => void;
+  onProfileSynced?: (diag: ProfileSyncDiagnostic) => void;
   onSwitchView: (view: 'stages' | 'rooms' | 'list' | 'form') => void;
   getExportSnapshot: () => {
     patients: PatientRecord[];
@@ -84,6 +92,16 @@ let unsubscribeShared: Unsubscribe | null = null;
 let unsubscribeGroups: Unsubscribe | null = null;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let offlineMode = false;
+let profileSyncState: ProfileSyncDiagnostic = {
+  status: 'idle',
+  errorCode: '',
+  errorMessage: '',
+  lastSyncAt: 0,
+};
+
+export function getProfileSyncDiagnostic(): ProfileSyncDiagnostic {
+  return { ...profileSyncState };
+}
 
 export function isUserCurrentlyOnline(isOnline?: boolean, lastSeenMs?: number): boolean {
   if (!isOnline || !lastSeenMs) return false;
@@ -148,7 +166,7 @@ export function updateAccountHeaderUI(user: User | null = null): void {
   const savedMat = normalizeMatricule(accountProfile?.matricule || '');
 
   if (activeUser && !offlineMode) {
-    setText('header-account-label', savedMat || savedName || activeUser.email || 'Compte');
+    setText('header-account-label', savedMat || savedName || 'Compte');
     setText('sync-status', 'Cloud actif');
   } else {
     setText('header-account-label', savedMat || savedName || 'Mode Local');
@@ -383,8 +401,28 @@ async function validateOrClaimSingleDevice(
   }
 }
 
-export async function syncUserProfile(user: User, opts: { forceDevice?: boolean } = {}): Promise<void> {
-  if (!db || !user) return;
+function sanitizeStageHistory(raw?: StageHistoryEntry[]): StageHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => ({
+    id: String(item.id || ''),
+    stageId: item.stageId,
+    stageName: String(item.stageName || ''),
+    subPole: item.subPole || '',
+    startDate: String(item.startDate || ''),
+    endDate: String(item.endDate || ''),
+    validatedAt: String(item.validatedAt || ''),
+    withdrawnAt: String(item.withdrawnAt || ''),
+    status: item.status === 'withdrawn' ? 'withdrawn' : 'active',
+  }));
+}
+
+export async function syncUserProfile(
+  user: User,
+  opts: { forceDevice?: boolean } = {}
+): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> {
+  if (!db || !user) {
+    return { ok: false, errorCode: 'no-db', errorMessage: 'Firestore indisponible' };
+  }
   try {
     const devId = getOrCreateDeviceId();
     const savedMat = normalizeMatricule(accountProfile?.matricule || '');
@@ -406,7 +444,7 @@ export async function syncUserProfile(user: User, opts: { forceDevice?: boolean 
       stageStartDate: accountProfile?.stageStartDate || '',
       stageEndDate: accountProfile?.stageEndDate || '',
       validatedStageId: accountProfile?.validatedStageId || '',
-      stageHistory: Array.isArray(accountProfile?.stageHistory) ? accountProfile.stageHistory : [],
+      stageHistory: sanitizeStageHistory(accountProfile?.stageHistory),
       personalizedStages: Array.isArray(accountProfile?.personalizedStages)
         ? accountProfile.personalizedStages
         : ['psychiatrie'],
@@ -420,8 +458,26 @@ export async function syncUserProfile(user: User, opts: { forceDevice?: boolean 
     if (opts.forceDevice) {
       localStorage.setItem(`medobs_active_device_${user.uid}`, devId);
     }
-  } catch {
-    // Non-blocking
+    profileSyncState = {
+      status: 'ok',
+      errorCode: '',
+      errorMessage: '',
+      lastSyncAt: nowMs,
+    };
+    callbacks?.onProfileSynced?.(getProfileSyncDiagnostic());
+    return { ok: true };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || 'unknown';
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn('Synchronisation profil users/{uid} impossible :', code, message);
+    profileSyncState = {
+      status: code.includes('permission-denied') ? 'permission-denied' : 'error',
+      errorCode: code,
+      errorMessage: message,
+      lastSyncAt: Date.now(),
+    };
+    callbacks?.onProfileSynced?.(getProfileSyncDiagnostic());
+    return { ok: false, errorCode: code, errorMessage: message };
   }
 }
 
@@ -529,7 +585,12 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
         setHidden('app-container', false);
         callbacks?.onSwitchView('stages');
       }
-      if (db && accountProfile.validatedStageId === undefined) {
+      if (
+        db &&
+        (accountProfile.validatedStageId === undefined ||
+          !accountProfile.displayName ||
+          !accountProfile.matricule)
+      ) {
         try {
           const userSnap = await getDoc(doc(db, 'users', user.uid));
           if (userSnap.exists()) {
@@ -537,15 +598,33 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
             const remoteValidated = typeof d.validatedStageId === 'string' ? (d.validatedStageId as StageId | '') : '';
             const remoteCurrent = typeof d.currentStageId === 'string' ? (d.currentStageId as StageId | '') : '';
             const remoteHistory = Array.isArray(d.stageHistory) ? (d.stageHistory as StageHistoryEntry[]) : [];
+            const remoteName = typeof d.displayName === 'string' ? d.displayName : '';
+            const remoteMat = typeof d.matricule === 'string' ? normalizeMatricule(d.matricule) : '';
+            const remoteBackup = typeof d.backupEmail === 'string' ? d.backupEmail : '';
             saveProfileLocal({
-              validatedStageId: remoteValidated,
-              currentStageId: remoteCurrent,
-              currentStageName: typeof d.currentStageName === 'string' ? d.currentStageName : '',
-              currentStageSubPole: (typeof d.currentStageSubPole === 'string' ? d.currentStageSubPole : '') as PediatrieSubPole | '',
-              stageStartDate: typeof d.stageStartDate === 'string' ? d.stageStartDate : '',
-              stageEndDate: typeof d.stageEndDate === 'string' ? d.stageEndDate : '',
-              stageHistory: remoteHistory,
+              displayName: accountProfile.displayName || remoteName,
+              matricule: accountProfile.matricule || remoteMat,
+              backupEmail: accountProfile.backupEmail || remoteBackup,
+              validatedStageId:
+                accountProfile.validatedStageId !== undefined ? accountProfile.validatedStageId : remoteValidated,
+              currentStageId: accountProfile.currentStageId || remoteCurrent,
+              currentStageName:
+                accountProfile.currentStageName ||
+                (typeof d.currentStageName === 'string' ? d.currentStageName : ''),
+              currentStageSubPole:
+                accountProfile.currentStageSubPole ||
+                ((typeof d.currentStageSubPole === 'string' ? d.currentStageSubPole : '') as PediatrieSubPole | ''),
+              stageStartDate:
+                accountProfile.stageStartDate ||
+                (typeof d.stageStartDate === 'string' ? d.stageStartDate : ''),
+              stageEndDate:
+                accountProfile.stageEndDate || (typeof d.stageEndDate === 'string' ? d.stageEndDate : ''),
+              stageHistory:
+                Array.isArray(accountProfile.stageHistory) && accountProfile.stageHistory.length > 0
+                  ? accountProfile.stageHistory
+                  : remoteHistory,
             });
+            updateAccountHeaderUI(user);
           }
         } catch {
           // non-blocking
@@ -557,6 +636,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       callbacks?.onAuthReady(user);
     } else {
       detachListeners();
+      profileSyncState = { status: 'idle', errorCode: '', errorMessage: '', lastSyncAt: 0 };
       updateAccountHeaderUI(null);
       callbacks?.onAuthReady(null);
     }

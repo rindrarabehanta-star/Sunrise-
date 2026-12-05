@@ -20,17 +20,22 @@ import {
 import {
   addFriendUser,
   bindFriendsSession,
+  getDirectoryDiagnostic,
   getDirectoryUsersSnapshot,
+  getKnownDirectoryUsers,
   initFriendsModule,
   isDirectoryUserOnline,
   isFriendUser,
   openFriendsView,
+  refreshFirebaseDirectory,
   renderFriendsViewContent,
+  syncPeersFromConversations,
 } from './friends';
 import {
   bindMessengerUserSession,
   getMessengerGroups,
   initMessenger,
+  refreshMessengerDirectoryUI,
   startDirectMessageWithMember,
 } from './messenger';
 import {
@@ -1967,6 +1972,10 @@ export function initMedObsApp(): void {
       openFriendsView();
     },
     isUserOnline: (uid) => isDirectoryUserOnline(uid),
+    getDirectoryUsers: getKnownDirectoryUsers,
+    getDirectoryDiagnostic,
+    refreshDirectory: refreshFirebaseDirectory,
+    onConversationsSynced: (convs) => syncPeersFromConversations(convs),
   });
 
   initFriendsModule({
@@ -1974,7 +1983,10 @@ export function initMedObsApp(): void {
     getActiveUid: getActiveUserId,
     isOffline: isOfflineMode,
     onOpenFriendsView: () => switchView('friends'),
-    onDirectoryUpdated: () => renderStagesView(),
+    onDirectoryUpdated: () => {
+      renderStagesView();
+      refreshMessengerDirectoryUI();
+    },
   });
 
   initSettingsModule({
@@ -1999,6 +2011,10 @@ export function initMedObsApp(): void {
     onGroupsUpdated: (groups) => {
       state.groups = groups;
       refreshSharedGroupSelect(groups);
+    },
+    onProfileSynced: () => {
+      renderFriendsViewContent();
+      refreshMessengerDirectoryUI();
     },
     onAuthReady: (user) => {
       bindStagesUserSession();

@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import type {
   DeletedMessengerEntry,
+  FriendUser,
   MessengerAttachment,
   MessengerConversation,
   MessengerMember,
@@ -40,6 +41,10 @@ interface MessengerInitOptions {
   onGroupsChanged?: (groups: MessengerConversation[]) => void;
   onOpenFriends?: () => void;
   isUserOnline?: (uid: string) => boolean;
+  getDirectoryUsers?: () => FriendUser[];
+  getDirectoryDiagnostic?: () => { status: string; message: string };
+  refreshDirectory?: () => Promise<void>;
+  onConversationsSynced?: (convs: MessengerConversation[]) => void;
 }
 
 const msgState = {
@@ -50,12 +55,18 @@ const msgState = {
   onGroupsChanged: undefined as ((groups: MessengerConversation[]) => void) | undefined,
   onOpenFriends: undefined as (() => void) | undefined,
   isUserOnline: (() => false) as (uid: string) => boolean,
+  getDirectoryUsers: (() => []) as () => FriendUser[],
+  getDirectoryDiagnostic: (() => ({ status: 'idle', message: '' })) as () => { status: string; message: string },
+  refreshDirectory: undefined as (() => Promise<void>) | undefined,
+  onConversationsSynced: undefined as ((convs: MessengerConversation[]) => void) | undefined,
   conversations: [] as MessengerConversation[],
   currentMessages: [] as MessengerMessage[],
   deletedHistory: [] as DeletedMessengerEntry[],
   activeConvId: null as string | null,
   activeTab: 'all' as 'all' | 'dm' | 'group',
   searchQuery: '',
+  dmFilterQuery: '',
+  selectedGroupMemberUids: new Set<string>(),
   showTrashView: false,
   trashFilter: 'all' as 'all' | 'message' | 'conversation',
   trashSearchQuery: '',
@@ -75,9 +86,10 @@ function normMat(v: string): string {
 function getMe(): MessengerMember {
   const u = msgState.getUser() || { uid: 'local-user' };
   const uid = u.uid || 'local-user';
+  const cleanName = u.displayName && !u.displayName.includes('@') ? u.displayName : '';
   return {
     uid,
-    name: u.displayName || u.matricule || u.email || (uid === 'local-user' ? 'Mode Local' : 'Clinicien'),
+    name: cleanName || normMat(u.matricule || '') || (uid === 'local-user' ? 'Mode Local' : 'Clinicien'),
     matricule: normMat(u.matricule || ''),
     email: String(u.email || '').trim().toLowerCase(),
   };
@@ -257,6 +269,18 @@ export function initMessenger(opts: MessengerInitOptions): void {
   if (opts.isUserOnline) {
     msgState.isUserOnline = opts.isUserOnline;
   }
+  if (opts.getDirectoryUsers) {
+    msgState.getDirectoryUsers = opts.getDirectoryUsers;
+  }
+  if (opts.getDirectoryDiagnostic) {
+    msgState.getDirectoryDiagnostic = opts.getDirectoryDiagnostic;
+  }
+  if (opts.refreshDirectory) {
+    msgState.refreshDirectory = opts.refreshDirectory;
+  }
+  if (opts.onConversationsSynced) {
+    msgState.onConversationsSynced = opts.onConversationsSynced;
+  }
 
   loadLocalData();
   buildMessengerShellUI();
@@ -268,6 +292,19 @@ export function refreshMessengerPresence(): void {
   if (isMessengerOpen() || msgState.activeConvId) {
     renderConversationsList();
     renderActiveHeader();
+    renderNewModalUsersList();
+    renderGroupPickerUsers();
+  }
+}
+
+export function refreshMessengerDirectoryUI(): void {
+  if (!msgState.uiBuilt) return;
+  renderConversationsList();
+  renderNewModalUsersList();
+  renderGroupPickerUsers();
+  const drawer = document.getElementById('msg-group-drawer');
+  if (drawer && !drawer.classList.contains('hidden')) {
+    toggleGroupInfoDrawer(true);
   }
 }
 
@@ -310,6 +347,7 @@ export function bindMessengerUserSession(): void {
       list.sort((a, b) => (b.lastMessageAtMs || 0) - (a.lastMessageAtMs || 0));
       msgState.conversations = list;
       saveLocalConversations();
+      msgState.onConversationsSynced?.(list);
       syncLegacyGroupSelects();
       renderConversationsList();
       updateUnreadBadge();
@@ -399,12 +437,59 @@ export function getMessengerGroups(): MessengerConversation[] {
   return getVisibleConversations().filter((c) => c.type === 'group');
 }
 
+function safeUserLabel(name?: string, matricule?: string): string {
+  const clean = String(name || '').trim();
+  if (clean && !clean.includes('@')) return clean;
+  return normMat(matricule || '') || 'Clinicien';
+}
+
+function friendUserToMember(u: FriendUser): MessengerMember {
+  return {
+    uid: u.uid,
+    name: safeUserLabel(u.displayName, u.matricule),
+    matricule: normMat(u.matricule || ''),
+    email: String(u.email || u.backupEmail || '').toLowerCase(),
+  };
+}
+
+function matchDirectoryUserList(users: FriendUser[], raw: string): FriendUser | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  const mat = normMat(clean);
+
+  const exact = users.find(
+    (u) =>
+      u.uid === clean ||
+      (mat && normMat(u.matricule || '') === mat) ||
+      (u.email && u.email.toLowerCase() === lower) ||
+      (u.backupEmail && u.backupEmail.toLowerCase() === lower) ||
+      (u.displayName && u.displayName.trim().toLowerCase() === lower)
+  );
+  if (exact) return exact;
+
+  const partial = users.filter((u) => {
+    const hay = `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''}`.toLowerCase();
+    return hay.includes(lower) || (Boolean(mat) && normMat(u.matricule || '').includes(mat));
+  });
+  return partial.length > 0 ? partial[0] : null;
+}
+
 async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMember | null> {
   const raw = String(rawIdentifier || '').trim();
   if (!raw) return null;
 
   const mat = normMat(raw);
   const email = raw.toLowerCase();
+  const me = getMe();
+
+  const dirMatch = matchDirectoryUserList(
+    msgState.getDirectoryUsers().filter((u) => u.uid !== me.uid),
+    raw
+  );
+  if (dirMatch) {
+    return friendUserToMember(dirMatch);
+  }
 
   if (!canUseCloud() || !msgState.db) {
     const slug = (mat || raw).toLowerCase().replace(/[^a-z0-9]/g, '') || 'membre';
@@ -421,10 +506,11 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
       const snapMat = await getDocs(query(collection(msgState.db, 'users'), where('matricule', '==', mat)));
       if (!snapMat.empty) {
         const d = snapMat.docs[0].data();
+        const foundMat = normMat(String(d.matricule || mat));
         return {
           uid: String(d.uid || snapMat.docs[0].id),
-          name: String(d.displayName || d.matricule || d.email || raw),
-          matricule: normMat(String(d.matricule || mat)),
+          name: safeUserLabel(String(d.displayName || ''), foundMat),
+          matricule: foundMat,
           email: String(d.email || d.backupEmail || '').toLowerCase(),
         };
       }
@@ -437,13 +523,35 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
       }
       if (!snapEmail.empty) {
         const d = snapEmail.docs[0].data();
+        const foundMat = normMat(String(d.matricule || ''));
         return {
           uid: String(d.uid || snapEmail.docs[0].id),
-          name: String(d.displayName || d.matricule || d.email || raw),
-          matricule: normMat(String(d.matricule || '')),
+          name: safeUserLabel(String(d.displayName || ''), foundMat),
+          matricule: foundMat,
           email: String(d.email || d.backupEmail || email).toLowerCase(),
         };
       }
+    }
+
+    // Repli : recherche par nom, e-mail ou matricule partiel dans la collection users
+    const allSnap = await getDocs(query(collection(msgState.db, 'users'), limit(200)));
+    const allMapped: FriendUser[] = allSnap.docs
+      .map((docSnap) => {
+        const d = docSnap.data();
+        const foundMat = normMat(String(d.matricule || ''));
+        return {
+          uid: String(d.uid || docSnap.id),
+          displayName: safeUserLabel(String(d.displayName || ''), foundMat),
+          matricule: foundMat,
+          email: String(d.email || d.backupEmail || '').toLowerCase(),
+          backupEmail: String(d.backupEmail || '').toLowerCase(),
+        };
+      })
+      .filter((u) => u.uid !== me.uid);
+
+    const matched = matchDirectoryUserList(allMapped, raw);
+    if (matched) {
+      return friendUserToMember(matched);
     }
   } catch (err) {
     console.warn('Recherche utilisateur impossible :', err);
@@ -558,6 +666,15 @@ export async function createGroupConversationFromUI(): Promise<void> {
   const memberUids: string[] = [me.uid];
   const notFound: string[] = [];
 
+  const dirUsers = msgState.getDirectoryUsers();
+  msgState.selectedGroupMemberUids.forEach((uid) => {
+    const u = dirUsers.find((item) => item.uid === uid);
+    if (u && !memberUids.includes(u.uid)) {
+      memberUids.push(u.uid);
+      membersMeta.push(friendUserToMember(u));
+    }
+  });
+
   for (const idStr of identifiers) {
     const found = await findUserByIdentifier(idStr);
     if (!found) {
@@ -600,6 +717,7 @@ export async function createGroupConversationFromUI(): Promise<void> {
 
   if (nameEl) nameEl.value = '';
   if (membersEl) membersEl.value = '';
+  msgState.selectedGroupMemberUids.clear();
   closeNewConversationModal();
   setTrashView(false);
   openConversation(convId);
@@ -739,14 +857,18 @@ function getConversationDisplayTitle(conv: MessengerConversation | null): string
   if (!conv) return 'Messagerie';
   if (conv.type === 'group') return conv.name || 'Groupe';
   const other = getOtherDmMember(conv);
-  return other ? `${other.name}${other.matricule ? ` (${other.matricule})` : ''}` : 'Message privé';
+  if (!other) return 'Message privé';
+  const label = safeUserLabel(other.name, other.matricule);
+  return other.matricule && label !== other.matricule
+    ? `${label} (${other.matricule})`
+    : label;
 }
 
 function getConversationShortName(conv: MessengerConversation | null): string {
   if (!conv) return 'Messagerie';
   if (conv.type === 'group') return conv.name || 'Groupe';
   const other = getOtherDmMember(conv);
-  return other?.name || 'Message privé';
+  return other ? safeUserLabel(other.name, other.matricule) : 'Message privé';
 }
 
 function markConversationRead(convId: string, atMs = Date.now()): void {
@@ -1282,18 +1404,27 @@ function buildMessengerShellUI(): void {
       </div>
     </div>
 
-    <div id="msg-new-modal" class="hidden bg-indigo-50 border-b border-indigo-200 p-3 text-xs space-y-2 shrink-0">
-      <div class="flex items-center justify-between">
+    <div id="msg-new-modal" class="hidden bg-indigo-50 border-b border-indigo-200 p-3 text-xs space-y-2 shrink-0 max-h-72 overflow-y-auto">
+      <div class="flex items-center justify-between gap-2">
         <span id="msg-new-modal-title" class="font-bold text-indigo-900">Nouvelle discussion</span>
-        <button type="button" id="msg-new-modal-close" class="text-slate-500 hover:text-slate-800"><i class="fa-solid fa-xmark"></i></button>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="msg-dm-refresh-users" class="px-2 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-bold flex items-center gap-1" title="Actualiser les inscrits Firebase">
+            <i class="fa-solid fa-rotate"></i><span>Actualiser</span>
+          </button>
+          <button type="button" id="msg-new-modal-close" class="text-slate-500 hover:text-slate-800 px-1"><i class="fa-solid fa-xmark"></i></button>
+        </div>
       </div>
-      <div id="msg-form-dm" class="flex gap-2">
-        <input type="text" id="msg-dm-identifier" placeholder="Matricule (ex: MAT2026-002) ou e-mail..." class="flex-1 p-2 border rounded-xl bg-white outline-none focus:ring-2 focus:ring-indigo-500">
-        <button type="button" id="msg-submit-dm" class="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shrink-0">Démarrer</button>
+      <div id="msg-form-dm" class="space-y-2">
+        <div class="flex gap-2">
+          <input type="text" id="msg-dm-identifier" placeholder="Nom, matricule (ex: MAT2026-002) ou e-mail..." class="flex-1 p-2 border rounded-xl bg-white outline-none focus:ring-2 focus:ring-indigo-500">
+          <button type="button" id="msg-submit-dm" class="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shrink-0">Démarrer</button>
+        </div>
+        <div id="msg-dm-users-list" class="max-h-40 overflow-y-auto space-y-1 bg-white rounded-xl border border-indigo-100 p-1.5"></div>
       </div>
       <div id="msg-form-group" class="hidden space-y-2">
         <input type="text" id="msg-group-name" placeholder="Nom du groupe (ex: Garde Psychiatrie Salle A)" class="w-full p-2 border rounded-xl bg-white outline-none">
-        <input type="text" id="msg-group-members" placeholder="Matricules ou e-mails séparés par virgule..." class="w-full p-2 border rounded-xl bg-white outline-none">
+        <div id="msg-group-users-picker" class="max-h-28 overflow-y-auto flex flex-wrap gap-1 bg-white rounded-xl border border-indigo-100 p-1.5"></div>
+        <input type="text" id="msg-group-members" placeholder="Ou ajouter manuellement (matricules ou e-mails séparés par virgule)..." class="w-full p-2 border rounded-xl bg-white outline-none">
         <button type="button" id="msg-submit-group" class="w-full py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl font-bold">Créer le groupe de discussion</button>
       </div>
     </div>
@@ -1398,6 +1529,19 @@ function buildMessengerShellUI(): void {
   document.getElementById('msg-trash-back')!.onclick = () => setTrashView(false);
   document.getElementById('msg-trash-clear-all')!.onclick = () => void handleClearAllDeletedHistory();
   document.getElementById('msg-new-modal-close')!.onclick = () => closeNewConversationModal();
+  document.getElementById('msg-dm-refresh-users')!.onclick = () => {
+    void msgState.refreshDirectory?.();
+  };
+  document.getElementById('msg-dm-identifier')!.addEventListener('input', (e) => {
+    msgState.dmFilterQuery = ((e.target as HTMLInputElement).value || '').toLowerCase().trim();
+    renderNewModalUsersList();
+  });
+  document.getElementById('msg-dm-identifier')!.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void startDirectMessageFromUI();
+    }
+  });
   document.getElementById('msg-submit-dm')!.onclick = () => void startDirectMessageFromUI();
   document.getElementById('msg-submit-group')!.onclick = () => void createGroupConversationFromUI();
   document.getElementById('msg-btn-back')!.onclick = () => backToConversationsList();
@@ -1451,6 +1595,140 @@ function buildMessengerShellUI(): void {
   updateTrashBadge();
 }
 
+function renderNewModalUsersList(): void {
+  const listEl = document.getElementById('msg-dm-users-list');
+  if (!listEl) return;
+
+  const me = getMe();
+  const dirUsers = msgState.getDirectoryUsers().filter((u) => u.uid !== me.uid);
+  const diag = msgState.getDirectoryDiagnostic();
+  const q = msgState.dmFilterQuery;
+
+  const filtered = q
+    ? dirUsers.filter((u) =>
+        `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
+          .toLowerCase()
+          .includes(q)
+      )
+    : dirUsers;
+
+  if (!filtered.length) {
+    if (diag.status === 'permission-denied') {
+      listEl.innerHTML = `
+        <div class="p-2 text-[11px] text-rose-800 bg-rose-50 rounded-lg space-y-1">
+          <div class="font-bold">Lecture de l'annuaire bloquée par les règles Firestore.</div>
+          <button type="button" id="msg-dm-open-friends" class="underline font-bold text-rose-900">Voir les règles à copier dans Amis</button>
+        </div>
+      `;
+    } else if (q) {
+      listEl.innerHTML = `<div class="p-2 text-[11px] text-slate-400 text-center">Aucun inscrit Firebase correspondant à "${escapeHtml(q)}".</div>`;
+    } else {
+      listEl.innerHTML = `
+        <div class="p-2 text-[11px] text-slate-500 text-center space-y-1">
+          <div>Aucun autre utilisateur inscrit visible pour le moment.</div>
+          <button type="button" id="msg-dm-open-friends" class="text-indigo-700 font-bold underline">Ouvrir l'annuaire Amis</button>
+        </div>
+      `;
+    }
+    document.getElementById('msg-dm-open-friends')?.addEventListener('click', () => msgState.onOpenFriends?.());
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((u) => {
+      const online = msgState.isUserOnline(u.uid);
+      const label = safeUserLabel(u.displayName, u.matricule);
+      const subText = u.currentStageName
+        ? u.currentStageName
+        : u.matricule
+        ? `Matricule : ${u.matricule}`
+        : 'Inscrit Firebase';
+      return `
+        <button type="button" data-dm-uid="${escapeHtml(u.uid)}"
+          class="msg-dm-pick-btn w-full text-left px-2 py-1.5 rounded-lg hover:bg-indigo-50 flex items-center justify-between gap-2 transition">
+          <div class="flex items-center gap-2 min-w-0">
+            <div class="w-7 h-7 rounded-full flex items-center justify-center font-bold text-[10px] shrink-0 relative ${
+              online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+            }">
+              ${escapeHtml(getInitials(label))}
+              ${
+                online
+                  ? `<span class="w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-white absolute -bottom-0.5 -right-0.5"></span>`
+                  : ''
+              }
+            </div>
+            <div class="min-w-0">
+              <div class="font-bold text-[11px] text-slate-800 truncate">
+                ${escapeHtml(label)}
+                ${
+                  u.matricule && label !== u.matricule
+                    ? `<span class="font-mono text-[10px] text-sky-700 font-bold ml-1">(${escapeHtml(u.matricule)})</span>`
+                    : ''
+                }
+              </div>
+              <div class="text-[10px] text-slate-500 truncate">
+                ${escapeHtml(subText)}
+              </div>
+            </div>
+          </div>
+          <span class="px-2 py-0.5 rounded-lg bg-indigo-600 text-white text-[10px] font-bold shrink-0">Discuter</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  const byUid = new Map(filtered.map((u) => [u.uid, u]));
+  listEl.querySelectorAll<HTMLButtonElement>('.msg-dm-pick-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const picked = byUid.get(btn.dataset.dmUid || '');
+      if (picked) void startDirectMessageWithMember(friendUserToMember(picked));
+    };
+  });
+}
+
+function renderGroupPickerUsers(): void {
+  const pickerEl = document.getElementById('msg-group-users-picker');
+  if (!pickerEl) return;
+
+  const me = getMe();
+  const dirUsers = msgState.getDirectoryUsers().filter((u) => u.uid !== me.uid);
+  if (!dirUsers.length) {
+    pickerEl.innerHTML = `<span class="text-[11px] text-slate-400 px-1">Aucun inscrit chargé — utilisez le champ ci-dessous ou cliquez Actualiser.</span>`;
+    return;
+  }
+
+  pickerEl.innerHTML = dirUsers
+    .map((u) => {
+      const selected = msgState.selectedGroupMemberUids.has(u.uid);
+      const label = safeUserLabel(u.displayName, u.matricule);
+      return `
+        <button type="button" data-grp-uid="${escapeHtml(u.uid)}"
+          class="msg-grp-pick-chip px-2 py-1 rounded-lg text-[10px] font-bold border transition flex items-center gap-1 ${
+            selected
+              ? 'bg-teal-600 text-white border-teal-600'
+              : 'bg-slate-50 hover:bg-teal-50 text-slate-700 border-slate-200'
+          }">
+          <i class="fa-solid ${selected ? 'fa-check' : 'fa-plus'} text-[9px]"></i>
+          <span>${escapeHtml(label)}${u.matricule && label !== u.matricule ? ` (${escapeHtml(u.matricule)})` : ''}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  pickerEl.querySelectorAll<HTMLButtonElement>('.msg-grp-pick-chip').forEach((btn) => {
+    btn.onclick = () => {
+      const uid = btn.dataset.grpUid || '';
+      if (!uid) return;
+      if (msgState.selectedGroupMemberUids.has(uid)) {
+        msgState.selectedGroupMemberUids.delete(uid);
+      } else {
+        msgState.selectedGroupMemberUids.add(uid);
+      }
+      renderGroupPickerUsers();
+    };
+  });
+}
+
 function openNewConversationModal(mode: 'dm' | 'group'): void {
   const modal = document.getElementById('msg-new-modal');
   const title = document.getElementById('msg-new-modal-title');
@@ -1463,10 +1741,12 @@ function openNewConversationModal(mode: 'dm' | 'group'): void {
     title.textContent = 'Créer un groupe de discussion';
     formDm.classList.add('hidden');
     formGroup.classList.remove('hidden');
+    renderGroupPickerUsers();
   } else {
     title.textContent = 'Nouveau message privé (1-to-1)';
     formGroup.classList.add('hidden');
     formDm.classList.remove('hidden');
+    renderNewModalUsersList();
   }
 }
 
@@ -1488,7 +1768,7 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
     .map(
       (m) => `
       <div class="flex items-center justify-between bg-white px-2 py-1 rounded-lg border">
-        <span class="truncate font-medium">${escapeHtml(m.name)} ${m.matricule ? `(${escapeHtml(m.matricule)})` : ''}</span>
+        <span class="truncate font-medium">${escapeHtml(safeUserLabel(m.name, m.matricule))} ${m.matricule ? `(${escapeHtml(m.matricule)})` : ''}</span>
         <button type="button" data-remove-uid="${escapeHtml(m.uid)}" class="msg-remove-member text-rose-600 font-bold text-[10px] hover:underline">
           ${m.uid === me.uid ? 'Quitter' : 'Retirer'}
         </button>
@@ -1497,21 +1777,48 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
     )
     .join('');
 
+  const existingUids = new Set(conv.memberUids || []);
+  const availableToAdd = msgState.getDirectoryUsers().filter((u) => u.uid !== me.uid && !existingUids.has(u.uid));
+  const quickAddChipsHtml = availableToAdd.length
+    ? `<div class="space-y-1">
+         <div class="text-[10px] font-bold text-slate-500">Ajouter un inscrit en 1 clic :</div>
+         <div class="flex flex-wrap gap-1">
+           ${availableToAdd
+             .slice(0, 12)
+             .map((u) => {
+               const label = safeUserLabel(u.displayName, u.matricule);
+               return `<button type="button" data-quick-add-uid="${escapeHtml(u.uid)}" class="msg-drawer-quick-add px-2 py-0.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[10px] font-bold">+ ${escapeHtml(label)}${u.matricule && label !== u.matricule ? ` (${escapeHtml(u.matricule)})` : ''}</button>`;
+             })
+             .join('')}
+         </div>
+       </div>`
+    : '';
+
   drawer.innerHTML = `
     <div class="flex items-center gap-1.5">
       <input type="text" id="msg-drawer-rename-input" value="${escapeHtml(conv.name)}" class="flex-1 px-2 py-1 border rounded-lg bg-white text-[11px]" placeholder="Nom du groupe">
       <button type="button" id="msg-drawer-rename" class="px-2 py-1 bg-indigo-600 text-white rounded-lg text-[11px] font-bold">Renommer</button>
     </div>
     <div class="flex items-center gap-1.5">
-      <input type="text" id="msg-drawer-add-input" class="flex-1 px-2 py-1 border rounded-lg bg-white text-[11px]" placeholder="Matricule ou e-mail à ajouter...">
+      <input type="text" id="msg-drawer-add-input" class="flex-1 px-2 py-1 border rounded-lg bg-white text-[11px]" placeholder="Nom, matricule ou e-mail à ajouter...">
       <button type="button" id="msg-drawer-add-btn" class="px-2 py-1 bg-teal-600 text-white rounded-lg text-[11px] font-bold">+ Ajouter</button>
     </div>
+    ${quickAddChipsHtml}
     <div class="font-bold text-slate-700">Membres (${(conv.membersMeta || []).length})</div>
     <div class="space-y-1">${membersHtml}</div>
   `;
 
   document.getElementById('msg-drawer-rename')!.onclick = () => void renameActiveGroup();
   document.getElementById('msg-drawer-add-btn')!.onclick = () => void addMemberToActiveGroup();
+  drawer.querySelectorAll<HTMLButtonElement>('.msg-drawer-quick-add').forEach((btn) => {
+    btn.onclick = () => {
+      const target = availableToAdd.find((u) => u.uid === btn.dataset.quickAddUid);
+      if (!target) return;
+      const addInput = document.getElementById('msg-drawer-add-input') as HTMLInputElement | null;
+      if (addInput) addInput.value = target.matricule || target.uid;
+      void addMemberToActiveGroup();
+    };
+  });
   drawer.querySelectorAll<HTMLButtonElement>('.msg-remove-member').forEach((btn) => {
     btn.onclick = () => void removeMemberFromActiveGroup(btn.dataset.removeUid || '');
   });
@@ -1528,15 +1835,13 @@ function renderConversationsList(): void {
     if (!msgState.searchQuery) return true;
     const title = getConversationDisplayTitle(c).toLowerCase();
     const last = (c.lastMessageText || '').toLowerCase();
-    return title.includes(msgState.searchQuery) || last.includes(msgState.searchQuery);
+    const memberMatch = (c.membersMeta || []).some((m) =>
+      `${m.name || ''} ${m.matricule || ''} ${m.email || ''}`.toLowerCase().includes(msgState.searchQuery)
+    );
+    return title.includes(msgState.searchQuery) || last.includes(msgState.searchQuery) || memberMatch;
   });
 
-  if (!filtered.length) {
-    container.innerHTML = `<div class="p-4 text-center text-[11px] text-slate-400">Aucune discussion visible.</div>`;
-    return;
-  }
-
-  container.innerHTML = filtered
+  const convsHtml = filtered
     .map((c) => {
       const shortTitle = getConversationShortName(c);
       const isActive = c.id === msgState.activeConvId;
@@ -1599,6 +1904,96 @@ function renderConversationsList(): void {
     })
     .join('');
 
+  // Section rapide des personnes inscrites sur Firebase dans Messenger
+  const dirUsers = msgState.getDirectoryUsers().filter((u) => u.uid !== me.uid);
+  const diag = msgState.getDirectoryDiagnostic();
+  const existingDmPeerUids = new Set(
+    visible
+      .filter((c) => c.type === 'dm')
+      .map((c) => getOtherDmMember(c)?.uid || '')
+      .filter(Boolean)
+  );
+
+  const matchingDirUsers = msgState.searchQuery
+    ? dirUsers.filter((u) =>
+        `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
+          .toLowerCase()
+          .includes(msgState.searchQuery)
+      )
+    : dirUsers.filter((u) => !existingDmPeerUids.has(u.uid));
+
+  let quickUsersHtml = '';
+  if (msgState.activeTab !== 'group' || Boolean(msgState.searchQuery)) {
+    if (diag.status === 'permission-denied') {
+      quickUsersHtml = `
+        <div class="p-2.5 bg-rose-50/80 border-t border-rose-200 text-[11px] text-rose-900 space-y-1">
+          <div class="font-bold">Inscrits Firebase masqués (règles Firestore)</div>
+          <button type="button" id="msg-list-open-friends" class="text-rose-700 font-bold underline">Ouvrir Amis pour copier la règle</button>
+        </div>
+      `;
+    } else if (matchingDirUsers.length > 0) {
+      const shown = matchingDirUsers.slice(0, 10);
+      quickUsersHtml = `
+        <div class="bg-slate-100/70 border-t border-slate-200">
+          <div class="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wide text-slate-500">
+            <span>Inscrits Firebase (${matchingDirUsers.length})</span>
+            <button type="button" id="msg-list-open-friends" class="text-indigo-600 hover:underline normal-case">Tout voir</button>
+          </div>
+          ${shown
+            .map((u) => {
+              const online = msgState.isUserOnline(u.uid);
+              const label = safeUserLabel(u.displayName, u.matricule);
+              const subLabel = u.matricule
+                ? u.currentStageName
+                  ? `${u.matricule} · ${u.currentStageName}`
+                  : `Matricule : ${u.matricule}`
+                : u.currentStageName || 'Inscrit Firebase';
+              return `
+                <button type="button" data-quick-dm-uid="${escapeHtml(u.uid)}"
+                  class="msg-quick-dm-btn w-full text-left px-2.5 py-1.5 hover:bg-white flex items-center gap-2 transition">
+                  <div class="w-8 h-8 rounded-full flex items-center justify-center shrink-0 font-bold text-[10px] relative ${
+                    online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                  }">
+                    ${escapeHtml(getInitials(label))}
+                    ${
+                      online
+                        ? `<span class="w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white bottom-0 right-0 absolute"></span>`
+                        : ''
+                    }
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-bold text-slate-800 truncate">${escapeHtml(label)}</div>
+                    <div class="text-[10px] text-slate-500 truncate">
+                      ${escapeHtml(subLabel)}
+                    </div>
+                  </div>
+                  <span class="text-[10px] font-bold text-indigo-600 shrink-0"><i class="fa-regular fa-paper-plane"></i></span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+      `;
+    } else if (!filtered.length) {
+      quickUsersHtml = `
+        <div class="p-3 text-center text-[11px] text-slate-400 space-y-1">
+          <div>Aucun autre inscrit visible sur Firebase pour le moment.</div>
+          <button type="button" id="msg-list-open-friends" class="text-indigo-600 font-bold underline">Vérifier dans Amis &amp; Annuaire</button>
+        </div>
+      `;
+    }
+  }
+
+  if (!filtered.length && !quickUsersHtml) {
+    container.innerHTML = `<div class="p-4 text-center text-[11px] text-slate-400">Aucune discussion visible.</div>`;
+    return;
+  }
+
+  container.innerHTML =
+    (filtered.length
+      ? convsHtml
+      : `<div class="p-3 text-center text-[11px] text-slate-400">Aucune discussion en cours.</div>`) + quickUsersHtml;
+
   container.querySelectorAll<HTMLElement>('.msg-conv-item').forEach((row) => {
     row.onclick = () => openConversation(row.dataset.convId || '');
   });
@@ -1609,6 +2004,18 @@ function renderConversationsList(): void {
       const id = btn.dataset.archiveConv || '';
       if (id) void archiveConversationToHistory(id);
     };
+  });
+
+  const byUid = new Map(matchingDirUsers.map((u) => [u.uid, u]));
+  container.querySelectorAll<HTMLButtonElement>('.msg-quick-dm-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const picked = byUid.get(btn.dataset.quickDmUid || '');
+      if (picked) void startDirectMessageWithMember(friendUserToMember(picked));
+    };
+  });
+
+  document.getElementById('msg-list-open-friends')?.addEventListener('click', () => {
+    msgState.onOpenFriends?.();
   });
 }
 

@@ -2329,6 +2329,8 @@ export default function App() {
                   <div className="text-[11px] font-semibold text-sky-700">Inscrits Firebase</div>
                 </div>
               </div>
+
+              <div id="friends-self-status" />
             </div>
 
             {/* MÉTHODE D'AJOUT PAR MATRICULE OU ADRESSE E-MAIL */}
