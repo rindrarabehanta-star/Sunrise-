@@ -16,6 +16,7 @@ import {
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   getFirestore,
   onSnapshot,
@@ -24,7 +25,14 @@ import {
   where,
   type Firestore,
 } from 'firebase/firestore';
-import type { AccountProfile, GroupRecord, PatientRecord } from './types';
+import type {
+  AccountProfile,
+  GroupRecord,
+  PatientRecord,
+  PediatrieSubPole,
+  StageHistoryEntry,
+  StageId,
+} from './types';
 import {
   $,
   $input,
@@ -62,7 +70,7 @@ export interface AuthCallbacks {
   onPatientsMerged: (patients: PatientRecord[]) => void;
   onGroupsUpdated: (groups: GroupRecord[]) => void;
   onAuthReady: (user: User | null) => void;
-  onSwitchView: (view: 'rooms' | 'list' | 'form') => void;
+  onSwitchView: (view: 'stages' | 'rooms' | 'list' | 'form') => void;
   getExportSnapshot: () => {
     patients: PatientRecord[];
     groups: GroupRecord[];
@@ -74,7 +82,13 @@ let callbacks: AuthCallbacks | null = null;
 let unsubscribeOwn: Unsubscribe | null = null;
 let unsubscribeShared: Unsubscribe | null = null;
 let unsubscribeGroups: Unsubscribe | null = null;
+let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let offlineMode = false;
+
+export function isUserCurrentlyOnline(isOnline?: boolean, lastSeenMs?: number): boolean {
+  if (!isOnline || !lastSeenMs) return false;
+  return Date.now() - lastSeenMs < 2 * 60 * 1000;
+}
 
 let accountProfile: AccountProfile = safeJsonParse<AccountProfile>(
   localStorage.getItem(STORAGE_KEYS.accountProfile),
@@ -186,6 +200,22 @@ function saveProfileLocal(partial: Partial<AccountProfile>): void {
     ...partial,
   };
   localStorage.setItem(STORAGE_KEYS.accountProfile, JSON.stringify(accountProfile));
+}
+
+export async function saveStageProfileToLocalAndCloud(payload: {
+  currentStageId: StageId | '';
+  currentStageName: string;
+  currentStageSubPole: PediatrieSubPole | '';
+  stageStartDate: string;
+  stageEndDate: string;
+  validatedStageId?: StageId | '';
+  stageHistory?: StageHistoryEntry[];
+  personalizedStages: StageId[];
+}): Promise<void> {
+  saveProfileLocal(payload);
+  if (auth?.currentUser && !offlineMode) {
+    await syncUserProfile(auth.currentUser);
+  }
 }
 
 export async function handleUpdateDisplayName(): Promise<void> {
@@ -361,6 +391,7 @@ export async function syncUserProfile(user: User, opts: { forceDevice?: boolean 
     const savedBackupEmail = (accountProfile?.backupEmail || '').trim().toLowerCase();
     const displayName =
       accountProfile?.displayName || savedMat || user.email?.split('@')[0] || '';
+    const nowMs = Date.now();
     const payload = {
       uid: user.uid,
       email: (user.email || '').toLowerCase(),
@@ -369,9 +400,21 @@ export async function syncUserProfile(user: User, opts: { forceDevice?: boolean 
         (user.email && !user.email.endsWith('@medobs.local') ? user.email.toLowerCase() : ''),
       matricule: savedMat,
       displayName,
+      currentStageId: accountProfile?.currentStageId ?? '',
+      currentStageName: accountProfile?.currentStageName ?? '',
+      currentStageSubPole: accountProfile?.currentStageSubPole || '',
+      stageStartDate: accountProfile?.stageStartDate || '',
+      stageEndDate: accountProfile?.stageEndDate || '',
+      validatedStageId: accountProfile?.validatedStageId || '',
+      stageHistory: Array.isArray(accountProfile?.stageHistory) ? accountProfile.stageHistory : [],
+      personalizedStages: Array.isArray(accountProfile?.personalizedStages)
+        ? accountProfile.personalizedStages
+        : ['psychiatrie'],
+      isOnline: true,
+      lastSeenMs: nowMs,
       activeDeviceId: devId,
-      lastDevicePingAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      lastDevicePingAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
     };
     await setDoc(doc(db, 'users', user.uid), payload, { merge: true });
     if (opts.forceDevice) {
@@ -382,7 +425,39 @@ export async function syncUserProfile(user: User, opts: { forceDevice?: boolean 
   }
 }
 
+function stopPresenceHeartbeat(): void {
+  if (presenceTimer) {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
+}
+
+function startPresenceHeartbeat(user: User): void {
+  stopPresenceHeartbeat();
+  if (!db || !user) return;
+  presenceTimer = setInterval(() => {
+    if (auth?.currentUser && !offlineMode && !document.hidden) {
+      void syncUserProfile(auth.currentUser);
+    }
+  }, 35000);
+}
+
+async function markUserOffline(user: User | null): Promise<void> {
+  stopPresenceHeartbeat();
+  if (!db || !user) return;
+  try {
+    await setDoc(
+      doc(db, 'users', user.uid),
+      { isOnline: false, lastSeenMs: Date.now(), updatedAt: new Date().toISOString() },
+      { merge: true }
+    );
+  } catch {
+    // Non-blocking
+  }
+}
+
 function detachListeners(): void {
+  stopPresenceHeartbeat();
   [unsubscribeOwn, unsubscribeShared, unsubscribeGroups].forEach((u) => {
     if (typeof u === 'function') u();
   });
@@ -452,9 +527,32 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       if (authScr && !authScr.classList.contains('hidden')) {
         setHidden('auth-screen', true);
         setHidden('app-container', false);
-        callbacks?.onSwitchView('rooms');
+        callbacks?.onSwitchView('stages');
+      }
+      if (db && accountProfile.validatedStageId === undefined) {
+        try {
+          const userSnap = await getDoc(doc(db, 'users', user.uid));
+          if (userSnap.exists()) {
+            const d = userSnap.data() as Record<string, unknown>;
+            const remoteValidated = typeof d.validatedStageId === 'string' ? (d.validatedStageId as StageId | '') : '';
+            const remoteCurrent = typeof d.currentStageId === 'string' ? (d.currentStageId as StageId | '') : '';
+            const remoteHistory = Array.isArray(d.stageHistory) ? (d.stageHistory as StageHistoryEntry[]) : [];
+            saveProfileLocal({
+              validatedStageId: remoteValidated,
+              currentStageId: remoteCurrent,
+              currentStageName: typeof d.currentStageName === 'string' ? d.currentStageName : '',
+              currentStageSubPole: (typeof d.currentStageSubPole === 'string' ? d.currentStageSubPole : '') as PediatrieSubPole | '',
+              stageStartDate: typeof d.stageStartDate === 'string' ? d.stageStartDate : '',
+              stageEndDate: typeof d.stageEndDate === 'string' ? d.stageEndDate : '',
+              stageHistory: remoteHistory,
+            });
+          }
+        } catch {
+          // non-blocking
+        }
       }
       await syncUserProfile(user);
+      startPresenceHeartbeat(user);
       startCloudListeners(user);
       callbacks?.onAuthReady(user);
     } else {
@@ -499,7 +597,7 @@ export function bypassAuth(): void {
   updateAccountHeaderUI(null);
   setHidden('auth-screen', true);
   setHidden('app-container', false);
-  callbacks?.onSwitchView('rooms');
+  callbacks?.onSwitchView('stages');
   callbacks?.onAuthReady(null);
   showToast('Mode local / hors-ligne activé');
 }
@@ -553,7 +651,7 @@ export async function handleLogin(): Promise<void> {
     updateAccountHeaderUI(cred.user);
     setHidden('auth-screen', true);
     setHidden('app-container', false);
-    callbacks?.onSwitchView('rooms');
+    callbacks?.onSwitchView('stages');
     showToast(`Connecté (${matVal || cred.user.email})`);
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
@@ -601,7 +699,7 @@ export async function handleSignUp(): Promise<void> {
     updateAccountHeaderUI(cred.user);
     setHidden('auth-screen', true);
     setHidden('app-container', false);
-    callbacks?.onSwitchView('rooms');
+    callbacks?.onSwitchView('stages');
     showToast('Compte créé sur cet appareil !');
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
@@ -653,8 +751,10 @@ export async function handlePasswordReset(): Promise<void> {
 }
 
 export async function handleLogout(): Promise<void> {
+  const currentUser = auth?.currentUser || null;
+  await markUserOffline(currentUser);
   detachListeners();
-  const uid = auth?.currentUser?.uid;
+  const uid = currentUser?.uid;
   if (uid) localStorage.removeItem(`medobs_active_device_${uid}`);
   if (auth) {
     try {

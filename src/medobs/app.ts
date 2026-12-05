@@ -14,15 +14,28 @@ import {
   getCurrentAuthorLabel,
   initFirebaseAuth,
   isOfflineMode,
+  saveStageProfileToLocalAndCloud,
   syncUserProfile,
 } from './firebase-auth';
+import {
+  addFriendUser,
+  bindFriendsSession,
+  getDirectoryUsersSnapshot,
+  initFriendsModule,
+  isDirectoryUserOnline,
+  isFriendUser,
+  openFriendsView,
+  renderFriendsViewContent,
+} from './friends';
 import {
   bindMessengerUserSession,
   getMessengerGroups,
   initMessenger,
+  startDirectMessageWithMember,
 } from './messenger';
 import {
   buildObservationFromFormOrPatient,
+  formatVitalSignsSummary,
   generateEvolutionText,
   toggleAutoPhyEvo,
   toggleAutoPsyEvo,
@@ -35,12 +48,37 @@ import {
   renderRoomsView,
   syncRoomsCatalogWithPatients,
 } from './rooms';
+import {
+  applyCustomZoneValues,
+  collectCustomZoneValues,
+  getPersonalizedStageIds,
+  initSettingsModule,
+  renderFormCustomizations,
+  renderSettingsView,
+  syncObservationSettingsFromCloud,
+} from './settings';
+import {
+  STAGE_CATALOG,
+  bindStagesUserSession,
+  formatShortFrDate,
+  getActiveStageFullName,
+  getActiveStageId,
+  getActiveStageSchedule,
+  getPatientStatusMeta,
+  getStageDisplayName,
+  initStagesModule,
+  renderSettingsStageSection,
+  renderStagesView,
+  updateHeaderStagePill,
+} from './stages';
 import type {
   EvolutionEntry,
   GroupRecord,
   PatientClinicalDetails,
+  PatientOutcomeStatus,
   PatientRecord,
   RoomRecord,
+  StageId,
   ToxSubDetail,
   UserTemplate,
 } from './types';
@@ -90,6 +128,9 @@ interface AppState {
   currentPatientId: string | null;
   currentTab: 'obs' | 'evo' | 'presentation';
   roomFilter: 'all' | 'pending' | 'done';
+  patientStatusFilter: 'all' | PatientOutcomeStatus;
+  patientStageScope: 'stage' | 'all';
+  patientHistoryStageId: StageId | '';
   selectedRoomId: string | null;
   selectedBedId: string | null;
   evolutionDaysOffset: number;
@@ -107,6 +148,9 @@ const state: AppState = {
   currentPatientId: null,
   currentTab: 'obs',
   roomFilter: 'all',
+  patientStatusFilter: 'all',
+  patientStageScope: 'stage',
+  patientHistoryStageId: '',
   selectedRoomId: null,
   selectedBedId: null,
   evolutionDaysOffset: 10,
@@ -118,6 +162,16 @@ const state: AppState = {
 
 let appInitialized = false;
 let deleteConfirmTimer: ReturnType<typeof setTimeout> | undefined;
+let settingsReturnToForm = false;
+
+function getPatientStageId(p: PatientRecord): StageId {
+  return p.stageId || 'psychiatrie';
+}
+
+function getPatientsForActiveStage(): PatientRecord[] {
+  const sid = getActiveStageId();
+  return state.patients.filter((p) => getPatientStageId(p) === sid);
+}
 
 function loadLocalPatients(): PatientRecord[] {
   const parsed = safeJsonParse<unknown>(localStorage.getItem(STORAGE_KEYS.patients), []);
@@ -147,10 +201,18 @@ function saveLocalRooms(): void {
 
 function createEmptyPatient(): PatientRecord {
   const uid = getActiveUserId();
+  const sched = getActiveStageSchedule();
   return {
     id: 'pat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
     ownerId: uid !== 'local_user' ? uid : undefined,
     memberIds: [],
+    stageId: getActiveStageId(),
+    stageSubPole: sched.subPole || '',
+    stageStartDate: sched.startDate || '',
+    stageEndDate: sched.endDate || '',
+    patientStatus: 'hospitalise',
+    statusDate: '',
+    statusNote: '',
     nom: '',
     prenom: '',
     age: '',
@@ -296,6 +358,8 @@ function resetAllClinicalInputs(): void {
     'field-origine',
     'field-salle',
     'field-lit',
+    'field-status-date',
+    'field-status-note',
     'field-motif',
     'atcd-tox-free',
     'atcd-psy-free',
@@ -310,7 +374,14 @@ function resetAllClinicalInputs(): void {
     'field-paraclinique-demande',
     'field-paraclinique-attendus',
     'om-gen-free',
-    'om-constantes',
+    'om-vital-ta',
+    'om-vital-fc',
+    'om-vital-fr',
+    'om-vital-temp',
+    'om-vital-spo2',
+    'om-vital-poids',
+    'om-vital-imc',
+    'om-vital-ips',
     'om-cardio-free',
     'om-pulmo-free',
     'om-abdo-free',
@@ -340,6 +411,7 @@ function resetAllClinicalInputs(): void {
   setValue('field-sexe', 'M');
   setValue('field-nationalite', 'Malagasy');
   setValue('field-shared-group', '');
+  setValue('field-patient-status', 'hospitalise');
 
   TOX_KEYS.forEach((key) => {
     setValue(`tox-${key}-debut`, '');
@@ -363,6 +435,8 @@ function resetAllClinicalInputs(): void {
     }
   );
 
+  renderFormCustomizations();
+  applyCustomZoneValues({});
   toggleToxDetails();
   toggleGynecoBlock();
 }
@@ -400,7 +474,15 @@ function collectClinicalDetailsFromForm(): PatientClinicalDetails {
 
     omGenChips: getCheckedValues('.om-gen-chip'),
     omGenFree: getValue('om-gen-free'),
-    omConstantes: getValue('om-constantes'),
+    omConstantes: formatVitalSignsSummary(),
+    omVitalTA: getValue('om-vital-ta'),
+    omVitalFC: getValue('om-vital-fc'),
+    omVitalFR: getValue('om-vital-fr'),
+    omVitalTemp: getValue('om-vital-temp'),
+    omVitalSpo2: getValue('om-vital-spo2'),
+    omVitalPoids: getValue('om-vital-poids'),
+    omVitalIMC: getValue('om-vital-imc'),
+    omVitalIPS: getValue('om-vital-ips'),
     omCardioChips: getCheckedValues('.om-cardio-chip'),
     omCardioFree: getValue('om-cardio-free'),
     omPulmoChips: getCheckedValues('.om-pulmo-chip'),
@@ -417,6 +499,8 @@ function collectClinicalDetailsFromForm(): PatientClinicalDetails {
     omSocFree: getValue('om-soc-free'),
     omPensFree: getValue('om-pens-free'),
     omAffFree: getValue('om-aff-free'),
+
+    customZoneValues: collectCustomZoneValues(),
   };
 }
 
@@ -439,6 +523,9 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setValue('field-lit', patient.lit || '');
   refreshSharedGroupSelect();
   setValue('field-shared-group', patient.sharedGroupId || '');
+  setValue('field-patient-status', patient.patientStatus || 'hospitalise');
+  setValue('field-status-date', patient.statusDate || '');
+  setValue('field-status-note', patient.statusNote || '');
   setValue('field-motif', patient.motif || '');
   setValue('field-biographie', patient.biographie || '');
   setValue('field-hdm', patient.hdm || '');
@@ -486,7 +573,18 @@ export function fillFormFromPatient(patient: PatientRecord): void {
 
   setCheckboxGroup('.om-gen-chip', d.omGenChips || []);
   setValue('om-gen-free', d.omGenFree || '');
-  setValue('om-constantes', d.omConstantes || '');
+
+  const legacyConst = d.omConstantes || '';
+  const extractLegacy = (re: RegExp) => legacyConst.match(re)?.[1]?.trim() || '';
+  setValue('om-vital-ta', d.omVitalTA || extractLegacy(/(?:TA|PA)\s*[:=]?\s*([0-9]+\s*\/\s*[0-9]+)/i));
+  setValue('om-vital-fc', d.omVitalFC || extractLegacy(/(?:FC|Pouls)\s*[:=]?\s*([0-9]+)/i));
+  setValue('om-vital-fr', d.omVitalFR || extractLegacy(/FR\s*[:=]?\s*([0-9]+)/i));
+  setValue('om-vital-temp', d.omVitalTemp || extractLegacy(/T°?\s*[:=]?\s*([0-9]+(?:[.,][0-9]+)?)/i));
+  setValue('om-vital-spo2', d.omVitalSpo2 || extractLegacy(/SpO2\s*[:=]?\s*([0-9]+)/i));
+  setValue('om-vital-poids', d.omVitalPoids || extractLegacy(/Poids\s*[:=]?\s*([0-9]+(?:[.,][0-9]+)?)/i));
+  setValue('om-vital-imc', d.omVitalIMC || extractLegacy(/IMC\s*[:=]?\s*([0-9]+(?:[.,][0-9]+)?)/i));
+  setValue('om-vital-ips', d.omVitalIPS || extractLegacy(/IPS\s*[:=]?\s*([0-9A-Za-zÀ-ÿ/+ -]+)/i));
+
   setCheckboxGroup('.om-cardio-chip', d.omCardioChips || []);
   setValue('om-cardio-free', d.omCardioFree || '');
   setCheckboxGroup('.om-pulmo-chip', d.omPulmoChips || []);
@@ -504,27 +602,67 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setValue('om-pens-free', d.omPensFree || '');
   setValue('om-aff-free', d.omAffFree || '');
 
+  renderFormCustomizations();
+  applyCustomZoneValues(d.customZoneValues || {});
   toggleToxDetails();
   toggleGynecoBlock();
 
   const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Nouveau Patient';
+  const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
   setText('display-patient-name', fullName);
   setText(
     'display-patient-info',
-    [patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ') ||
-      'Observation psychiatrique & suivi'
+    [
+      getStageDisplayName(getPatientStageId(patient)),
+      patient.age,
+      patient.salle,
+      patient.lit,
+      outcomeMeta.value !== 'hospitalise' ? outcomeMeta.shortLabel : '',
+      patient.motif,
+    ]
+      .filter(Boolean)
+      .join(' · ') || 'Observation clinique & suivi'
   );
+  const outcomeBadgeEl = $('form-patient-outcome-badge');
+  if (outcomeBadgeEl) {
+    outcomeBadgeEl.textContent = outcomeMeta.shortLabel;
+    outcomeBadgeEl.className = `text-[11px] font-bold px-2.5 py-1 rounded-full ${outcomeMeta.badgeClass}`;
+  }
   setText('evo-count', String((patient.evolutions || []).length));
   setText('form-save-status-badge', 'Enregistré');
   renderEvoHistoryList(patient);
 }
 
+export function handleFormPatientStatusChange(): void {
+  const val = (getValue('field-patient-status') || 'hospitalise') as PatientOutcomeStatus;
+  if (val !== 'hospitalise' && !getValue('field-status-date')) {
+    setValue('field-status-date', getTodayDateKey(0));
+  }
+  const meta = getPatientStatusMeta(val);
+  const badge = $('form-patient-outcome-badge');
+  if (badge) {
+    badge.textContent = meta.shortLabel;
+    badge.className = `text-[11px] font-bold px-2.5 py-1 rounded-full ${meta.badgeClass}`;
+  }
+}
+
 function collectPatientFromForm(): PatientRecord {
   const existing = state.patients.find((p) => p.id === state.currentPatientId) || createEmptyPatient();
   const obsText = getValue('field-obs-medicale') || buildObservationFromFormOrPatient(existing);
+  const statusVal = (getValue('field-patient-status') || 'hospitalise') as PatientOutcomeStatus;
+  const statusDate = statusVal === 'hospitalise' ? '' : getValue('field-status-date') || getTodayDateKey(0);
+  const statusNote = statusVal === 'hospitalise' ? '' : getValue('field-status-note');
+  const activeSched = getActiveStageSchedule();
 
   return {
     ...existing,
+    stageId: existing.stageId || getActiveStageId(),
+    stageSubPole: existing.stageSubPole !== undefined ? existing.stageSubPole : activeSched.subPole || '',
+    stageStartDate: existing.stageStartDate || activeSched.startDate || '',
+    stageEndDate: existing.stageEndDate || activeSched.endDate || '',
+    patientStatus: statusVal,
+    statusDate,
+    statusNote,
     nom: getValue('field-nom'),
     prenom: getValue('field-prenom'),
     age: getValue('field-age'),
@@ -555,48 +693,89 @@ function collectPatientFromForm(): PatientRecord {
   };
 }
 
-export function switchView(view: 'rooms' | 'list' | 'form'): void {
+export function switchView(view: 'stages' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'): void {
+  setHidden('view-stages', view !== 'stages');
   setHidden('view-rooms', view !== 'rooms');
   setHidden('view-list', view !== 'list');
   setHidden('view-form', view !== 'form');
+  setHidden('view-friends', view !== 'friends');
+  setHidden('view-settings', view !== 'settings');
 
-  const navBtns: Record<'rooms' | 'list' | 'new', string> = {
+  const navBtns: Record<'stages' | 'rooms' | 'list' | 'new' | 'friends' | 'settings', string> = {
+    stages: 'nav-btn-stages',
     rooms: 'nav-btn-rooms',
     list: 'nav-btn-list',
     new: 'nav-btn-new',
+    friends: 'nav-btn-friends',
+    settings: 'nav-btn-settings',
   };
 
   Object.entries(navBtns).forEach(([key, id]) => {
     const el = $(id);
     if (!el) return;
     const isActive =
+      (key === 'stages' && view === 'stages') ||
       (key === 'rooms' && view === 'rooms') ||
       (key === 'list' && view === 'list') ||
-      (key === 'new' && view === 'form');
+      (key === 'new' && view === 'form') ||
+      (key === 'friends' && view === 'friends') ||
+      (key === 'settings' && view === 'settings');
     el.className = isActive
-      ? 'py-2 flex flex-col items-center text-medical-600 font-bold text-xs rounded-xl bg-sky-50'
-      : 'py-2 flex flex-col items-center text-slate-500 font-medium text-xs rounded-xl hover:bg-slate-50';
+      ? 'py-2 flex flex-col items-center text-medical-600 font-bold text-[10px] sm:text-xs rounded-xl bg-sky-50 relative min-w-0'
+      : 'py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0';
   });
 
+  updateHeaderStagePill();
+  if (view === 'stages') renderStagesView();
   if (view === 'rooms') renderRoomsView();
   if (view === 'list') renderPatientsList();
+  if (view === 'friends') renderFriendsViewContent();
+  if (view === 'settings') {
+    setHidden('settings-return-patient-btn', !settingsReturnToForm);
+    renderSettingsView();
+    renderSettingsStageSection();
+  }
 }
 
-export function switchFormTab(tab: 'obs' | 'evo' | 'presentation'): void {
+export function openSettingsView(fromForm = false): void {
+  settingsReturnToForm = fromForm;
+  switchView('settings');
+}
+
+export function returnFromSettingsView(): void {
+  if (settingsReturnToForm && state.currentPatientId) {
+    settingsReturnToForm = false;
+    switchView('form');
+    switchFormTab('obs');
+    renderFormCustomizations();
+    return;
+  }
+  settingsReturnToForm = false;
+  switchView('rooms');
+}
+
+export function switchFormTab(tab: 'obs' | 'evo' | 'presentation' | 'settings'): void {
+  if (tab === 'settings') {
+    openSettingsView(true);
+    return;
+  }
   state.currentTab = tab;
   setHidden('tab-content-obs', tab !== 'obs');
   setHidden('tab-content-evo', tab !== 'evo');
   setHidden('tab-content-presentation', tab !== 'presentation');
 
-  (['obs', 'evo', 'presentation'] as const).forEach((t) => {
+  (['obs', 'evo', 'presentation', 'settings'] as const).forEach((t) => {
     const btn = $(`tab-btn-${t}`);
     if (!btn) return;
     btn.className =
       t === tab
-        ? 'py-2.5 rounded-xl bg-white text-medical-700 shadow flex items-center justify-center gap-1.5 transition'
-        : 'py-2.5 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition';
+        ? 'py-2.5 px-2 rounded-xl bg-white text-medical-700 shadow flex items-center justify-center gap-1.5 transition leading-normal'
+        : 'py-2.5 px-2 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition leading-normal';
   });
 
+  if (tab === 'obs') {
+    renderFormCustomizations();
+  }
   if (tab === 'evo') {
     updateEvoDateDisplay();
     const current = state.patients.find((p) => p.id === state.currentPatientId);
@@ -645,12 +824,26 @@ export async function saveCurrentPatient(silent = false): Promise<PatientRecord>
   await upsertAndSavePatient(collected);
 
   const fullName = `${collected.nom || ''} ${collected.prenom || ''}`.trim() || 'Nouveau Patient';
+  const outcomeMeta = getPatientStatusMeta(collected.patientStatus);
   setText('display-patient-name', fullName);
   setText(
     'display-patient-info',
-    [collected.age, collected.salle, collected.lit, collected.motif].filter(Boolean).join(' · ') ||
-      'Observation psychiatrique & suivi'
+    [
+      getStageDisplayName(getPatientStageId(collected)),
+      collected.age,
+      collected.salle,
+      collected.lit,
+      outcomeMeta.value !== 'hospitalise' ? outcomeMeta.shortLabel : '',
+      collected.motif,
+    ]
+      .filter(Boolean)
+      .join(' · ') || 'Observation clinique & suivi'
   );
+  const outcomeBadgeEl = $('form-patient-outcome-badge');
+  if (outcomeBadgeEl) {
+    outcomeBadgeEl.textContent = outcomeMeta.shortLabel;
+    outcomeBadgeEl.className = `text-[11px] font-bold px-2.5 py-1 rounded-full ${outcomeMeta.badgeClass}`;
+  }
   setText('form-save-status-badge', isOfflineMode() ? 'Enregistré (Local)' : 'Synchronisé');
   if (!silent) {
     showToast('Dossier patient enregistré');
@@ -817,12 +1010,24 @@ export function jumpToTodayEvolution(): void {
 export function refreshPresentationTab(): void {
   const patient = state.patients.find((p) => p.id === state.currentPatientId) || collectPatientFromForm();
   const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient sans nom';
+  const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
 
   setText('pres-patient-title', fullName);
   setText(
     'pres-patient-meta',
-    [patient.age, patient.sexe, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ') ||
-      'Dossier clinique'
+    [
+      getStageDisplayName(getPatientStageId(patient)),
+      patient.age,
+      patient.sexe,
+      patient.salle,
+      patient.lit,
+      outcomeMeta.value !== 'hospitalise'
+        ? `${outcomeMeta.label}${patient.statusDate ? ` (${patient.statusDate})` : ''}`
+        : '',
+      patient.motif,
+    ]
+      .filter(Boolean)
+      .join(' · ') || 'Dossier clinique'
   );
 
   const liveObs = getValue('field-obs-medicale');
@@ -943,21 +1148,141 @@ export function copyPresentationFull(): void {
   showToast('Présentation complète copiée');
 }
 
+export function setPatientStatusFilter(filter: 'all' | PatientOutcomeStatus): void {
+  state.patientStatusFilter = filter;
+  (['all', 'hospitalise', 'exeat', 'decharge', 'fuite'] as const).forEach((key) => {
+    const btn = $(`pat-flt-${key}`);
+    if (!btn) return;
+    btn.className =
+      filter === key
+        ? 'px-2.5 py-1 rounded-lg bg-white text-slate-900 font-bold shadow-sm'
+        : 'px-2.5 py-1 rounded-lg text-slate-600 font-semibold hover:text-slate-900';
+  });
+  renderPatientsList();
+}
+
+export function setPatientStageScope(scope: 'stage' | 'all'): void {
+  state.patientStageScope = scope;
+  if (scope === 'stage') {
+    state.patientHistoryStageId = '';
+  }
+  const btnStage = $('pat-scope-stage');
+  const btnAll = $('pat-scope-all');
+  if (btnStage) {
+    btnStage.className =
+      scope === 'stage'
+        ? 'px-2.5 py-1 rounded-lg bg-medical-600 text-white font-bold shadow-sm'
+        : 'px-2.5 py-1 rounded-lg text-slate-600 font-semibold';
+  }
+  if (btnAll) {
+    btnAll.className =
+      scope === 'all'
+        ? 'px-2.5 py-1 rounded-lg bg-medical-600 text-white font-bold shadow-sm'
+        : 'px-2.5 py-1 rounded-lg text-slate-600 font-semibold';
+  }
+  renderPatientsList();
+}
+
+export function setPatientHistoryStageFilter(stageId: StageId | ''): void {
+  state.patientHistoryStageId = stageId;
+  if (stageId) {
+    state.patientStageScope = 'all';
+    const btnStage = $('pat-scope-stage');
+    const btnAll = $('pat-scope-all');
+    if (btnStage) btnStage.className = 'px-2.5 py-1 rounded-lg text-slate-600 font-semibold';
+    if (btnAll) btnAll.className = 'px-2.5 py-1 rounded-lg bg-medical-600 text-white font-bold shadow-sm';
+  }
+  renderPatientsList();
+}
+
+export function openPatientsForStagePeriod(stageId: StageId): void {
+  state.patientStageScope = 'all';
+  state.patientHistoryStageId = stageId;
+  const btnStage = $('pat-scope-stage');
+  const btnAll = $('pat-scope-all');
+  if (btnStage) btnStage.className = 'px-2.5 py-1 rounded-lg text-slate-600 font-semibold';
+  if (btnAll) btnAll.className = 'px-2.5 py-1 rounded-lg bg-medical-600 text-white font-bold shadow-sm';
+  switchView('list');
+}
+
 export function renderPatientsList(): void {
   const container = $('patients-container');
   if (!container) return;
 
+  const activeStageId = getActiveStageId();
+  setText(
+    'patients-stage-label',
+    state.patientStageScope === 'all'
+      ? state.patientHistoryStageId
+        ? `Historique · ${getStageDisplayName(state.patientHistoryStageId)}`
+        : 'Historique tous stages'
+      : getActiveStageFullName()
+  );
+
+  // Barre de filtre par stage/période en mode historique
+  const histBar = $('patients-history-stage-bar');
+  if (histBar) {
+    histBar.classList.toggle('hidden', state.patientStageScope !== 'all');
+    if (state.patientStageScope === 'all') {
+      const countsByStage = new Map<StageId, number>();
+      state.patients.forEach((p) => {
+        const sid = getPatientStageId(p);
+        countsByStage.set(sid, (countsByStage.get(sid) || 0) + 1);
+      });
+      const stageBtns = STAGE_CATALOG.filter((s) => (countsByStage.get(s.id) || 0) > 0)
+        .map((s) => {
+          const isAct = state.patientHistoryStageId === s.id;
+          return `<button type="button" data-hist-flt="${escapeHtml(s.id)}"
+            class="pat-hist-flt-btn px-2.5 py-1 rounded-full text-[11px] font-bold border transition ${
+              isAct
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }">${escapeHtml(s.shortName)} (${countsByStage.get(s.id) || 0})</button>`;
+        })
+        .join('');
+
+      histBar.innerHTML = `
+        <span class="text-[11px] font-bold text-indigo-800 mr-1"><i class="fa-solid fa-clock-rotate-left mr-1"></i>Historique par stage :</span>
+        <button type="button" data-hist-flt=""
+          class="pat-hist-flt-btn px-2.5 py-1 rounded-full text-[11px] font-bold border transition ${
+            state.patientHistoryStageId === ''
+              ? 'bg-indigo-600 text-white border-indigo-600'
+              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+          }">Tous (${state.patients.length})</button>
+        ${stageBtns}
+      `;
+
+      histBar.querySelectorAll<HTMLButtonElement>('.pat-hist-flt-btn').forEach((btn) => {
+        btn.onclick = () => {
+          setPatientHistoryStageFilter((btn.dataset.histFlt || '') as StageId | '');
+        };
+      });
+    }
+  }
+
   const queryText = getValue('search-patient').toLowerCase();
   const filtered = state.patients.filter((p) => {
+    const pStage = getPatientStageId(p);
+    if (state.patientStageScope === 'stage') {
+      if (pStage !== activeStageId) return false;
+    } else if (state.patientHistoryStageId && pStage !== state.patientHistoryStageId) {
+      return false;
+    }
+    const statusVal: PatientOutcomeStatus = p.patientStatus || 'hospitalise';
+    if (state.patientStatusFilter !== 'all' && statusVal !== state.patientStatusFilter) {
+      return false;
+    }
     if (!queryText) return true;
-    const hay = `${p.nom || ''} ${p.prenom || ''} ${p.motif || ''} ${p.age || ''} ${p.salle || ''} ${p.lit || ''}`.toLowerCase();
+    const outcomeMeta = getPatientStatusMeta(statusVal);
+    const stageName = getStageDisplayName(pStage, p.stageSubPole);
+    const hay = `${p.nom || ''} ${p.prenom || ''} ${p.motif || ''} ${p.age || ''} ${p.salle || ''} ${p.lit || ''} ${outcomeMeta.label} ${p.statusNote || ''} ${stageName}`.toLowerCase();
     return hay.includes(queryText);
   });
 
   setText('patient-count', String(filtered.length));
 
   if (!filtered.length) {
-    container.innerHTML = `<div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-400">Aucun dossier patient trouvé.</div>`;
+    container.innerHTML = `<div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-400">Aucun dossier patient correspondant aux filtres sélectionnés.</div>`;
     return;
   }
 
@@ -965,11 +1290,26 @@ export function renderPatientsList(): void {
     .map((p) => {
       const fullName = `${p.nom || ''} ${p.prenom || ''}`.trim() || 'Patient sans nom';
       const isPendingDelete = state.pendingDeletePatientId === p.id;
+      const outcomeMeta = getPatientStatusMeta(p.patientStatus);
+      const patStage = getPatientStageId(p);
+      const periodTag =
+        p.stageStartDate || p.stageEndDate
+          ? ` · ${formatShortFrDate(p.stageStartDate)}→${formatShortFrDate(p.stageEndDate)}`
+          : '';
+
       return `
         <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2 flex-wrap">
               <span class="font-bold text-sm text-slate-900">${escapeHtml(fullName)}</span>
+              <span class="text-[10px] px-2 py-0.5 rounded-full font-bold ${outcomeMeta.badgeClass}">
+                ${escapeHtml(outcomeMeta.shortLabel)}${p.statusDate && outcomeMeta.value !== 'hospitalise' ? ` · ${escapeHtml(p.statusDate)}` : ''}
+              </span>
+              ${
+                state.patientStageScope === 'all'
+                  ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">${escapeHtml(getStageDisplayName(patStage, p.stageSubPole) + periodTag)}</span>`
+                  : ''
+              }
               ${p.age ? `<span class="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">${escapeHtml(p.age)}</span>` : ''}
               ${
                 p.salle || p.lit
@@ -978,7 +1318,9 @@ export function renderPatientsList(): void {
               }
               <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">${(p.evolutions || []).length} évol.</span>
             </div>
-            <div class="text-xs text-slate-500 truncate mt-0.5">${escapeHtml(p.motif || 'Motif non précisé')}</div>
+            <div class="text-xs text-slate-500 truncate mt-0.5">
+              ${escapeHtml(p.motif || 'Motif non précisé')}${p.statusNote && outcomeMeta.value !== 'hospitalise' ? ` · ${escapeHtml(p.statusNote)}` : ''}
+            </div>
           </div>
 
           <div class="flex items-center gap-1.5 text-xs shrink-0">
@@ -1058,6 +1400,49 @@ async function deletePatientById(patientId: string): Promise<void> {
   showToast('Dossier supprimé');
 }
 
+export async function saveManagerPatientOutcome(releaseBed = false): Promise<void> {
+  if (!state.managerPatientId) return;
+  const patient = state.patients.find((p) => p.id === state.managerPatientId);
+  if (!patient) return;
+
+  const statusVal = (getValue('mgr-patient-status') || 'hospitalise') as PatientOutcomeStatus;
+  let statusDate = getValue('mgr-status-date');
+  if (statusVal !== 'hospitalise' && !statusDate) {
+    statusDate = getTodayDateKey(0);
+    setValue('mgr-status-date', statusDate);
+  }
+  const statusNote = getValue('mgr-status-note');
+
+  const updated: PatientRecord = {
+    ...patient,
+    patientStatus: statusVal,
+    statusDate: statusVal === 'hospitalise' ? '' : statusDate,
+    statusNote: statusVal === 'hospitalise' ? '' : statusNote,
+    salle: releaseBed ? '' : patient.salle,
+    lit: releaseBed ? '' : patient.lit,
+  };
+
+  await upsertAndSavePatient(updated);
+  if (state.currentPatientId === updated.id) {
+    fillFormFromPatient(updated);
+  }
+  openRecordsManager(updated.id);
+  const meta = getPatientStatusMeta(statusVal);
+  showToast(
+    releaseBed
+      ? `Statut "${meta.shortLabel}" enregistré et lit libéré`
+      : `Statut patient mis à jour : ${meta.shortLabel}`
+  );
+}
+
+export function applyQuickManagerStatus(statusVal: PatientOutcomeStatus): void {
+  setValue('mgr-patient-status', statusVal);
+  if (statusVal !== 'hospitalise' && !getValue('mgr-status-date')) {
+    setValue('mgr-status-date', getTodayDateKey(0));
+  }
+  void saveManagerPatientOutcome(false);
+}
+
 export function openRecordsManager(patientId: string): void {
   const patient = state.patients.find((p) => p.id === patientId);
   if (!patient) return;
@@ -1068,11 +1453,21 @@ export function openRecordsManager(patientId: string): void {
   setHidden('mgr-evo-edit-box', true);
 
   const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient';
+  const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
   setText('mgr-patient-title', `Gestion — ${fullName}`);
   setText(
     'mgr-patient-meta',
-    [patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ')
+    [outcomeMeta.label, patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ')
   );
+
+  setValue('mgr-patient-status', outcomeMeta.value);
+  setValue('mgr-status-date', patient.statusDate || (outcomeMeta.value !== 'hospitalise' ? getTodayDateKey(0) : ''));
+  setValue('mgr-status-note', patient.statusNote || '');
+
+  const releaseBtn = $('mgr-release-bed-btn');
+  if (releaseBtn) {
+    releaseBtn.classList.toggle('hidden', !(patient.salle || patient.lit));
+  }
 
   const editObsBtn = $('mgr-edit-obs-btn');
   if (editObsBtn) editObsBtn.onclick = () => openPatientEditor(patient.id, 'obs');
@@ -1267,14 +1662,14 @@ function renderUserTemplatesUI(): void {
     ? state.userTemplates
         .map(
           (t) => `
-        <div class="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 border border-slate-200">
+        <div class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 leading-normal">
           <div class="min-w-0 flex-1">
-            <div class="font-bold text-slate-800 truncate">${escapeHtml(t.name)}</div>
-            <div class="text-[10px] text-slate-500 uppercase">${escapeHtml(t.category)}</div>
+            <div class="font-bold text-slate-800 break-words leading-snug">${escapeHtml(t.name)}</div>
+            <div class="text-[10px] text-slate-500 uppercase mt-0.5">${escapeHtml(t.category)}</div>
           </div>
           <div class="flex gap-1.5 shrink-0">
-            <button type="button" data-tpl-edit="${escapeHtml(t.id)}" class="tpl-edit-btn px-2 py-1 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded font-bold text-[10px]">Éditer</button>
-            <button type="button" data-tpl-del="${escapeHtml(t.id)}" class="tpl-del-btn px-2 py-1 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded font-bold text-[10px]">Suppr.</button>
+            <button type="button" data-tpl-edit="${escapeHtml(t.id)}" class="tpl-edit-btn px-2.5 py-1.5 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded-lg font-bold text-[11px]">Éditer</button>
+            <button type="button" data-tpl-del="${escapeHtml(t.id)}" class="tpl-del-btn px-2.5 py-1.5 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded-lg font-bold text-[11px]">Suppr.</button>
           </div>
         </div>
       `
@@ -1442,6 +1837,8 @@ export function toggleThemeMode(): void {
 export function renderAll(): void {
   renderPatientsList();
   renderRoomsView();
+  renderStagesView();
+  renderSettingsStageSection();
   if (state.currentTab === 'presentation') {
     refreshPresentationTab();
   }
@@ -1472,12 +1869,43 @@ export function initMedObsApp(): void {
   state.selectedBedId = state.rooms[0]?.beds?.[0]?.id || null;
   updateEvoDateDisplay();
 
+  initStagesModule({
+    getActiveUid: getActiveUserId,
+    getAccountProfile,
+    saveStageProfile: saveStageProfileToLocalAndCloud,
+    getDirectoryUsers: getDirectoryUsersSnapshot,
+    getPatients: () => state.patients,
+    isFriendUser,
+    getPersonalizedStageIds,
+    onStageChanged: () => {
+      void syncObservationSettingsFromCloud();
+      renderAll();
+    },
+    onEnterServiceRooms: () => switchView('rooms'),
+    onOpenStagePatients: () => switchView('list'),
+    onOpenHistoryStagePatients: (stageId) => openPatientsForStagePeriod(stageId),
+    onOpenStageSettings: () => openSettingsView(false),
+    onOpenStagesHome: () => switchView('stages'),
+    onAddFriend: async (user) => {
+      await addFriendUser(user);
+      renderStagesView();
+    },
+    onChatWithColleague: async (user) => {
+      await startDirectMessageWithMember({
+        uid: user.uid,
+        name: user.displayName || user.matricule || user.email || 'Collègue',
+        matricule: user.matricule || '',
+        email: user.email || user.backupEmail || '',
+      });
+    },
+  });
+
   initRoomsModule({
     getRooms: () => state.rooms,
     setRooms: (rooms) => {
       state.rooms = normalizeRoomsCatalog(rooms);
     },
-    getPatients: () => state.patients,
+    getPatients: getPatientsForActiveStage,
     getRoomFilter: () => state.roomFilter,
     setRoomFilterState: (filter) => {
       state.roomFilter = filter;
@@ -1535,6 +1963,30 @@ export function initMedObsApp(): void {
         }))
       );
     },
+    onOpenFriends: () => {
+      openFriendsView();
+    },
+    isUserOnline: (uid) => isDirectoryUserOnline(uid),
+  });
+
+  initFriendsModule({
+    db,
+    getActiveUid: getActiveUserId,
+    isOffline: isOfflineMode,
+    onOpenFriendsView: () => switchView('friends'),
+    onDirectoryUpdated: () => renderStagesView(),
+  });
+
+  initSettingsModule({
+    db,
+    getActiveUid: getActiveUserId,
+    getUserLabel: getCurrentAuthorLabel,
+    isOffline: isOfflineMode,
+    getActiveStageId,
+    getActiveStageName: getActiveStageFullName,
+    onPersonalizedStagesChanged: () => {
+      renderStagesView();
+    },
   });
 
   initFirebaseAuth({
@@ -1549,8 +2001,11 @@ export function initMedObsApp(): void {
       refreshSharedGroupSelect(groups);
     },
     onAuthReady: (user) => {
+      bindStagesUserSession();
       bindMessengerUserSession();
+      bindFriendsSession();
       void syncUserTemplatesFromCloud();
+      void syncObservationSettingsFromCloud();
       if (user) {
         void syncUserProfile(user);
       }
@@ -1568,6 +2023,7 @@ export function initMedObsApp(): void {
   });
 
   void syncUserTemplatesFromCloud();
+  void syncObservationSettingsFromCloud();
   refreshSharedGroupSelect();
   renderAll();
 }

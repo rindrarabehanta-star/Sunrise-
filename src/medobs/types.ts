@@ -40,6 +40,14 @@ export interface PatientClinicalDetails {
   omGenChips?: string[];
   omGenFree?: string;
   omConstantes?: string;
+  omVitalTA?: string;
+  omVitalFC?: string;
+  omVitalFR?: string;
+  omVitalTemp?: string;
+  omVitalSpo2?: string;
+  omVitalPoids?: string;
+  omVitalIMC?: string;
+  omVitalIPS?: string;
   omCardioChips?: string[];
   omCardioFree?: string;
   omPulmoChips?: string[];
@@ -56,12 +64,120 @@ export interface PatientClinicalDetails {
   omSocFree?: string;
   omPensFree?: string;
   omAffFree?: string;
+
+  customZoneValues?: Record<string, string>;
+}
+
+export type ObservationSectionKey =
+  | 'identite'
+  | 'motif'
+  | 'atcd'
+  | 'biographie'
+  | 'hdm'
+  | 'examen_psy'
+  | 'examen_phy'
+  | 'conclusion';
+
+export interface CustomSectionConfig {
+  id: string;
+  key: ObservationSectionKey;
+  title: string;
+  enabled: boolean;
+  instruction?: string;
+}
+
+export type CustomPlacement =
+  | 'form_top'
+  | 'atcd'
+  | 'hdm'
+  | 'examen_phy'
+  | 'examen_psy'
+  | 'conclusion';
+
+export interface CustomTextZone {
+  id: string;
+  title: string;
+  placeholder: string;
+  defaultValue: string;
+  placement: CustomPlacement;
+  includeInObservation: boolean;
+}
+
+export interface CustomBlueButton {
+  id: string;
+  label: string;
+  fillText: string;
+  targetFieldId: string;
+  mode: 'append' | 'replace';
+}
+
+export interface UserObservationSettings {
+  ownerUid: string;
+  observationTitle: string;
+  draftingStylePrompt: string;
+  includeEmptyHyphens: boolean;
+  sections: CustomSectionConfig[];
+  customZones: CustomTextZone[];
+  blueButtons: CustomBlueButton[];
+  updatedAt: string;
+}
+
+export type StageId =
+  | 'psychiatrie'
+  | 'neurologie'
+  | 'gastroenterologie'
+  | 'cardiologie'
+  | 'rhumatologie'
+  | 'dermatologie'
+  | 'nephrologie'
+  | 'gyneco_obstetrique'
+  | 'pediatrie';
+
+export type PediatrieSubPole = 'neonat' | 'pediatrie_generale';
+
+export type PatientOutcomeStatus = 'hospitalise' | 'exeat' | 'decharge' | 'fuite';
+
+export interface StageSchedule {
+  stageId: StageId;
+  subPole?: PediatrieSubPole | '';
+  startDate: string;
+  endDate: string;
+  updatedAt?: string;
+}
+
+export interface StageHistoryEntry {
+  id: string;
+  stageId: StageId;
+  stageName: string;
+  subPole?: PediatrieSubPole | '';
+  startDate: string;
+  endDate: string;
+  validatedAt: string;
+  withdrawnAt?: string;
+  status: 'active' | 'withdrawn';
+}
+
+export interface StageCatalogItem {
+  id: StageId;
+  name: string;
+  shortName: string;
+  icon: string;
+  description: string;
+  defaultPersonalized: boolean;
+  subPoles?: Array<{ id: PediatrieSubPole; label: string }>;
 }
 
 export interface PatientRecord {
   id: string;
   ownerId?: string;
   memberIds?: string[];
+  stageId?: StageId;
+  stageSubPole?: PediatrieSubPole | '';
+  stageStartDate?: string;
+  stageEndDate?: string;
+  patientStatus?: PatientOutcomeStatus;
+  statusDate?: string;
+  statusNote?: string;
   nom: string;
   prenom: string;
   age: string;
@@ -128,6 +244,14 @@ export interface AccountProfile {
   matricule: string;
   backupEmail: string;
   mode: string;
+  currentStageId?: StageId | '';
+  currentStageName?: string;
+  currentStageSubPole?: PediatrieSubPole | '';
+  stageStartDate?: string;
+  stageEndDate?: string;
+  validatedStageId?: StageId | '';
+  stageHistory?: StageHistoryEntry[];
+  personalizedStages?: StageId[];
 }
 
 export interface MessengerMember {
@@ -156,6 +280,8 @@ export interface MessengerConversation {
   lastMessageSender: string;
   lastMessageAtMs: number;
   createdAtMs?: number;
+  archivedByUids?: string[];
+  archivedAtByUid?: Record<string, number>;
 }
 
 export interface MessengerMessage {
@@ -167,4 +293,40 @@ export interface MessengerMessage {
   attachment?: MessengerAttachment | null;
   createdAtMs: number;
   timeStr: string;
+  deleted?: boolean;
+  deletedAtMs?: number;
+  deletedByUid?: string;
+  deletedByName?: string;
 }
+
+export interface DeletedMessengerEntry {
+  id: string;
+  kind: 'message' | 'conversation';
+  convId: string;
+  convTitle: string;
+  msgId?: string;
+  senderName?: string;
+  text: string;
+  attachment?: MessengerAttachment | null;
+  createdAtMs?: number;
+  timeStr?: string;
+  deletedAtMs: number;
+  deletedByName: string;
+}
+
+export interface FriendUser {
+  uid: string;
+  displayName: string;
+  matricule: string;
+  email: string;
+  backupEmail?: string;
+  isOnline?: boolean;
+  lastSeenMs?: number;
+  isFriend?: boolean;
+  currentStageId?: StageId | '';
+  currentStageName?: string;
+  currentStageSubPole?: PediatrieSubPole | '';
+  stageStartDate?: string;
+  stageEndDate?: string;
+}
+

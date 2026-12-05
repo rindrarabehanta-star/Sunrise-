@@ -1,5 +1,6 @@
 import { buildObservationFromFormOrPatient, exportToWordDocx } from './observation';
-import type { PatientRecord, RoomRecord } from './types';
+import { getActiveStageFullName, getPatientStatusMeta } from './stages';
+import type { PatientOutcomeStatus, PatientRecord, RoomRecord } from './types';
 import {
   $,
   $input,
@@ -254,7 +255,7 @@ export function renderRoomsView(): void {
 
   const todayLabel = $('rooms-today-label');
   if (todayLabel) {
-    todayLabel.textContent = `Tournée du ${new Date().toLocaleDateString('fr-FR', {
+    todayLabel.textContent = `${getActiveStageFullName()} · Tournée du ${new Date().toLocaleDateString('fr-FR', {
       weekday: 'long',
       day: '2-digit',
       month: 'long',
@@ -288,6 +289,9 @@ export function renderRoomsView(): void {
 
           const isSelected = ctx!.getSelectedRoomId() === room.id && ctx!.getSelectedBedId() === bed.id;
 
+          const outcomeMeta = patient ? getPatientStatusMeta(patient.patientStatus) : null;
+          const isExited = Boolean(outcomeMeta && outcomeMeta.value !== 'hospitalise');
+
           return `
             <div class="flex items-stretch gap-1">
               <button type="button" data-select-room="${escapeHtml(room.id)}" data-select-bed="${escapeHtml(bed.id)}"
@@ -297,9 +301,14 @@ export function renderRoomsView(): void {
                     : 'bg-slate-50 hover:bg-white border-slate-200'
                 }">
                 <div class="min-w-0">
-                  <div class="font-bold text-xs text-slate-800 flex items-center gap-1.5">
+                  <div class="font-bold text-xs text-slate-800 flex items-center gap-1.5 flex-wrap">
                     <i class="fa-solid fa-bed text-medical-600"></i>
                     <span>${escapeHtml(bed.name)}</span>
+                    ${
+                      isExited && outcomeMeta
+                        ? `<span class="text-[9px] font-bold px-1.5 py-0.2 rounded-full ${outcomeMeta.badgeClass}">${escapeHtml(outcomeMeta.shortLabel)}</span>`
+                        : ''
+                    }
                   </div>
                   <div class="text-[11px] text-slate-600 truncate mt-0.5">
                     ${
@@ -440,6 +449,19 @@ export function renderSelectedBedDetail(): void {
     }`;
   }
 
+  const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
+  const outcomeBadge = $('room-ws-outcome-badge');
+  if (outcomeBadge) {
+    outcomeBadge.textContent =
+      outcomeMeta.value !== 'hospitalise' && patient.statusDate
+        ? `${outcomeMeta.shortLabel} · ${patient.statusDate}`
+        : outcomeMeta.shortLabel;
+    outcomeBadge.className = `text-[11px] font-bold px-2.5 py-0.5 rounded-full ${outcomeMeta.badgeClass}`;
+  }
+  setValue('room-ws-patient-status', outcomeMeta.value);
+  setValue('room-ws-status-date', patient.statusDate || (outcomeMeta.value !== 'hospitalise' ? todayKey : ''));
+  setValue('room-ws-status-note', patient.statusNote || '');
+
   const retrogradeEl = $('room-retrograde-evos');
   if (retrogradeEl) {
     const evos = [...(patient.evolutions || [])].reverse();
@@ -570,6 +592,38 @@ export async function saveRoomBedFromPanel(): Promise<void> {
   };
   await ctx.upsertAndSavePatient(updated);
   showToast('Salle / Lit mis à jour');
+}
+
+export async function saveRoomPatientStatus(releaseBed = false): Promise<void> {
+  if (!ctx) return;
+  const pid = ctx.getCurrentPatientId();
+  const patient = ctx.getPatients().find((p) => p.id === pid);
+  if (!patient) return;
+
+  const statusVal = (getValue('room-ws-patient-status') || 'hospitalise') as PatientOutcomeStatus;
+  let statusDate = getValue('room-ws-status-date');
+  if (statusVal !== 'hospitalise' && !statusDate) {
+    statusDate = getTodayDateKey(0);
+    setValue('room-ws-status-date', statusDate);
+  }
+  const statusNote = getValue('room-ws-status-note');
+
+  const updated: PatientRecord = {
+    ...patient,
+    patientStatus: statusVal,
+    statusDate: statusVal === 'hospitalise' ? '' : statusDate,
+    statusNote: statusVal === 'hospitalise' ? '' : statusNote,
+    salle: releaseBed ? '' : patient.salle,
+    lit: releaseBed ? '' : patient.lit,
+  };
+
+  await ctx.upsertAndSavePatient(updated);
+  const meta = getPatientStatusMeta(statusVal);
+  showToast(
+    releaseBed
+      ? `Statut "${meta.shortLabel}" enregistré et lit libéré (dossier conservé dans Patients)`
+      : `Statut patient enregistré : ${meta.shortLabel}`
+  );
 }
 
 export function goToEvolutionEntryForSelectedBed(): void {

@@ -1,6 +1,7 @@
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, TextRun } from 'docx';
 import { saveAs } from 'file-saver';
-import type { PatientRecord } from './types';
+import { collectCustomZoneValues, getUserObservationSettings } from './settings';
+import type { CustomPlacement, ObservationSectionKey, PatientRecord } from './types';
 import {
   $,
   $input,
@@ -338,6 +339,33 @@ export function buildDetailedToxSummary(): string {
   return lines.join(' ; ');
 }
 
+export function formatVitalSignsSummary(fallbackPatient: Partial<PatientRecord> | null = null): string {
+  const d = fallbackPatient?.clinicalDetails;
+  const pick = (domId: string, fallback?: string) => getValue(domId) || (fallback || '').trim();
+
+  const ta = pick('om-vital-ta', d?.omVitalTA);
+  const fc = pick('om-vital-fc', d?.omVitalFC);
+  const fr = pick('om-vital-fr', d?.omVitalFR);
+  const temp = pick('om-vital-temp', d?.omVitalTemp);
+  const spo2 = pick('om-vital-spo2', d?.omVitalSpo2);
+  const poids = pick('om-vital-poids', d?.omVitalPoids);
+  const imc = pick('om-vital-imc', d?.omVitalIMC);
+  const ips = pick('om-vital-ips', d?.omVitalIPS);
+
+  const parts: string[] = [];
+  if (ta) parts.push(`TA : ${ta}${/mmhg/i.test(ta) ? '' : ' mmHg'}`);
+  if (fc) parts.push(`FC : ${fc}${/(bpm|\/min)/i.test(fc) ? '' : ' bpm'}`);
+  if (fr) parts.push(`FR : ${fr}${/(cpm|\/min)/i.test(fr) ? '' : ' cpm'}`);
+  if (temp) parts.push(`T° : ${temp}${temp.includes('°') ? '' : ' °C'}`);
+  if (spo2) parts.push(`SpO2 : ${spo2}${spo2.includes('%') ? '' : ' %'}`);
+  if (poids) parts.push(`Poids : ${poids}${/kg/i.test(poids) ? '' : ' kg'}`);
+  if (imc) parts.push(`IMC : ${imc}${/kg/i.test(imc) ? '' : ' kg/m²'}`);
+  if (ips) parts.push(`IPS : ${ips}`);
+
+  if (parts.length > 0) return parts.join(' | ');
+  return pick('om-constantes', d?.omConstantes);
+}
+
 export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecord> | null = null) {
   const f = (id: string, fallback = '') => getValue(id) || fallback;
 
@@ -360,14 +388,14 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
 
   const psyNone = ($input('atcd-psy-none') as HTMLInputElement | null)?.checked;
   const psy = psyNone
-    ? 'Pas d\'ATCD psychiatrique'
+    ? "Pas d'ATCD psychiatrique"
     : [...getCheckedValues('.atcd-psy-chip'), getValue('atcd-psy-free')].filter(Boolean).join(', ');
 
   const tox = buildDetailedToxSummary();
 
   const medNone = ($input('atcd-med-none') as HTMLInputElement | null)?.checked;
   const med = medNone
-    ? 'Pas d\'ATCD médical'
+    ? "Pas d'ATCD médical"
     : [...getCheckedValues('.atcd-med-chip'), getValue('atcd-med-free')].filter(Boolean).join(', ');
 
   const traitement = f('field-traitement', fallbackPatient?.traitement || '');
@@ -377,7 +405,7 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
   const paracliniqueDemande = f('field-paraclinique-demande', fallbackPatient?.paracliniqueDemande || '');
   const paracliniqueAttendus = f('field-paraclinique-attendus', fallbackPatient?.paracliniqueAttendus || '');
 
-  const constantes = getValue('om-constantes');
+  const constantes = formatVitalSignsSummary(fallbackPatient);
   const phyCardio = [...getCheckedValues('.om-cardio-chip'), getValue('om-cardio-free')].filter(Boolean).join(' / ');
   const phyPulmo = [...getCheckedValues('.om-pulmo-chip'), getValue('om-pulmo-free')].filter(Boolean).join(' / ');
   const phyNeuro = [...getCheckedValues('.om-neuro-chip'), getValue('om-neuro-free')].filter(Boolean).join(' / ');
@@ -397,6 +425,12 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
   const psySoc = getValue('om-soc-free');
   const psyPens = [...getCheckedValues('.om-pens-chip'), getValue('om-pens-free')].filter(Boolean).join(', ');
   const psyAff = [...getCheckedValues('.om-aff-chip'), getValue('om-aff-free')].filter(Boolean).join(', ');
+
+  const formZoneValues = collectCustomZoneValues();
+  const customZoneValues = {
+    ...(fallbackPatient?.clinicalDetails?.customZoneValues || {}),
+    ...formZoneValues,
+  };
 
   return {
     nom,
@@ -434,6 +468,7 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
     hypotheseContre,
     paracliniqueDemande,
     paracliniqueAttendus,
+    customZoneValues,
   };
 }
 
@@ -447,44 +482,138 @@ export function sanitizeGeneratedObservation(text: string): string {
     .trim();
 }
 
-export function buildStrictObservationDraft(data: ReturnType<typeof collectFormDataForSkeleton>): string {
-  const f = (v: string) => (v && String(v).trim() ? String(v).trim() : '-');
+function formatCustomZonesForPlacement(
+  placement: CustomPlacement,
+  zoneValues: Record<string, string>,
+  emptyFallback: string
+): string[] {
+  const cfg = getUserObservationSettings();
+  const zones = cfg.customZones.filter((z) => z.placement === placement && z.includeInObservation);
+  const blocks: string[] = [];
+  zones.forEach((z) => {
+    const raw = (zoneValues[z.id] ?? z.defaultValue ?? '').trim();
+    const val = raw || emptyFallback;
+    if (val) {
+      blocks.push(`${z.title} :\n${val}`);
+    }
+  });
+  return blocks;
+}
 
-  return PSYCHIATRIE_SKELETON_TEMPLATE.replace('{{nom}}', f(data.nom))
-    .replace('{{prenom}}', f(data.prenom))
-    .replace('{{age}}', f(data.age))
-    .replace('{{sexe}}', f(data.sexe))
-    .replace(/\{\{fratrie\}\}/g, f(data.fratrie))
-    .replace('{{origine}}', f(data.origine))
-    .replace('{{etatcivil}}', f(data.etatcivil))
-    .replace('{{nse}}', f(data.nse))
-    .replace('{{profession}}', f(data.profession))
-    .replace('{{scolarite}}', f(data.scolarite))
-    .replace('{{nationalite}}', f(data.nationalite))
-    .replace('{{religion}}', f(data.religion))
-    .replace('{{motif}}', f(data.motif))
-    .replace('{{atcdMed}}', f(data.atcdMed))
-    .replace('{{atcdPsy}}', f(data.atcdPsy))
-    .replace(/\{\{atcdTox\}\}/g, f(data.atcdTox))
-    .replace('{{atcdGyneco}}', data.sexe === 'F' ? f(data.atcdGyneco) : 'Non applicable')
-    .replace('{{biographie}}', f(data.biographie))
-    .replace('{{hdm}}', f(data.hdm))
-    .replace(/\{\{psyPres\}\}/g, f(data.psyPres))
-    .replace(/\{\{psyInst\}\}/g, f(data.psyInst))
-    .replace('{{psySoc}}', f(data.psySoc))
-    .replace('{{psyPens}}', f(data.psyPens))
-    .replace('{{psyAff}}', f(data.psyAff))
-    .replace('{{constantes}}', f(data.constantes))
-    .replace('{{phyCardio}}', f(data.phyCardio))
-    .replace('{{phyPulmo}}', f(data.phyPulmo))
-    .replace('{{phyNeuro}}', f(data.phyNeuro))
-    .replace('{{examenPhy}}', f(data.examenPhy))
-    .replace('{{hypotheseDiag}}', f(data.hypotheseDiag))
-    .replace('{{hypothesePour}}', f(data.hypothesePour))
-    .replace('{{hypotheseContre}}', f(data.hypotheseContre))
-    .replace('{{paracliniqueDemande}}', f(data.paracliniqueDemande))
-    .replace('{{paracliniqueAttendus}}', f(data.paracliniqueAttendus))
-    .replace('{{traitement}}', f(data.traitement));
+export function buildStrictObservationDraft(data: ReturnType<typeof collectFormDataForSkeleton>): string {
+  const cfg = getUserObservationSettings();
+  const emptyMarker = cfg.includeEmptyHyphens ? '-' : '';
+  const f = (v: string) => (v && String(v).trim() ? String(v).trim() : emptyMarker);
+  const zoneValues = data.customZoneValues || {};
+
+  const renderSection = (key: ObservationSectionKey, title: string): string => {
+    const heading = title.trim();
+
+    if (key === 'identite') {
+      const lines = [
+        heading,
+        `- Nom : ${f(data.nom)}`,
+        `- Prénom : ${f(data.prenom)}`,
+        `- Age : ${f(data.age)}`,
+        `- Sexe : ${f(data.sexe)}`,
+        `- Fratrie : ${f(data.fratrie)}`,
+        `- Originaire de : ${f(data.origine)}`,
+        `- Etat civil : ${f(data.etatcivil)}`,
+        `- NSE : ${f(data.nse)}`,
+        `- Profession : ${f(data.profession)}`,
+        `- Niveau de scolarité : ${f(data.scolarite)}`,
+        `- Nationalité : ${f(data.nationalite)}`,
+        `- Religion : ${f(data.religion)}`,
+        ...formatCustomZonesForPlacement('form_top', zoneValues, emptyMarker),
+      ];
+      return lines.join('\n');
+    }
+
+    if (key === 'motif') {
+      return `${heading}\n${f(data.motif)}`;
+    }
+
+    if (key === 'atcd') {
+      const lines = [
+        heading,
+        '➡ Personnels :',
+        `  • Médicaux : ${f(data.atcdMed)}`,
+        '  • Chirurgicaux : ',
+        `  • Psychiatriques : hospitalisations antérieures et suivi : ${f(data.atcdPsy)}`,
+        `  • Habitudes toxiques : quantité et durée : ${f(data.atcdTox)}`,
+        `  • Gyneco-obstetricaux : si femme : ${data.sexe === 'F' ? f(data.atcdGyneco) : 'Non applicable'}`,
+        '  • Juridiques : ',
+        '➡ Familiaux : ',
+        ...formatCustomZonesForPlacement('atcd', zoneValues, emptyMarker),
+      ];
+      return lines.join('\n');
+    }
+
+    if (key === 'biographie') {
+      return `${heading}\n${f(data.biographie)}`;
+    }
+
+    if (key === 'hdm') {
+      const extra = formatCustomZonesForPlacement('hdm', zoneValues, emptyMarker);
+      return [heading, f(data.hdm), ...extra].filter(Boolean).join('\n');
+    }
+
+    if (key === 'examen_psy') {
+      const lines = [
+        heading,
+        '- TROUBLE DE LA PRESENTATION',
+        `  • ${f(data.psyPres)}`,
+        '- TROUBLES DES CONDUITES INSTINCTUELLES',
+        `  • ${f(data.psyInst)}`,
+        '- TROUBLES DES CONDUITES SOCIALES',
+        `  • ${f(data.psySoc)}`,
+        '- CONDUITES ADDICTIVES',
+        `  • ${f(data.atcdTox)}`,
+        '- TROUBLES DES FONCTIONS SUPERIEURES',
+        `  • ${f(data.psyPens)}`,
+        "- Trouble de l'expression des affects",
+        `  • ${f(data.psyAff)}`,
+        ...formatCustomZonesForPlacement('examen_psy', zoneValues, emptyMarker),
+      ];
+      return lines.join('\n');
+    }
+
+    if (key === 'examen_phy') {
+      const lines = [
+        heading,
+        `- Constantes vitales : ${f(data.constantes)}`,
+        `- Cardiovasculaire : ${f(data.phyCardio)}`,
+        `- Pulmonaire : ${f(data.phyPulmo)}`,
+        `- Neurologique : ${f(data.phyNeuro)}`,
+        `- Compléments somatiques (État général, Abdomen, Aires ganglionnaires) : ${f(data.examenPhy)}`,
+        ...formatCustomZonesForPlacement('examen_phy', zoneValues, emptyMarker),
+      ];
+      return lines.join('\n');
+    }
+
+    // conclusion
+    const lines = [
+      heading,
+      '- Résumé syndromique : ',
+      `- Discussion diagnostique : ${f(data.hypotheseDiag)}`,
+      `- Arguments pour : ${f(data.hypothesePour)}`,
+      `- Arguments contre : ${f(data.hypotheseContre)}`,
+      `- Bilans paracliniques : ${f(data.paracliniqueDemande)}`,
+      `- Résultats attendus : ${f(data.paracliniqueAttendus)}`,
+      `- Conduite à tenir : ${f(data.traitement)}`,
+      '- Évolution : ',
+      '- Surveillance : ',
+      '- Pronostic : ',
+      ...formatCustomZonesForPlacement('conclusion', zoneValues, emptyMarker),
+    ];
+    return lines.join('\n');
+  };
+
+  const renderedSections = cfg.sections
+    .filter((sec) => sec.enabled)
+    .map((sec) => renderSection(sec.key, sec.title));
+
+  return [cfg.observationTitle || "L'observation en psychiatrie", ...renderedSections].join('\n\n');
 }
 
 export function buildObservationFromFormOrPatient(fallbackPatient: Partial<PatientRecord> | null = null): string {
@@ -626,6 +755,7 @@ export async function generateObservationWithAI(): Promise<void> {
   const apiKey = getValue('openrouter-api-key');
   const formData = collectFormDataForSkeleton();
   const filledSkeleton = buildStrictObservationDraft(formData);
+  const cfg = getUserObservationSettings();
 
   if (!apiKey) {
     setValue('field-obs-medicale', filledSkeleton);
@@ -633,10 +763,26 @@ export async function generateObservationWithAI(): Promise<void> {
     return;
   }
 
+  const sectionInstr = cfg.sections
+    .filter((s) => s.enabled && s.instruction)
+    .map((s) => `- ${s.title} ${s.instruction}`)
+    .join('\n');
+
+  const extraRules = [
+    cfg.draftingStylePrompt.trim() ? `CONSIGNES PERSONNALISÉES DE L'UTILISATEUR :\n${cfg.draftingStylePrompt.trim()}` : '',
+    sectionInstr ? `PRÉCISIONS PAR RUBRIQUE :\n${sectionInstr}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const systemPrompt = extraRules
+    ? `${AI_PROMPTS_CONFIG.observation.system}\n\n${extraRules}`
+    : AI_PROMPTS_CONFIG.observation.system;
+
   showToast('Génération IA en cours...');
   try {
     const aiText = await callSelectedAIProvider(
-      AI_PROMPTS_CONFIG.observation.system,
+      systemPrompt,
       AI_PROMPTS_CONFIG.observation.buildUserPrompt(formData, filledSkeleton)
     );
     setValue('field-obs-medicale', aiText);
@@ -721,6 +867,14 @@ export function copyObservationForAI(): void {
   showToast("Observation copiée pour l'IA");
 }
 
+function isObservationHeadingLine(trimmedLine: string): boolean {
+  if (/^(Identité|Motif d'hospitalisation|ATCD|Biographie|Histoire de la maladie|Examen psychiatrique|Examen physique|Conclusion)\s*:?$/i.test(trimmedLine)) {
+    return true;
+  }
+  const cfg = getUserObservationSettings();
+  return cfg.sections.some((s) => s.title.trim().toLowerCase() === trimmedLine.toLowerCase());
+}
+
 function exportWordHtmlFallback(title: string, content: string, filenameBase: string): void {
   const safeTitle = escapeHtml(title);
   const escaped = String(content || '')
@@ -728,11 +882,7 @@ function exportWordHtmlFallback(title: string, content: string, filenameBase: st
     .map((line) => {
       const t = line.trim();
       if (!t) return '<p style="margin:4px 0;">&nbsp;</p>';
-      if (
-        /^(Identité|Motif d'hospitalisation|ATCD|Biographie|Histoire de la maladie|Examen psychiatrique|Examen physique|Conclusion)\s*:?$/i.test(
-          t
-        )
-      ) {
+      if (isObservationHeadingLine(t)) {
         return `<h2 style="color:#0369a1;font-size:13pt;margin:14px 0 6px 0;border-bottom:1px solid #cbd5e1;padding-bottom:2px;">${escapeHtml(t)}</h2>`;
       }
       return `<p style="margin:3px 0;font-size:11pt;line-height:1.45;">${escapeHtml(line)}</p>`;
@@ -760,6 +910,8 @@ export async function exportToWordDocx(
   let obsContent = customObsText || '';
   let nom = customPatient?.nom || '';
   let prenom = customPatient?.prenom || '';
+  const cfg = getUserObservationSettings();
+  const docTitle = (cfg.observationTitle || 'OBSERVATION CLINIQUE EN PSYCHIATRIE').toUpperCase();
 
   if (!obsContent) {
     const currentText = getValue('field-obs-medicale');
@@ -778,7 +930,7 @@ export async function exportToWordDocx(
     const lines = String(obsContent || '').split('\n');
     const children: Paragraph[] = [
       new Paragraph({
-        text: 'OBSERVATION CLINIQUE EN PSYCHIATRIE',
+        text: docTitle,
         heading: HeadingLevel.TITLE,
         alignment: AlignmentType.CENTER,
         spacing: { after: 300 },
@@ -786,11 +938,7 @@ export async function exportToWordDocx(
     ];
 
     for (const line of lines) {
-      if (
-        /^(Identité|Motif d'hospitalisation|ATCD|Biographie|Histoire de la maladie|Examen psychiatrique|Examen physique|Conclusion)\s*:?$/i.test(
-          line.trim()
-        )
-      ) {
+      if (isObservationHeadingLine(line.trim())) {
         children.push(
           new Paragraph({
             text: line,
@@ -814,7 +962,7 @@ export async function exportToWordDocx(
     showToast('Fichier Word (.docx) téléchargé');
   } catch (err) {
     console.warn('Bascule export Word compatible :', err);
-    exportWordHtmlFallback('OBSERVATION CLINIQUE EN PSYCHIATRIE', obsContent, safeBase);
+    exportWordHtmlFallback(docTitle, obsContent, safeBase);
     showToast('Fichier Word (.doc) téléchargé');
   }
 }

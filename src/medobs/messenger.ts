@@ -18,6 +18,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  DeletedMessengerEntry,
   MessengerAttachment,
   MessengerConversation,
   MessengerMember,
@@ -28,6 +29,8 @@ import { escapeHtml, getValue } from './utils';
 const LOCAL_CONV_KEY = 'medobs_messenger_conversations_v1';
 const LOCAL_MSGS_PREFIX = 'medobs_messenger_msgs_v1_';
 const LOCAL_READ_KEY = 'medobs_messenger_reads_v1';
+const LOCAL_DELETED_PREFIX = 'medobs_messenger_deleted_v1_';
+const MAX_DELETED_HISTORY = 200;
 
 interface MessengerInitOptions {
   db: Firestore | null;
@@ -35,6 +38,8 @@ interface MessengerInitOptions {
   isOffline: () => boolean;
   showToast: (msg: string) => void;
   onGroupsChanged?: (groups: MessengerConversation[]) => void;
+  onOpenFriends?: () => void;
+  isUserOnline?: (uid: string) => boolean;
 }
 
 const msgState = {
@@ -43,13 +48,23 @@ const msgState = {
   isOffline: () => true,
   toast: (m: string) => console.log(m),
   onGroupsChanged: undefined as ((groups: MessengerConversation[]) => void) | undefined,
+  onOpenFriends: undefined as (() => void) | undefined,
+  isUserOnline: (() => false) as (uid: string) => boolean,
   conversations: [] as MessengerConversation[],
+  currentMessages: [] as MessengerMessage[],
+  deletedHistory: [] as DeletedMessengerEntry[],
   activeConvId: null as string | null,
   activeTab: 'all' as 'all' | 'dm' | 'group',
   searchQuery: '',
+  showTrashView: false,
+  trashFilter: 'all' as 'all' | 'message' | 'conversation',
+  trashSearchQuery: '',
+  pendingPurgeAll: false,
+  purgeConfirmTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   readMap: {} as Record<string, number>,
   unsubConvs: null as Unsubscribe | null,
   unsubMsgs: null as Unsubscribe | null,
+  unsubDeleted: null as Unsubscribe | null,
   uiBuilt: false,
 };
 
@@ -78,15 +93,33 @@ function isMessengerOpen(): boolean {
   return Boolean(win && !win.classList.contains('hidden'));
 }
 
+function getDeletedLocalKey(uid = getMe().uid): string {
+  return `${LOCAL_DELETED_PREFIX}${uid || 'local-user'}`;
+}
+
 function loadLocalData(): void {
   try {
     const parsedConvs = JSON.parse(localStorage.getItem(LOCAL_CONV_KEY) || '[]');
     const parsedReads = JSON.parse(localStorage.getItem(LOCAL_READ_KEY) || '{}');
+    const parsedDeleted = JSON.parse(localStorage.getItem(getDeletedLocalKey()) || '[]');
     msgState.conversations = Array.isArray(parsedConvs) ? parsedConvs : [];
     msgState.readMap = parsedReads && typeof parsedReads === 'object' ? parsedReads : {};
+    msgState.deletedHistory = Array.isArray(parsedDeleted) ? parsedDeleted : [];
   } catch {
     msgState.conversations = [];
     msgState.readMap = {};
+    msgState.deletedHistory = [];
+  }
+}
+
+function loadLocalDeletedHistoryForCurrentUser(): void {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(getDeletedLocalKey()) || '[]');
+    msgState.deletedHistory = Array.isArray(parsed)
+      ? parsed.sort((a, b) => (b.deletedAtMs || 0) - (a.deletedAtMs || 0)).slice(0, MAX_DELETED_HISTORY)
+      : [];
+  } catch {
+    msgState.deletedHistory = [];
   }
 }
 
@@ -103,6 +136,18 @@ function saveReadMap(): void {
     localStorage.setItem(LOCAL_READ_KEY, JSON.stringify(msgState.readMap));
   } catch (err) {
     console.warn('Sauvegarde locale readMap impossible :', err);
+  }
+}
+
+function saveLocalDeletedHistory(): void {
+  try {
+    const trimmed = [...msgState.deletedHistory]
+      .sort((a, b) => (b.deletedAtMs || 0) - (a.deletedAtMs || 0))
+      .slice(0, MAX_DELETED_HISTORY);
+    msgState.deletedHistory = trimmed;
+    localStorage.setItem(getDeletedLocalKey(), JSON.stringify(trimmed));
+  } catch (err) {
+    console.warn('Sauvegarde locale historique supprimé impossible :', err);
   }
 }
 
@@ -132,6 +177,74 @@ function detachSubscriptions(): void {
     msgState.unsubMsgs();
     msgState.unsubMsgs = null;
   }
+  if (typeof msgState.unsubDeleted === 'function') {
+    msgState.unsubDeleted();
+    msgState.unsubDeleted = null;
+  }
+}
+
+function getInitials(name: string): string {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!parts.length) return 'M';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+}
+
+function formatCompactMsgTime(ms?: number): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return 'Hier';
+  }
+  return d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' });
+}
+
+function formatFullDateTime(ms?: number): string {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('fr-FR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function isConversationArchivedForMe(conv: MessengerConversation, myUid = getMe().uid): boolean {
+  if (!conv) return false;
+  const archivedList = conv.archivedByUids || [];
+  if (!archivedList.includes(myUid)) return false;
+  const archivedAt = conv.archivedAtByUid?.[myUid] || 0;
+  // Si un nouveau message est arrivé après l'archivage, on réaffiche la discussion automatiquement
+  return (conv.lastMessageAtMs || 0) <= archivedAt;
+}
+
+function getVisibleConversations(): MessengerConversation[] {
+  const myUid = getMe().uid;
+  return msgState.conversations.filter((c) => !isConversationArchivedForMe(c, myUid));
+}
+
+function getOtherDmMember(conv: MessengerConversation | null): MessengerMember | null {
+  if (!conv || conv.type !== 'dm') return null;
+  const me = getMe();
+  return (conv.membersMeta || []).find((m) => m.uid !== me.uid) || null;
 }
 
 export function initMessenger(opts: MessengerInitOptions): void {
@@ -140,10 +253,22 @@ export function initMessenger(opts: MessengerInitOptions): void {
   msgState.isOffline = opts.isOffline;
   msgState.toast = opts.showToast;
   msgState.onGroupsChanged = opts.onGroupsChanged;
+  msgState.onOpenFriends = opts.onOpenFriends;
+  if (opts.isUserOnline) {
+    msgState.isUserOnline = opts.isUserOnline;
+  }
 
   loadLocalData();
   buildMessengerShellUI();
   bindMessengerUserSession();
+}
+
+export function refreshMessengerPresence(): void {
+  if (!msgState.uiBuilt) return;
+  if (isMessengerOpen() || msgState.activeConvId) {
+    renderConversationsList();
+    renderActiveHeader();
+  }
 }
 
 export function bindMessengerUserSession(): void {
@@ -151,11 +276,15 @@ export function bindMessengerUserSession(): void {
 
   const me = getMe();
   const user = msgState.getUser();
+  loadLocalDeletedHistoryForCurrentUser();
+  updateTrashBadge();
 
   if (!user && !msgState.isOffline()) {
     msgState.activeConvId = null;
+    msgState.currentMessages = [];
     renderConversationsList();
     renderActiveHeader();
+    renderDeletedHistoryView();
     updateUnreadBadge();
     return;
   }
@@ -163,6 +292,7 @@ export function bindMessengerUserSession(): void {
   if (!canUseCloud() || !msgState.db) {
     ensureDefaultLocalGeneral();
     renderConversationsList();
+    renderDeletedHistoryView();
     updateUnreadBadge();
     if (msgState.activeConvId) {
       renderActiveHeader();
@@ -185,8 +315,8 @@ export function bindMessengerUserSession(): void {
       updateUnreadBadge();
 
       if (msgState.activeConvId) {
-        const stillExists = msgState.conversations.some((c) => c.id === msgState.activeConvId);
-        if (stillExists) {
+        const activeConv = msgState.conversations.find((c) => c.id === msgState.activeConvId);
+        if (activeConv && !isConversationArchivedForMe(activeConv, me.uid)) {
           renderActiveHeader();
         } else {
           backToConversationsList();
@@ -197,6 +327,32 @@ export function bindMessengerUserSession(): void {
       console.warn('Erreur écoute conversations Firestore :', err);
       renderConversationsList();
       updateUnreadBadge();
+    }
+  );
+
+  const qDeleted = query(
+    collection(msgState.db, 'users', me.uid, 'deleted_messages'),
+    orderBy('deletedAtMs', 'desc'),
+    limit(MAX_DELETED_HISTORY)
+  );
+
+  msgState.unsubDeleted = onSnapshot(
+    qDeleted,
+    (snap) => {
+      const cloudDeleted = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<DeletedMessengerEntry, 'id'>),
+      }));
+      msgState.deletedHistory = cloudDeleted;
+      saveLocalDeletedHistory();
+      updateTrashBadge();
+      if (msgState.showTrashView) {
+        renderDeletedHistoryView();
+      }
+    },
+    (err) => {
+      console.warn('Erreur écoute historique supprimé :', err);
+      renderDeletedHistoryView();
     }
   );
 }
@@ -240,7 +396,7 @@ function syncLegacyGroupSelects(): void {
 }
 
 export function getMessengerGroups(): MessengerConversation[] {
-  return msgState.conversations.filter((c) => c.type === 'group');
+  return getVisibleConversations().filter((c) => c.type === 'group');
 }
 
 async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMember | null> {
@@ -261,7 +417,7 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
   }
 
   try {
-    if (mat) {
+    if (!email.includes('@') && mat) {
       const snapMat = await getDocs(query(collection(msgState.db, 'users'), where('matricule', '==', mat)));
       if (!snapMat.empty) {
         const d = snapMat.docs[0].data();
@@ -285,7 +441,7 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
           uid: String(d.uid || snapEmail.docs[0].id),
           name: String(d.displayName || d.matricule || d.email || raw),
           matricule: normMat(String(d.matricule || '')),
-          email: String(d.email || email).toLowerCase(),
+          email: String(d.email || d.backupEmail || email).toLowerCase(),
         };
       }
     }
@@ -296,20 +452,9 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
   return null;
 }
 
-export async function startDirectMessageFromUI(): Promise<void> {
-  const input = document.getElementById('msg-dm-identifier') as HTMLInputElement | null;
-  const raw = (input?.value || '').trim();
-  if (!raw) {
-    msgState.toast('Entrez un matricule ou e-mail');
-    return;
-  }
-
+export async function startDirectMessageWithMember(target: MessengerMember): Promise<void> {
   const me = getMe();
-  const target = await findUserByIdentifier(raw);
-  if (!target) {
-    msgState.toast('Aucun utilisateur trouvé avec cet identifiant');
-    return;
-  }
+  if (!target?.uid) return;
   if (target.uid === me.uid) {
     msgState.toast('Vous ne pouvez pas créer un DM avec vous-même');
     return;
@@ -318,11 +463,26 @@ export async function startDirectMessageFromUI(): Promise<void> {
   const pair = [me.uid, target.uid].sort();
   const convId = `dm_${pair[0]}_${pair[1]}`;
 
+  const win = document.getElementById('messenger-window');
+  if (win && win.classList.contains('hidden')) {
+    win.classList.remove('hidden');
+  }
+  setTrashView(false);
+
   const existing = msgState.conversations.find((c) => c.id === convId);
   if (existing) {
-    if (input) input.value = '';
+    if (isConversationArchivedForMe(existing, me.uid)) {
+      existing.archivedByUids = (existing.archivedByUids || []).filter((uid) => uid !== me.uid);
+      saveLocalConversations();
+      if (canUseCloud() && msgState.db) {
+        void updateDoc(doc(msgState.db, 'conversations', convId), {
+          archivedByUids: arrayRemove(me.uid),
+        }).catch(() => {});
+      }
+    }
     closeNewConversationModal();
     openConversation(convId);
+    document.getElementById('messenger-input')?.focus();
     return;
   }
 
@@ -340,24 +500,41 @@ export async function startDirectMessageFromUI(): Promise<void> {
     createdAtMs: nowMs,
   };
 
+  msgState.conversations.unshift(convPayload);
+  saveLocalConversations();
+  renderConversationsList();
+
   if (canUseCloud() && msgState.db) {
     try {
       await setDoc(doc(msgState.db, 'conversations', convId), convPayload, { merge: true });
     } catch (err) {
       console.warn('Création DM Firestore impossible :', err);
-      msgState.toast('Erreur lors de la création de la discussion');
-      return;
+      msgState.toast('Discussion ouverte localement (synchro cloud indisponible)');
     }
-  } else {
-    msgState.conversations.unshift(convPayload);
-    saveLocalConversations();
-    renderConversationsList();
+  }
+
+  closeNewConversationModal();
+  openConversation(convId);
+  document.getElementById('messenger-input')?.focus();
+  msgState.toast(`Discussion ouverte avec ${target.name}`);
+}
+
+export async function startDirectMessageFromUI(): Promise<void> {
+  const input = document.getElementById('msg-dm-identifier') as HTMLInputElement | null;
+  const raw = (input?.value || '').trim();
+  if (!raw) {
+    msgState.toast('Entrez un matricule ou e-mail');
+    return;
+  }
+
+  const target = await findUserByIdentifier(raw);
+  if (!target) {
+    msgState.toast('Aucun utilisateur trouvé avec cet identifiant');
+    return;
   }
 
   if (input) input.value = '';
-  closeNewConversationModal();
-  openConversation(convId);
-  msgState.toast(`Discussion ouverte avec ${target.name}`);
+  await startDirectMessageWithMember(target);
 }
 
 export async function createGroupConversationFromUI(): Promise<void> {
@@ -424,6 +601,7 @@ export async function createGroupConversationFromUI(): Promise<void> {
   if (nameEl) nameEl.value = '';
   if (membersEl) membersEl.value = '';
   closeNewConversationModal();
+  setTrashView(false);
   openConversation(convId);
 
   if (notFound.length) {
@@ -560,9 +738,15 @@ function getActiveConversation(): MessengerConversation | null {
 function getConversationDisplayTitle(conv: MessengerConversation | null): string {
   if (!conv) return 'Messagerie';
   if (conv.type === 'group') return conv.name || 'Groupe';
-  const me = getMe();
-  const other = (conv.membersMeta || []).find((m) => m.uid !== me.uid);
+  const other = getOtherDmMember(conv);
   return other ? `${other.name}${other.matricule ? ` (${other.matricule})` : ''}` : 'Message privé';
+}
+
+function getConversationShortName(conv: MessengerConversation | null): string {
+  if (!conv) return 'Messagerie';
+  if (conv.type === 'group') return conv.name || 'Groupe';
+  const other = getOtherDmMember(conv);
+  return other?.name || 'Message privé';
 }
 
 function markConversationRead(convId: string, atMs = Date.now()): void {
@@ -574,6 +758,7 @@ function markConversationRead(convId: string, atMs = Date.now()): void {
 
 export function openConversation(convId: string): void {
   if (!convId) return;
+  setTrashView(false);
   msgState.activeConvId = convId;
   markConversationRead(convId, Date.now());
   renderConversationsList();
@@ -592,6 +777,7 @@ export function openConversation(convId: string): void {
 
 export function backToConversationsList(): void {
   msgState.activeConvId = null;
+  msgState.currentMessages = [];
   if (typeof msgState.unsubMsgs === 'function') {
     msgState.unsubMsgs();
     msgState.unsubMsgs = null;
@@ -604,6 +790,10 @@ export function backToConversationsList(): void {
       chatPane.classList.add('hidden');
       chatPane.classList.remove('flex');
     }
+  }
+  const box = document.getElementById('messenger-messages');
+  if (box) {
+    box.innerHTML = `<div class="text-center text-slate-400 text-[11px] py-8">Choisissez un contact ou un groupe à gauche pour discuter.</div>`;
   }
   renderActiveHeader();
   renderConversationsList();
@@ -619,7 +809,9 @@ function subscribeToConversationMessages(convId: string): void {
   }
 
   if (!canUseCloud() || !msgState.db) {
-    renderMessagesStream(getLocalMessages(convId));
+    const localList = getLocalMessages(convId);
+    msgState.currentMessages = localList;
+    renderMessagesStream(localList);
     return;
   }
 
@@ -633,14 +825,18 @@ function subscribeToConversationMessages(convId: string): void {
     q,
     (snap) => {
       const msgs = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MessengerMessage, 'id'>) }));
-      if (msgState.activeConvId === convId && isMessengerOpen()) {
+      msgState.currentMessages = msgs;
+      saveLocalMessages(convId, msgs);
+      if (msgState.activeConvId === convId && isMessengerOpen() && !msgState.showTrashView) {
         markConversationRead(convId, Date.now());
       }
       renderMessagesStream(msgs);
     },
     (err) => {
       console.warn('Erreur écoute messages Firestore :', err);
-      renderMessagesStream(getLocalMessages(convId));
+      const localList = getLocalMessages(convId);
+      msgState.currentMessages = localList;
+      renderMessagesStream(localList);
     }
   );
 }
@@ -668,6 +864,7 @@ export async function sendMessengerMessage(customAttachment: MessengerAttachment
     attachment: customAttachment || null,
     createdAtMs: nowMs,
     timeStr,
+    deleted: false,
   };
 
   const previewText = customAttachment ? `Fiche patient : ${customAttachment.patientName}` : text;
@@ -692,6 +889,7 @@ export async function sendMessengerMessage(customAttachment: MessengerAttachment
     const list = getLocalMessages(conv.id);
     list.push({ id: 'm_' + nowMs, ...msgObj });
     saveLocalMessages(conv.id, list);
+    msgState.currentMessages = list;
     conv.lastMessageText = previewText;
     conv.lastMessageSender = me.name;
     conv.lastMessageAtMs = nowMs;
@@ -731,28 +929,354 @@ export async function shareCurrentPatientInChat(): Promise<void> {
   });
 }
 
+async function saveDeletedEntryRecord(entry: DeletedMessengerEntry): Promise<void> {
+  const me = getMe();
+  msgState.deletedHistory = [entry, ...msgState.deletedHistory.filter((x) => x.id !== entry.id)].slice(
+    0,
+    MAX_DELETED_HISTORY
+  );
+  saveLocalDeletedHistory();
+  updateTrashBadge();
+  if (msgState.showTrashView) {
+    renderDeletedHistoryView();
+  }
+
+  if (canUseCloud() && msgState.db) {
+    try {
+      await setDoc(doc(msgState.db, 'users', me.uid, 'deleted_messages', entry.id), {
+        kind: entry.kind,
+        convId: entry.convId,
+        convTitle: entry.convTitle,
+        msgId: entry.msgId || '',
+        senderName: entry.senderName || '',
+        text: entry.text || '',
+        attachment: entry.attachment || null,
+        createdAtMs: entry.createdAtMs || 0,
+        timeStr: entry.timeStr || '',
+        deletedAtMs: entry.deletedAtMs,
+        deletedByName: entry.deletedByName,
+      });
+    } catch (err) {
+      console.warn('Archivage cloud message supprimé impossible :', err);
+    }
+  }
+}
+
+function computeLastVisiblePreview(msgs: MessengerMessage[]): { text: string; sender: string; atMs: number } {
+  const visible = msgs.filter((m) => !m.deleted);
+  const last = visible[visible.length - 1];
+  if (!last) {
+    return {
+      text: 'Aucun message visible (historique conservé)',
+      sender: '',
+      atMs: Date.now(),
+    };
+  }
+  return {
+    text: last.attachment ? `Fiche patient : ${last.attachment.patientName}` : last.text || '',
+    sender: last.senderName || '',
+    atMs: last.createdAtMs || Date.now(),
+  };
+}
+
+export async function softDeleteMessengerMessage(msgKey: string): Promise<void> {
+  const conv = getActiveConversation();
+  if (!conv || !msgKey) return;
+
+  const target = msgState.currentMessages.find((m) => (m.id || String(m.createdAtMs)) === msgKey);
+  if (!target) return;
+
+  const me = getMe();
+  const nowMs = Date.now();
+  const entry: DeletedMessengerEntry = {
+    id: `del_msg_${conv.id}_${target.id || target.createdAtMs}_${nowMs}`,
+    kind: 'message',
+    convId: conv.id,
+    convTitle: getConversationShortName(conv),
+    msgId: target.id || '',
+    senderName: target.senderName || 'Clinicien',
+    text: target.text || '',
+    attachment: target.attachment || null,
+    createdAtMs: target.createdAtMs || nowMs,
+    timeStr: target.timeStr || '',
+    deletedAtMs: nowMs,
+    deletedByName: me.name,
+  };
+
+  await saveDeletedEntryRecord(entry);
+
+  const updatedList = msgState.currentMessages.map((m) =>
+    (m.id || String(m.createdAtMs)) === msgKey
+      ? { ...m, deleted: true, deletedAtMs: nowMs, deletedByUid: me.uid, deletedByName: me.name }
+      : m
+  );
+  msgState.currentMessages = updatedList;
+  saveLocalMessages(conv.id, updatedList);
+  renderMessagesStream(updatedList);
+
+  const preview = computeLastVisiblePreview(updatedList);
+  conv.lastMessageText = preview.text;
+  if (preview.sender) conv.lastMessageSender = preview.sender;
+  saveLocalConversations();
+  renderConversationsList();
+
+  if (canUseCloud() && msgState.db && target.id) {
+    try {
+      await updateDoc(doc(msgState.db, 'conversations', conv.id, 'messages', target.id), {
+        deleted: true,
+        deletedAtMs: nowMs,
+        deletedByUid: me.uid,
+        deletedByName: me.name,
+      });
+      await updateDoc(doc(msgState.db, 'conversations', conv.id), {
+        lastMessageText: preview.text,
+        lastMessageSender: preview.sender || conv.lastMessageSender || me.name,
+      });
+    } catch (err) {
+      console.warn('Suppression logique Firestore impossible :', err);
+    }
+  }
+
+  msgState.toast("Message déplacé dans l'historique supprimé");
+}
+
+export async function archiveConversationToHistory(convId: string): Promise<void> {
+  const conv = msgState.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+
+  const me = getMe();
+  const nowMs = Date.now();
+
+  const entry: DeletedMessengerEntry = {
+    id: `del_conv_${conv.id}_${nowMs}`,
+    kind: 'conversation',
+    convId: conv.id,
+    convTitle: getConversationDisplayTitle(conv),
+    senderName: conv.lastMessageSender || (conv.type === 'group' ? 'Groupe clinique' : 'Discussion privée'),
+    text: conv.lastMessageText || 'Discussion archivée',
+    createdAtMs: conv.lastMessageAtMs || conv.createdAtMs || nowMs,
+    timeStr: formatCompactMsgTime(conv.lastMessageAtMs || nowMs),
+    deletedAtMs: nowMs,
+    deletedByName: me.name,
+  };
+
+  await saveDeletedEntryRecord(entry);
+
+  conv.archivedByUids = Array.from(new Set([...(conv.archivedByUids || []), me.uid]));
+  conv.archivedAtByUid = { ...(conv.archivedAtByUid || {}), [me.uid]: nowMs };
+  saveLocalConversations();
+
+  if (canUseCloud() && msgState.db) {
+    try {
+      await updateDoc(doc(msgState.db, 'conversations', conv.id), {
+        archivedByUids: arrayUnion(me.uid),
+        [`archivedAtByUid.${me.uid}`]: nowMs,
+      });
+    } catch (err) {
+      console.warn('Archivage discussion Firestore impossible :', err);
+    }
+  }
+
+  if (msgState.activeConvId === convId) {
+    backToConversationsList();
+  } else {
+    renderConversationsList();
+  }
+  updateUnreadBadge();
+  syncLegacyGroupSelects();
+  msgState.toast("Discussion déplacée dans l'historique supprimé");
+}
+
+async function removeEntryFromDeletedHistory(entryId: string): Promise<void> {
+  const me = getMe();
+  msgState.deletedHistory = msgState.deletedHistory.filter((e) => e.id !== entryId);
+  saveLocalDeletedHistory();
+  updateTrashBadge();
+  renderDeletedHistoryView();
+
+  if (canUseCloud() && msgState.db) {
+    try {
+      await deleteDoc(doc(msgState.db, 'users', me.uid, 'deleted_messages', entryId));
+    } catch (err) {
+      console.warn('Suppression entrée historique cloud impossible :', err);
+    }
+  }
+}
+
+export async function restoreDeletedEntry(entryId: string): Promise<void> {
+  const entry = msgState.deletedHistory.find((e) => e.id === entryId);
+  if (!entry) return;
+
+  const me = getMe();
+
+  if (entry.kind === 'conversation') {
+    const conv = msgState.conversations.find((c) => c.id === entry.convId);
+    if (conv) {
+      conv.archivedByUids = (conv.archivedByUids || []).filter((uid) => uid !== me.uid);
+      saveLocalConversations();
+    }
+    if (canUseCloud() && msgState.db) {
+      try {
+        await updateDoc(doc(msgState.db, 'conversations', entry.convId), {
+          archivedByUids: arrayRemove(me.uid),
+        });
+      } catch (err) {
+        console.warn('Restauration discussion Firestore impossible :', err);
+      }
+    }
+    await removeEntryFromDeletedHistory(entryId);
+    syncLegacyGroupSelects();
+    openConversation(entry.convId);
+    msgState.toast('Discussion restaurée dans Messenger');
+    return;
+  }
+
+  // Restauration d'un message supprimé
+  const localList = getLocalMessages(entry.convId);
+  let foundLocally = false;
+  const updatedLocal = localList.map((m) => {
+    if ((entry.msgId && m.id === entry.msgId) || (!entry.msgId && m.createdAtMs === entry.createdAtMs)) {
+      foundLocally = true;
+      return { ...m, deleted: false };
+    }
+    return m;
+  });
+  if (foundLocally) {
+    saveLocalMessages(entry.convId, updatedLocal);
+  }
+
+  if (canUseCloud() && msgState.db && entry.msgId) {
+    try {
+      await updateDoc(doc(msgState.db, 'conversations', entry.convId, 'messages', entry.msgId), {
+        deleted: false,
+      });
+      const conv = msgState.conversations.find((c) => c.id === entry.convId);
+      if (conv && (entry.createdAtMs || 0) >= (conv.lastMessageAtMs || 0)) {
+        const preview = entry.attachment
+          ? `Fiche patient : ${entry.attachment.patientName}`
+          : entry.text || 'Message restauré';
+        await updateDoc(doc(msgState.db, 'conversations', entry.convId), {
+          lastMessageText: preview,
+          lastMessageSender: entry.senderName || me.name,
+        });
+      }
+    } catch (err) {
+      console.warn('Restauration message Firestore impossible :', err);
+    }
+  }
+
+  await removeEntryFromDeletedHistory(entryId);
+  openConversation(entry.convId);
+  msgState.toast('Message restauré');
+}
+
+export async function purgeDeletedEntry(entryId: string): Promise<void> {
+  await removeEntryFromDeletedHistory(entryId);
+  msgState.toast("Entrée effacée définitivement de l'historique");
+}
+
+async function handleClearAllDeletedHistory(): Promise<void> {
+  if (!msgState.deletedHistory.length) return;
+
+  if (!msgState.pendingPurgeAll) {
+    msgState.pendingPurgeAll = true;
+    renderDeletedHistoryView();
+    clearTimeout(msgState.purgeConfirmTimer);
+    msgState.purgeConfirmTimer = setTimeout(() => {
+      msgState.pendingPurgeAll = false;
+      renderDeletedHistoryView();
+    }, 3500);
+    return;
+  }
+
+  clearTimeout(msgState.purgeConfirmTimer);
+  msgState.pendingPurgeAll = false;
+
+  const toDelete = [...msgState.deletedHistory];
+  msgState.deletedHistory = [];
+  saveLocalDeletedHistory();
+  updateTrashBadge();
+  renderDeletedHistoryView();
+
+  const me = getMe();
+  if (canUseCloud() && msgState.db) {
+    for (const item of toDelete) {
+      try {
+        await deleteDoc(doc(msgState.db, 'users', me.uid, 'deleted_messages', item.id));
+      } catch {
+        // continue purging remaining entries
+      }
+    }
+  }
+
+  msgState.toast('Historique des suppressions vidé');
+}
+
+function setTrashView(open: boolean): void {
+  msgState.showTrashView = open;
+  if (!open) {
+    msgState.pendingPurgeAll = false;
+  }
+
+  const splitBody = document.getElementById('msg-split-body');
+  const trashPane = document.getElementById('msg-pane-trash');
+  const trashBtn = document.getElementById('msg-btn-trash');
+
+  if (splitBody) splitBody.classList.toggle('hidden', open);
+  if (trashPane) {
+    trashPane.classList.toggle('hidden', !open);
+    trashPane.classList.toggle('flex', open);
+  }
+  if (trashBtn) {
+    trashBtn.className = open
+      ? 'px-2 py-1 bg-amber-400 text-slate-900 rounded-lg text-[11px] font-bold flex items-center gap-1 relative'
+      : 'px-2 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1 relative';
+  }
+
+  if (open) {
+    closeNewConversationModal();
+    renderDeletedHistoryView();
+  }
+}
+
+function updateTrashBadge(): void {
+  const count = msgState.deletedHistory.length;
+  const badge = document.getElementById('msg-trash-badge');
+  if (!badge) return;
+  badge.textContent = count > 99 ? '99+' : String(count);
+  badge.classList.toggle('hidden', count === 0);
+}
+
 function buildMessengerShellUI(): void {
   const win = document.getElementById('messenger-window');
   if (!win || msgState.uiBuilt) return;
   msgState.uiBuilt = true;
 
   win.className =
-    'hidden fixed bottom-20 right-3 sm:right-6 z-50 w-[calc(100vw-1.5rem)] sm:w-[680px] h-[74vh] max-h-[600px] bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col';
+    'hidden fixed bottom-20 right-3 sm:right-6 z-50 w-[calc(100vw-1.5rem)] sm:w-[700px] h-[74vh] max-h-[600px] bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col';
 
   win.innerHTML = `
-    <div class="bg-indigo-600 text-white px-3.5 py-2.5 flex items-center justify-between shrink-0">
-      <div class="flex items-center gap-2">
-        <i class="fa-brands fa-facebook-messenger text-base"></i>
-        <span class="font-bold text-xs sm:text-sm">MedObs Messenger</span>
+    <div class="bg-indigo-600 text-white px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
+      <div class="flex items-center gap-2 min-w-0">
+        <i class="fa-brands fa-facebook-messenger text-base shrink-0"></i>
+        <span class="font-bold text-xs sm:text-sm truncate">Messenger</span>
       </div>
-      <div class="flex items-center gap-1.5">
-        <button type="button" id="msg-btn-new-dm" class="px-2.5 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1">
-          <i class="fa-solid fa-user-plus"></i><span>Privé</span>
+      <div class="flex items-center gap-1 shrink-0">
+        <button type="button" id="msg-btn-friends" class="px-2 py-1 bg-emerald-500/90 hover:bg-emerald-500 rounded-lg text-[11px] font-bold flex items-center gap-1" title="Voir les amis en ligne">
+          <i class="fa-solid fa-user-group"></i><span class="hidden sm:inline">Amis</span>
         </button>
-        <button type="button" id="msg-btn-new-group" class="px-2.5 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1">
-          <i class="fa-solid fa-users"></i><span>+ Groupe</span>
+        <button type="button" id="msg-btn-new-dm" class="px-2 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1" title="Nouveau message privé">
+          <i class="fa-solid fa-user-plus"></i><span class="hidden sm:inline">Privé</span>
         </button>
-        <button type="button" id="msg-btn-close" class="ml-1 p-1 text-indigo-100 hover:text-white">
+        <button type="button" id="msg-btn-new-group" class="px-2 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1" title="Créer un groupe">
+          <i class="fa-solid fa-users"></i><span class="hidden sm:inline">Groupe</span>
+        </button>
+        <button type="button" id="msg-btn-trash" class="px-2 py-1 bg-white/15 hover:bg-white/25 rounded-lg text-[11px] font-bold flex items-center gap-1 relative" title="Historique des messages et discussions supprimés">
+          <i class="fa-solid fa-clock-rotate-left"></i>
+          <span class="hidden sm:inline">Supprimés</span>
+          <span id="msg-trash-badge" class="hidden bg-amber-400 text-slate-900 text-[9px] font-extrabold px-1 rounded-full leading-tight">0</span>
+        </button>
+        <button type="button" id="msg-btn-close" class="ml-0.5 p-1 text-indigo-100 hover:text-white" title="Fermer">
           <i class="fa-solid fa-xmark text-sm"></i>
         </button>
       </div>
@@ -774,10 +1298,13 @@ function buildMessengerShellUI(): void {
       </div>
     </div>
 
-    <div class="flex-1 flex min-h-0 overflow-hidden">
-      <div id="msg-pane-list" class="w-full sm:w-64 border-r border-slate-200 flex flex-col bg-slate-50/70 shrink-0">
+    <div id="msg-split-body" class="flex-1 flex min-h-0 overflow-hidden">
+      <div id="msg-pane-list" class="w-full sm:w-68 border-r border-slate-200 flex flex-col bg-slate-50/70 shrink-0">
         <div class="p-2 space-y-1.5 border-b border-slate-200 bg-white">
-          <input type="text" id="msg-search-conv" placeholder="Rechercher discussion..." class="w-full px-2.5 py-1.5 bg-slate-100 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500">
+          <div class="relative">
+            <i class="fa-solid fa-magnifying-glass absolute left-2.5 top-2 text-slate-400 text-[11px]"></i>
+            <input type="text" id="msg-search-conv" placeholder="Rechercher dans Messenger..." class="w-full pl-7 pr-2.5 py-1.5 bg-slate-100 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500">
+          </div>
           <div class="grid grid-cols-3 gap-1 text-[11px] font-bold">
             <button type="button" data-filter="all" class="msg-tab-btn py-1 rounded-lg bg-indigo-600 text-white">Tous</button>
             <button type="button" data-filter="dm" class="msg-tab-btn py-1 rounded-lg bg-slate-100 text-slate-600">Privés</button>
@@ -798,9 +1325,14 @@ function buildMessengerShellUI(): void {
               <div id="msg-active-subtitle" class="text-[10px] text-slate-500 truncate">Messages privés et groupes cliniques</div>
             </div>
           </div>
-          <div id="msg-group-actions" class="hidden flex items-center gap-1 shrink-0">
-            <button type="button" id="msg-btn-group-info" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold" title="Membres & paramètres">
-              <i class="fa-solid fa-circle-info mr-1"></i>Membres
+          <div class="flex items-center gap-1 shrink-0">
+            <div id="msg-group-actions" class="hidden flex items-center gap-1">
+              <button type="button" id="msg-btn-group-info" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold" title="Membres & paramètres">
+                <i class="fa-solid fa-circle-info mr-1"></i>Membres
+              </button>
+            </div>
+            <button type="button" id="msg-btn-archive-conv" class="hidden px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg text-[11px] font-bold" title="Supprimer la discussion (conservée dans l'historique)">
+              <i class="fa-solid fa-trash-can"></i>
             </button>
           </div>
         </div>
@@ -822,29 +1354,75 @@ function buildMessengerShellUI(): void {
         </div>
       </div>
     </div>
+
+    <div id="msg-pane-trash" class="hidden flex-1 flex-col min-h-0 bg-slate-50">
+      <div class="p-2.5 bg-white border-b border-slate-200 space-y-2 shrink-0">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <button type="button" id="msg-trash-back" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1">
+              <i class="fa-solid fa-arrow-left"></i><span>Discussions</span>
+            </button>
+            <div class="min-w-0">
+              <div class="font-bold text-xs text-slate-800 truncate">Historique supprimé</div>
+              <div id="msg-trash-subtitle" class="text-[10px] text-slate-500 truncate">Messages et discussions archivés</div>
+            </div>
+          </div>
+          <button type="button" id="msg-trash-clear-all" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold shrink-0">
+            Tout vider
+          </button>
+        </div>
+        <div class="flex flex-col sm:flex-row gap-1.5">
+          <input type="text" id="msg-trash-search" placeholder="Filtrer par texte, expéditeur ou discussion..." class="flex-1 px-2.5 py-1.5 bg-slate-100 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500">
+          <div class="grid grid-cols-3 gap-1 text-[11px] font-bold shrink-0">
+            <button type="button" data-trash-filter="all" class="msg-trash-tab px-2.5 py-1 rounded-lg bg-indigo-600 text-white">Tout</button>
+            <button type="button" data-trash-filter="message" class="msg-trash-tab px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600">Messages</button>
+            <button type="button" data-trash-filter="conversation" class="msg-trash-tab px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600">Discussions</button>
+          </div>
+        </div>
+      </div>
+      <div id="msg-trash-list" class="flex-1 p-2.5 overflow-y-auto space-y-2 text-xs"></div>
+    </div>
   `;
 
   document.getElementById('msg-btn-close')!.onclick = () => toggleMessengerWindow();
-  document.getElementById('msg-btn-new-dm')!.onclick = () => openNewConversationModal('dm');
-  document.getElementById('msg-btn-new-group')!.onclick = () => openNewConversationModal('group');
+  document.getElementById('msg-btn-friends')!.onclick = () => msgState.onOpenFriends?.();
+  document.getElementById('msg-btn-new-dm')!.onclick = () => {
+    setTrashView(false);
+    openNewConversationModal('dm');
+  };
+  document.getElementById('msg-btn-new-group')!.onclick = () => {
+    setTrashView(false);
+    openNewConversationModal('group');
+  };
+  document.getElementById('msg-btn-trash')!.onclick = () => setTrashView(!msgState.showTrashView);
+  document.getElementById('msg-trash-back')!.onclick = () => setTrashView(false);
+  document.getElementById('msg-trash-clear-all')!.onclick = () => void handleClearAllDeletedHistory();
   document.getElementById('msg-new-modal-close')!.onclick = () => closeNewConversationModal();
-  document.getElementById('msg-submit-dm')!.onclick = () => startDirectMessageFromUI();
-  document.getElementById('msg-submit-group')!.onclick = () => createGroupConversationFromUI();
+  document.getElementById('msg-submit-dm')!.onclick = () => void startDirectMessageFromUI();
+  document.getElementById('msg-submit-group')!.onclick = () => void createGroupConversationFromUI();
   document.getElementById('msg-btn-back')!.onclick = () => backToConversationsList();
   document.getElementById('msg-btn-group-info')!.onclick = () => toggleGroupInfoDrawer();
-  document.getElementById('msg-btn-share-patient')!.onclick = () => shareCurrentPatientInChat();
-  document.getElementById('msg-btn-send')!.onclick = () => sendMessengerMessage();
+  document.getElementById('msg-btn-archive-conv')!.onclick = () => {
+    if (msgState.activeConvId) void archiveConversationToHistory(msgState.activeConvId);
+  };
+  document.getElementById('msg-btn-share-patient')!.onclick = () => void shareCurrentPatientInChat();
+  document.getElementById('msg-btn-send')!.onclick = () => void sendMessengerMessage();
 
   document.getElementById('messenger-input')!.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      sendMessengerMessage();
+      void sendMessengerMessage();
     }
   });
 
   document.getElementById('msg-search-conv')!.addEventListener('input', (e) => {
     msgState.searchQuery = ((e.target as HTMLInputElement).value || '').toLowerCase().trim();
     renderConversationsList();
+  });
+
+  document.getElementById('msg-trash-search')!.addEventListener('input', (e) => {
+    msgState.trashSearchQuery = ((e.target as HTMLInputElement).value || '').toLowerCase().trim();
+    renderDeletedHistoryView();
   });
 
   win.querySelectorAll<HTMLButtonElement>('.msg-tab-btn').forEach((btn) => {
@@ -857,6 +1435,20 @@ function buildMessengerShellUI(): void {
       renderConversationsList();
     };
   });
+
+  win.querySelectorAll<HTMLButtonElement>('.msg-trash-tab').forEach((btn) => {
+    btn.onclick = () => {
+      msgState.trashFilter = (btn.dataset.trashFilter as 'all' | 'message' | 'conversation') || 'all';
+      win.querySelectorAll<HTMLButtonElement>('.msg-trash-tab').forEach((b) => {
+        const active = b.dataset.trashFilter === msgState.trashFilter;
+        b.className = `msg-trash-tab px-2.5 py-1 rounded-lg ${active ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}`;
+      });
+      renderDeletedHistoryView();
+    };
+  });
+
+  renderDeletedHistoryView();
+  updateTrashBadge();
 }
 
 function openNewConversationModal(mode: 'dm' | 'group'): void {
@@ -918,10 +1510,10 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
     <div class="space-y-1">${membersHtml}</div>
   `;
 
-  document.getElementById('msg-drawer-rename')!.onclick = () => renameActiveGroup();
-  document.getElementById('msg-drawer-add-btn')!.onclick = () => addMemberToActiveGroup();
+  document.getElementById('msg-drawer-rename')!.onclick = () => void renameActiveGroup();
+  document.getElementById('msg-drawer-add-btn')!.onclick = () => void addMemberToActiveGroup();
   drawer.querySelectorAll<HTMLButtonElement>('.msg-remove-member').forEach((btn) => {
-    btn.onclick = () => removeMemberFromActiveGroup(btn.dataset.removeUid || '');
+    btn.onclick = () => void removeMemberFromActiveGroup(btn.dataset.removeUid || '');
   });
 }
 
@@ -929,7 +1521,9 @@ function renderConversationsList(): void {
   const container = document.getElementById('msg-conversations-list');
   if (!container) return;
 
-  const filtered = msgState.conversations.filter((c) => {
+  const me = getMe();
+  const visible = getVisibleConversations();
+  const filtered = visible.filter((c) => {
     if (msgState.activeTab !== 'all' && c.type !== msgState.activeTab) return false;
     if (!msgState.searchQuery) return true;
     const title = getConversationDisplayTitle(c).toLowerCase();
@@ -938,42 +1532,83 @@ function renderConversationsList(): void {
   });
 
   if (!filtered.length) {
-    container.innerHTML = `<div class="p-4 text-center text-[11px] text-slate-400">Aucune discussion trouvée.</div>`;
+    container.innerHTML = `<div class="p-4 text-center text-[11px] text-slate-400">Aucune discussion visible.</div>`;
     return;
   }
 
   container.innerHTML = filtered
     .map((c) => {
-      const title = getConversationDisplayTitle(c);
+      const shortTitle = getConversationShortName(c);
       const isActive = c.id === msgState.activeConvId;
       const isUnread = (c.lastMessageAtMs || 0) > (msgState.readMap[c.id] || 0);
-      const iconClass =
-        c.type === 'group' ? 'fa-users bg-teal-100 text-teal-700' : 'fa-user bg-indigo-100 text-indigo-700';
+      const otherDm = getOtherDmMember(c);
+      const isOnline = otherDm ? msgState.isUserOnline(otherDm.uid) : false;
+      const timeLabel = formatCompactMsgTime(c.lastMessageAtMs);
+      const previewPrefix =
+        c.lastMessageSender && c.lastMessageSender === me.name
+          ? 'Vous : '
+          : c.type === 'group' && c.lastMessageSender
+          ? `${c.lastMessageSender.split(' ')[0]} : `
+          : '';
+
+      const avatarHtml =
+        c.type === 'group'
+          ? `<div class="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-teal-100 text-teal-700 relative">
+               <i class="fa-solid fa-users text-xs"></i>
+             </div>`
+          : `<div class="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-indigo-100 text-indigo-700 font-bold text-xs relative">
+               ${escapeHtml(getInitials(shortTitle))}
+               ${
+                 isOnline
+                   ? `<span class="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white absolute bottom-0 right-0" title="En ligne"></span>`
+                   : ''
+               }
+             </div>`;
 
       return `
-        <button type="button" data-conv-id="${escapeHtml(c.id)}"
-          class="msg-conv-item w-full text-left px-3 py-2.5 flex items-center gap-2.5 transition ${
+        <div data-conv-id="${escapeHtml(c.id)}"
+          class="msg-conv-item group w-full text-left px-2.5 py-2 flex items-center gap-2.5 cursor-pointer transition ${
             isActive ? 'bg-indigo-50' : 'hover:bg-white'
           }">
-          <div class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${iconClass}">
-            <i class="fa-solid ${c.type === 'group' ? 'fa-users' : 'fa-user'} text-xs"></i>
-          </div>
+          ${avatarHtml}
           <div class="min-w-0 flex-1">
-            <div class="flex items-center justify-between gap-1">
-              <span class="text-xs truncate ${isUnread ? 'font-extrabold text-slate-900' : 'font-semibold text-slate-800'}">${escapeHtml(title)}</span>
-              ${isUnread ? `<span class="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>` : ''}
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs truncate ${isUnread ? 'font-extrabold text-slate-900' : 'font-semibold text-slate-800'}">
+                ${escapeHtml(shortTitle)}
+              </span>
+              <span class="text-[10px] shrink-0 ${isUnread ? 'font-bold text-indigo-600' : 'text-slate-400'}">
+                ${escapeHtml(timeLabel)}
+              </span>
             </div>
-            <div class="text-[11px] truncate ${isUnread ? 'font-bold text-slate-700' : 'text-slate-500'}">
-              ${escapeHtml(c.lastMessageText || '')}
+            <div class="flex items-center justify-between gap-1.5 mt-0.5">
+              <span class="text-[11px] truncate ${isUnread ? 'font-bold text-slate-800' : 'text-slate-500'}">
+                ${escapeHtml(previewPrefix + (c.lastMessageText || ''))}
+              </span>
+              <div class="flex items-center gap-1 shrink-0">
+                ${isUnread ? `<span class="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>` : ''}
+                <button type="button" data-archive-conv="${escapeHtml(c.id)}"
+                  class="msg-archive-conv-btn opacity-75 sm:opacity-0 sm:group-hover:opacity-100 p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                  title="Supprimer de la liste (gardé dans l'historique)">
+                  <i class="fa-solid fa-trash-can text-[10px]"></i>
+                </button>
+              </div>
             </div>
           </div>
-        </button>
+        </div>
       `;
     })
     .join('');
 
-  container.querySelectorAll<HTMLButtonElement>('.msg-conv-item').forEach((btn) => {
-    btn.onclick = () => openConversation(btn.dataset.convId || '');
+  container.querySelectorAll<HTMLElement>('.msg-conv-item').forEach((row) => {
+    row.onclick = () => openConversation(row.dataset.convId || '');
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.msg-archive-conv-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.archiveConv || '';
+      if (id) void archiveConversationToHistory(id);
+    };
   });
 }
 
@@ -982,22 +1617,30 @@ function renderActiveHeader(): void {
   const titleEl = document.getElementById('msg-active-title');
   const subEl = document.getElementById('msg-active-subtitle');
   const actionsEl = document.getElementById('msg-group-actions');
+  const archiveBtn = document.getElementById('msg-btn-archive-conv');
   if (!titleEl || !subEl) return;
 
   if (!conv) {
     titleEl.textContent = 'Sélectionnez une discussion';
     subEl.textContent = 'Messages privés et groupes cliniques';
     actionsEl?.classList.add('hidden');
+    archiveBtn?.classList.add('hidden');
     document.getElementById('msg-group-drawer')?.classList.add('hidden');
     return;
   }
 
   titleEl.textContent = getConversationDisplayTitle(conv);
+  archiveBtn?.classList.remove('hidden');
+
   if (conv.type === 'group') {
     subEl.textContent = `${(conv.memberUids || []).length} membre(s)`;
+    subEl.className = 'text-[10px] text-slate-500 truncate';
     actionsEl?.classList.remove('hidden');
   } else {
-    subEl.textContent = 'Message privé direct';
+    const other = getOtherDmMember(conv);
+    const online = other ? msgState.isUserOnline(other.uid) : false;
+    subEl.textContent = online ? '● En ligne maintenant' : 'Message privé direct';
+    subEl.className = online ? 'text-[10px] font-bold text-emerald-600 truncate' : 'text-[10px] text-slate-500 truncate';
     actionsEl?.classList.add('hidden');
     document.getElementById('msg-group-drawer')?.classList.add('hidden');
   }
@@ -1008,14 +1651,19 @@ function renderMessagesStream(msgs: MessengerMessage[]): void {
   if (!box) return;
 
   const me = getMe();
-  if (!msgs.length) {
-    box.innerHTML = `<div class="text-center text-slate-400 text-[11px] py-8">Aucun message. Envoyez le premier !</div>`;
+  const visibleMsgs = msgs.filter((m) => !m.deleted);
+
+  if (!visibleMsgs.length) {
+    box.innerHTML = msgs.length
+      ? `<div class="text-center text-slate-400 text-[11px] py-8">Aucun message visible. Les messages supprimés restent dans l'historique (<span class="font-bold">Supprimés</span>).</div>`
+      : `<div class="text-center text-slate-400 text-[11px] py-8">Aucun message. Envoyez le premier !</div>`;
     return;
   }
 
-  box.innerHTML = msgs
+  box.innerHTML = visibleMsgs
     .map((m) => {
       const mine = m.senderUid === me.uid;
+      const msgKey = m.id || String(m.createdAtMs);
       const att = m.attachment;
       const attHtml = att
         ? `<div class="mt-1.5 p-2 rounded-xl border ${mine ? 'bg-indigo-700/70 border-indigo-400 text-white' : 'bg-sky-50 border-sky-200 text-slate-800'} text-[11px] space-y-1">
@@ -1026,8 +1674,20 @@ function renderMessagesStream(msgs: MessengerMessage[]): void {
         : '';
 
       return `
-        <div class="flex ${mine ? 'justify-end' : 'justify-start'}">
-          <div class="max-w-[82%] px-3 py-2 rounded-2xl ${
+        <div class="group flex ${mine ? 'justify-end' : 'justify-start'} items-end gap-1.5">
+          ${
+            mine
+              ? `<div class="flex items-center gap-1 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition pb-1">
+                   <button type="button" data-msg-copy="${escapeHtml(msgKey)}" class="msg-copy-btn p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-white" title="Copier">
+                     <i class="fa-regular fa-copy text-[10px]"></i>
+                   </button>
+                   <button type="button" data-msg-del="${escapeHtml(msgKey)}" class="msg-del-btn p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="Supprimer (gardé dans l'historique)">
+                     <i class="fa-solid fa-trash-can text-[10px]"></i>
+                   </button>
+                 </div>`
+              : ''
+          }
+          <div class="max-w-[80%] px-3 py-2 rounded-2xl ${
             mine ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'
           }">
             ${!mine ? `<div class="text-[10px] font-bold text-indigo-600 mb-0.5">${escapeHtml(m.senderName || 'Collègue')}</div>` : ''}
@@ -1035,16 +1695,155 @@ function renderMessagesStream(msgs: MessengerMessage[]): void {
             ${attHtml}
             <div class="text-[9px] opacity-70 mt-1 text-right">${escapeHtml(m.timeStr || '')}</div>
           </div>
+          ${
+            !mine
+              ? `<div class="flex items-center gap-1 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition pb-1">
+                   <button type="button" data-msg-copy="${escapeHtml(msgKey)}" class="msg-copy-btn p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-white" title="Copier">
+                     <i class="fa-regular fa-copy text-[10px]"></i>
+                   </button>
+                   <button type="button" data-msg-del="${escapeHtml(msgKey)}" class="msg-del-btn p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="Masquer (gardé dans l'historique)">
+                     <i class="fa-solid fa-trash-can text-[10px]"></i>
+                   </button>
+                 </div>`
+              : ''
+          }
         </div>
       `;
     })
     .join('');
 
+  box.querySelectorAll<HTMLButtonElement>('.msg-copy-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.msgCopy || '';
+      const found = msgState.currentMessages.find((m) => (m.id || String(m.createdAtMs)) === key);
+      if (!found) return;
+      const content =
+        found.text ||
+        (found.attachment ? `${found.attachment.patientName} — ${found.attachment.motif}\n${found.attachment.excerpt}` : '');
+      if (content) {
+        void navigator.clipboard?.writeText?.(content);
+        msgState.toast('Message copié');
+      }
+    };
+  });
+
+  box.querySelectorAll<HTMLButtonElement>('.msg-del-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.msgDel || '';
+      if (key) void softDeleteMessengerMessage(key);
+    };
+  });
+
   box.scrollTop = box.scrollHeight;
 }
 
+function renderDeletedHistoryView(): void {
+  const listEl = document.getElementById('msg-trash-list');
+  const subEl = document.getElementById('msg-trash-subtitle');
+  const clearBtn = document.getElementById('msg-trash-clear-all');
+  if (!listEl) return;
+
+  const total = msgState.deletedHistory.length;
+  if (subEl) {
+    subEl.textContent =
+      total > 0
+        ? `${total} élément(s) conservé(s) — restaurable à tout moment`
+        : 'Aucun message ou discussion supprimé';
+  }
+
+  if (clearBtn) {
+    clearBtn.textContent = msgState.pendingPurgeAll ? 'Confirmer vider ?' : 'Tout vider';
+    clearBtn.className = msgState.pendingPurgeAll
+      ? 'px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold shrink-0'
+      : 'px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold shrink-0';
+    clearBtn.classList.toggle('hidden', total === 0);
+  }
+
+  const filtered = msgState.deletedHistory.filter((item) => {
+    if (msgState.trashFilter !== 'all' && item.kind !== msgState.trashFilter) return false;
+    if (!msgState.trashSearchQuery) return true;
+    const hay = `${item.convTitle} ${item.senderName || ''} ${item.text || ''} ${item.attachment?.patientName || ''}`.toLowerCase();
+    return hay.includes(msgState.trashSearchQuery);
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `
+      <div class="bg-white border border-slate-200 rounded-2xl p-6 text-center text-slate-400 space-y-1">
+        <i class="fa-solid fa-box-archive text-lg text-slate-300"></i>
+        <div class="text-xs font-semibold text-slate-500">Aucun historique supprimé</div>
+        <div class="text-[11px]">Lorsque vous supprimez un message ou une discussion, il reste conservé ici.</div>
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((item) => {
+      const isConv = item.kind === 'conversation';
+      const badgeHtml = isConv
+        ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold text-[10px]">Discussion</span>`
+        : `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 font-bold text-[10px]">Message</span>`;
+
+      const attHtml = item.attachment
+        ? `<div class="mt-1 p-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] text-slate-700">
+             <span class="font-bold"><i class="fa-solid fa-file-medical mr-1"></i>${escapeHtml(item.attachment.patientName)}</span>
+             ${item.attachment.motif ? ` — ${escapeHtml(item.attachment.motif)}` : ''}
+           </div>`
+        : '';
+
+      return `
+        <div class="bg-white border border-slate-200 rounded-xl p-2.5 space-y-1.5 shadow-xs">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
+              ${badgeHtml}
+              <span class="font-bold text-slate-800 truncate">${escapeHtml(item.convTitle || 'Discussion')}</span>
+            </div>
+            <span class="text-[10px] text-slate-400 shrink-0">Suppr. ${escapeHtml(formatFullDateTime(item.deletedAtMs))}</span>
+          </div>
+          <div class="text-[11px] text-slate-600">
+            <span class="font-semibold text-slate-700">${escapeHtml(item.senderName || 'Clinicien')}</span>
+            ${item.createdAtMs ? `<span class="text-slate-400"> • envoyé ${escapeHtml(formatFullDateTime(item.createdAtMs))}</span>` : ''}
+          </div>
+          ${
+            item.text
+              ? `<div class="p-2 rounded-lg bg-slate-50 border border-slate-100 text-slate-700 whitespace-pre-line break-words">${escapeHtml(item.text)}</div>`
+              : ''
+          }
+          ${attHtml}
+          <div class="flex items-center justify-end gap-1.5 pt-0.5">
+            <button type="button" data-restore-id="${escapeHtml(item.id)}"
+              class="msg-trash-restore px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1">
+              <i class="fa-solid fa-rotate-left"></i><span>Restaurer</span>
+            </button>
+            <button type="button" data-purge-id="${escapeHtml(item.id)}"
+              class="msg-trash-purge px-2 py-1 rounded-lg bg-slate-100 hover:bg-rose-100 text-slate-600 hover:text-rose-700 text-[11px] font-bold"
+              title="Effacer définitivement">
+              Effacer
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll<HTMLButtonElement>('.msg-trash-restore').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.restoreId || '';
+      if (id) void restoreDeletedEntry(id);
+    };
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>('.msg-trash-purge').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.purgeId || '';
+      if (id) void purgeDeletedEntry(id);
+    };
+  });
+}
+
 function updateUnreadBadge(): void {
-  const unreadCount = msgState.conversations.filter(
+  const visible = getVisibleConversations();
+  const unreadCount = visible.filter(
     (c) => (c.lastMessageAtMs || 0) > (msgState.readMap[c.id] || 0)
   ).length;
   const label = unreadCount > 9 ? '9+' : String(unreadCount);
@@ -1063,11 +1862,14 @@ export function toggleMessengerWindow(): void {
   win.classList.toggle('hidden');
   if (!win.classList.contains('hidden')) {
     renderConversationsList();
+    renderDeletedHistoryView();
+    const visible = getVisibleConversations();
     if (msgState.activeConvId) {
       markConversationRead(msgState.activeConvId, Date.now());
       renderConversationsList();
-    } else if (msgState.conversations[0] && window.innerWidth >= 640) {
-      openConversation(msgState.conversations[0].id);
+      renderActiveHeader();
+    } else if (visible[0] && window.innerWidth >= 640 && !msgState.showTrashView) {
+      openConversation(visible[0].id);
     }
   }
 }
@@ -1081,6 +1883,7 @@ export function openGroupsModal(): void {
   if (win && win.classList.contains('hidden')) {
     toggleMessengerWindow();
   }
+  setTrashView(false);
   openNewConversationModal('group');
 }
 

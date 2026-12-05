@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import {
   addEvolutionEntry,
+  applyQuickManagerStatus,
   applySelectedUserTemplate,
   cancelEditEvolution,
   closeRecordsManager,
@@ -8,20 +9,32 @@ import {
   copyEvolutionForAI,
   copyPresentationFull,
   extendEvolutionHistory,
+  handleFormPatientStatusChange,
   initMedObsApp,
   jumpToTodayEvolution,
   loadCurrentFormAsNewTemplate,
+  openSettingsView,
   refreshPresentationTab,
   renderPatientsList,
   resetAccountTemplates,
+  returnFromSettingsView,
   saveCurrentPatient,
   saveEditedEvolution,
+  saveManagerPatientOutcome,
   saveUserTemplateFromUI,
+  setPatientStageScope,
+  setPatientStatusFilter,
   startNewPatient,
   switchFormTab,
   switchView,
   toggleThemeMode,
 } from './medobs/app';
+import {
+  addCustomBlueButtonFromUI,
+  addCustomTextZoneFromUI,
+  resetObservationSettingsToDefault,
+  saveGeneralSettingsFromUI,
+} from './medobs/settings';
 import {
   bypassAuth,
   closeAccountModal,
@@ -36,6 +49,14 @@ import {
   handleUpdateRecoveryEmail,
   openAccountModal,
 } from './medobs/firebase-auth';
+import {
+  addFriendByMethodFromUI,
+  handleFriendsSearchInput,
+  openFriendsView,
+  refreshFirebaseDirectory,
+  searchFriendsByIdentifier,
+  setFriendsDirectoryTab,
+} from './medobs/friends';
 import { openGroupsModal, toggleMessengerWindow } from './medobs/messenger';
 import {
   addGynecoTag,
@@ -76,8 +97,10 @@ import {
   renderRoomsView,
   saveBedDraftPatient,
   saveRoomBedFromPanel,
+  saveRoomPatientStatus,
   setRoomFilter,
 } from './medobs/rooms';
+import { saveStageDatesFromUI } from './medobs/stages';
 
 export default function App() {
   useEffect(() => {
@@ -223,7 +246,7 @@ export default function App() {
       </div>
 
       {/* APPLICATION PRINCIPALE */}
-      <div id="app-container" className="hidden min-h-screen flex flex-col pb-20">
+      <div id="app-container" className="hidden min-h-screen flex flex-col pb-24">
         {/* Top Header */}
         <header className="bg-medical-700 text-white sticky top-0 z-30 shadow-md">
           <div className="max-w-5xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
@@ -243,6 +266,19 @@ export default function App() {
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
               <button
                 type="button"
+                onClick={() => switchView('stages')}
+                id="header-stage-btn"
+                className="text-xs bg-sky-500/30 hover:bg-sky-400/40 border border-sky-200/35 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
+                title="Changer de stage ou voir les collègues dans le même service"
+              >
+                <i className="fa-solid fa-stethoscope text-sky-100" />
+                <span id="header-stage-label" className="font-bold max-w-[130px] truncate">
+                  Psychiatrie
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => toggleThemeMode()}
                 id="header-theme-btn"
                 className="text-xs bg-white/10 hover:bg-white/20 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
@@ -251,6 +287,24 @@ export default function App() {
                 <i id="header-theme-icon" className="fa-solid fa-moon text-sky-200" />
                 <span id="header-theme-label" className="hidden sm:inline">
                   Sombre
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openFriendsView()}
+                id="header-friends-btn"
+                className="text-xs bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/35 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
+                title="Ouvrir l'interface Amis, En ligne & Annuaire Firebase"
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                <i className="fa-solid fa-user-group text-emerald-100" />
+                <span className="hidden sm:inline font-semibold">Amis</span>
+                <span
+                  id="header-friends-online-count"
+                  className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-white/20 text-sky-100"
+                >
+                  0
                 </span>
               </button>
 
@@ -330,8 +384,192 @@ export default function App() {
 
         {/* Main Content */}
         <main className="flex-1 max-w-5xl w-full mx-auto p-3 sm:p-4 space-y-4">
+          {/* VUE ACCUEIL : SÉLECTION DU STAGE & ÉTUDIANTS DANS LE SERVICE */}
+          <section id="view-stages" className="space-y-4">
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-hospital text-medical-600" />
+                    <span>Accueil — Choix du Stage Hospitalier</span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Sélectionnez votre service de stage, enregistrez vos dates et retrouvez les étudiants présents dans le même service en ce moment.
+                  </p>
+                </div>
+                <span
+                  id="stage-schedule-status-badge"
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600"
+                >
+                  Dates non définies
+                </span>
+              </div>
+
+              <div id="stages-personalized-wrapper" className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1.5 text-xs">
+                <div className="font-bold text-emerald-900 flex items-center gap-1.5">
+                  <i className="fa-solid fa-wand-magic-sparkles" /> Services déjà personnalisés :
+                </div>
+                <div id="stages-personalized-summary" className="flex flex-wrap gap-1.5" />
+              </div>
+
+              {/* BANNIÈRE STAGE VERROUILLÉ */}
+              <div
+                id="stage-locked-banner"
+                className="hidden p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+              >
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <div className="font-bold text-amber-900 flex items-center gap-1.5">
+                    <i className="fa-solid fa-lock" />
+                    <span>
+                      Stage validé : <span id="stage-locked-name">Psychiatrie</span>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Les autres services sont masqués tant que vous êtes inscrit(e) dans ce stage. Pour changer ou vous retirer tout en conservant vos historiques, rendez-vous dans <strong>Paramètres</strong>.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openSettingsView(false)}
+                  className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] shrink-0 touch-btn"
+                >
+                  <i className="fa-solid fa-sliders mr-1" /> Retrait dans Paramètres
+                </button>
+              </div>
+
+              {/* STAGE ACTIF & DATES */}
+              <div className="p-3.5 rounded-2xl bg-sky-50/70 border border-sky-200 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div
+                      id="stage-active-eyebrow"
+                      className="text-[11px] uppercase font-bold tracking-wider text-medical-700"
+                    >
+                      Stage actuellement sélectionné
+                    </div>
+                    <h3 id="stage-active-title" className="text-base font-extrabold text-slate-900">
+                      Psychiatrie
+                    </h3>
+                    <p id="stage-active-desc" className="text-[11px] text-slate-600 mt-0.5" />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => switchView('rooms')}
+                      className="px-3 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                    >
+                      <i className="fa-solid fa-bed-pulse mr-1" /> Salles &amp; Lits
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchView('list')}
+                      className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 rounded-xl font-bold touch-btn"
+                    >
+                      <i className="fa-solid fa-list-ul mr-1" /> Patients
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startNewPatient()}
+                      className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold touch-btn"
+                    >
+                      <i className="fa-solid fa-plus mr-1" /> Nouveau
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end pt-1 border-t border-sky-200/80">
+                  <div id="stage-pediatrie-subpole-wrap" className="hidden sm:col-span-3">
+                    <label className="block font-bold text-slate-700 mb-1">Secteur Pédiatrie</label>
+                    <select
+                      id="stage-pediatrie-subpole"
+                      defaultValue="pediatrie_generale"
+                      className="w-full p-2 border rounded-xl bg-white font-semibold outline-none"
+                    >
+                      <option value="neonat">Néonatologie</option>
+                      <option value="pediatrie_generale">Pédiatrie générale</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block font-bold text-slate-700 mb-1">Date de début de stage</label>
+                    <input
+                      type="date"
+                      id="stage-start-date"
+                      className="w-full p-2 border rounded-xl bg-white font-semibold outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block font-bold text-slate-700 mb-1">Date de fin de stage</label>
+                    <input
+                      type="date"
+                      id="stage-end-date"
+                      className="w-full p-2 border rounded-xl bg-white font-semibold outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <button
+                      type="button"
+                      id="stage-save-dates-btn"
+                      onClick={() => void saveStageDatesFromUI()}
+                      className="w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                    >
+                      <i className="fa-solid fa-circle-check mr-1" /> Valider ce stage &amp; dates
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* ÉTUDIANTS DANS LE MÊME SERVICE EN CE MOMENT */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <h3 id="stage-peers-title" className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <i className="fa-solid fa-user-graduate text-emerald-600" />
+                  <span>Étudiants dans ce service en ce moment</span>
+                </h3>
+                <div className="flex items-center gap-2">
+                  <span
+                    id="stage-peers-count"
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200"
+                  >
+                    0 présent(s)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshFirebaseDirectory()}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold"
+                  >
+                    <i className="fa-solid fa-rotate mr-1" /> Actualiser
+                  </button>
+                </div>
+              </div>
+              <div id="stage-same-service-list" className="space-y-2" />
+            </div>
+
+            {/* GRILLE DES 9 SPÉCIALITÉS DE STAGE (masquée si un stage est validé) */}
+            <div id="stages-catalog-wrapper" className="space-y-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 px-1">
+                Tous les services hospitaliers (9 spécialités)
+              </h3>
+              <div id="stages-catalog-grid" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3" />
+            </div>
+
+            {/* HISTORIQUE DES STAGES & CAS CONSERVÉS PAR PÉRIODE */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <i className="fa-solid fa-clock-rotate-left text-indigo-600" />
+                  <span>Historique de mes stages &amp; cas par période</span>
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Dossiers et évolutions conservés même après retrait
+                </span>
+              </div>
+              <div id="stages-history-list" className="space-y-2" />
+            </div>
+          </section>
+
           {/* VUE 0 : SALLES & LITS */}
-          <section id="view-rooms" className="space-y-4">
+          <section id="view-rooms" className="hidden space-y-4">
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -383,7 +621,7 @@ export default function App() {
                 <div id="rooms-progress-bar" className="h-full bg-emerald-50 transition-all duration-300 w-0 !bg-emerald-500" />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 pt-1 text-xs">
                 <div className="flex gap-1.5">
                   <input
                     type="text"
@@ -559,6 +797,12 @@ export default function App() {
                         >
                           En attente
                         </span>
+                        <span
+                          id="room-ws-outcome-badge"
+                          className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200"
+                        >
+                          Hospitalisé
+                        </span>
                       </div>
                       <p id="room-ws-motif" className="text-xs text-slate-500 mt-0.5">
                         Motif
@@ -585,6 +829,53 @@ export default function App() {
                         title="Enregistrer Salle / Lit"
                       >
                         <i className="fa-solid fa-floppy-disk" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* STATUT & SORTIE DU PATIENT (EXEAT / DÉCHARGE / FUITE) */}
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                    <div className="font-bold text-slate-700 flex items-center gap-1.5">
+                      <i className="fa-solid fa-door-open text-amber-600" />
+                      <span>Statut / Sortie du patient (Exeat · Décharge · Fuite)</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <select
+                        id="room-ws-patient-status"
+                        defaultValue="hospitalise"
+                        className="sm:col-span-4 p-2 border rounded-lg bg-white font-semibold"
+                      >
+                        <option value="hospitalise">Hospitalisé (En cours)</option>
+                        <option value="exeat">Exeat (Sortie autorisée)</option>
+                        <option value="decharge">Décharge (Contre avis)</option>
+                        <option value="fuite">Fuite / Fugue</option>
+                      </select>
+                      <input
+                        type="date"
+                        id="room-ws-status-date"
+                        className="sm:col-span-3 p-2 border rounded-lg bg-white"
+                      />
+                      <input
+                        type="text"
+                        id="room-ws-status-note"
+                        placeholder="Motif / observations de sortie..."
+                        className="sm:col-span-5 p-2 border rounded-lg bg-white"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void saveRoomPatientStatus(false)}
+                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-bold touch-btn"
+                      >
+                        <i className="fa-solid fa-check mr-1" /> Enregistrer statut
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveRoomPatientStatus(true)}
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold touch-btn"
+                      >
+                        <i className="fa-solid fa-bed mr-1" /> Enregistrer &amp; Libérer le lit
                       </button>
                     </div>
                   </div>
@@ -657,36 +948,113 @@ export default function App() {
 
           {/* VUE 1 : LISTE DES PATIENTS */}
           <section id="view-list" className="hidden space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200">
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-bold text-slate-800">Patients</h2>
-                <span
-                  id="patient-count"
-                  className="text-xs bg-medical-100 text-medical-800 font-bold px-2.5 py-0.5 rounded-full"
-                >
-                  0
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1 sm:w-64">
-                  <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs" />
-                  <input
-                    type="text"
-                    id="search-patient"
-                    onInput={() => renderPatientsList()}
-                    placeholder="Rechercher nom, motif, âge..."
-                    className="w-full pl-8 pr-3 py-1.5 bg-slate-100 focus:bg-white border border-transparent focus:border-medical-500 rounded-xl text-xs outline-none transition"
-                  />
+            <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-base font-bold text-slate-800">Patients</h2>
+                  <span
+                    id="patients-stage-label"
+                    className="text-[11px] bg-sky-50 text-sky-800 border border-sky-200 font-bold px-2.5 py-0.5 rounded-full"
+                  >
+                    Psychiatrie
+                  </span>
+                  <span
+                    id="patient-count"
+                    className="text-xs bg-medical-100 text-medical-800 font-bold px-2.5 py-0.5 rounded-full"
+                  >
+                    0
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => startNewPatient()}
-                  className="bg-medical-600 hover:bg-medical-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow touch-btn shrink-0"
-                >
-                  <i className="fa-solid fa-plus" />
-                  <span>Nouveau</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1 sm:w-64">
+                    <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs" />
+                    <input
+                      type="text"
+                      id="search-patient"
+                      onInput={() => renderPatientsList()}
+                      placeholder="Rechercher nom, motif, sortie..."
+                      className="w-full pl-8 pr-3 py-1.5 bg-slate-100 focus:bg-white border border-transparent focus:border-medical-500 rounded-xl text-xs outline-none transition"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => startNewPatient()}
+                    className="bg-medical-600 hover:bg-medical-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow touch-btn shrink-0"
+                  >
+                    <i className="fa-solid fa-plus" />
+                    <span>Nouveau</span>
+                  </button>
+                </div>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100">
+                <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    id="pat-flt-all"
+                    onClick={() => setPatientStatusFilter('all')}
+                    className="px-2.5 py-1 rounded-lg bg-white text-slate-900 font-bold shadow-sm"
+                  >
+                    Tous
+                  </button>
+                  <button
+                    type="button"
+                    id="pat-flt-hospitalise"
+                    onClick={() => setPatientStatusFilter('hospitalise')}
+                    className="px-2.5 py-1 rounded-lg text-slate-600 font-semibold hover:text-slate-900"
+                  >
+                    Hospitalisés
+                  </button>
+                  <button
+                    type="button"
+                    id="pat-flt-exeat"
+                    onClick={() => setPatientStatusFilter('exeat')}
+                    className="px-2.5 py-1 rounded-lg text-slate-600 font-semibold hover:text-slate-900"
+                  >
+                    Exeat
+                  </button>
+                  <button
+                    type="button"
+                    id="pat-flt-decharge"
+                    onClick={() => setPatientStatusFilter('decharge')}
+                    className="px-2.5 py-1 rounded-lg text-slate-600 font-semibold hover:text-slate-900"
+                  >
+                    Décharge
+                  </button>
+                  <button
+                    type="button"
+                    id="pat-flt-fuite"
+                    onClick={() => setPatientStatusFilter('fuite')}
+                    className="px-2.5 py-1 rounded-lg text-slate-600 font-semibold hover:text-slate-900"
+                  >
+                    Fuite
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    id="pat-scope-stage"
+                    onClick={() => setPatientStageScope('stage')}
+                    className="px-2.5 py-1 rounded-lg bg-medical-600 text-white font-bold shadow-sm"
+                  >
+                    Ce service
+                  </button>
+                  <button
+                    type="button"
+                    id="pat-scope-all"
+                    onClick={() => setPatientStageScope('all')}
+                    className="px-2.5 py-1 rounded-lg text-slate-600 font-semibold"
+                  >
+                    Historique tous stages
+                  </button>
+                </div>
+              </div>
+
+              <div
+                id="patients-history-stage-bar"
+                className="hidden flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs"
+              />
             </div>
 
             <div id="patients-container" className="space-y-2.5" />
@@ -726,6 +1094,88 @@ export default function App() {
                 >
                   <i className="fa-solid fa-cloud-arrow-up mr-1" /> Synchroniser
                 </button>
+              </div>
+
+              {/* STATUT / SORTIE DU PATIENT (EXEAT / DÉCHARGE / FUITE) */}
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                    <i className="fa-solid fa-person-walking-arrow-right text-amber-600" />
+                    <span>Gestion de sortie / statut (Psychiatrie &amp; Hospitalisation)</span>
+                  </span>
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      onClick={() => applyQuickManagerStatus('hospitalise')}
+                      className="px-2 py-1 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-800 font-bold text-[11px]"
+                    >
+                      Hospitalisé
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickManagerStatus('exeat')}
+                      className="px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold text-[11px]"
+                    >
+                      Exeat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickManagerStatus('decharge')}
+                      className="px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[11px]"
+                    >
+                      Décharge
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickManagerStatus('fuite')}
+                      className="px-2 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-[11px]"
+                    >
+                      Fuite
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <select
+                    id="mgr-patient-status"
+                    defaultValue="hospitalise"
+                    className="sm:col-span-4 p-2 border rounded-lg bg-white font-semibold"
+                  >
+                    <option value="hospitalise">Hospitalisé (En cours)</option>
+                    <option value="exeat">Exeat (Sortie autorisée)</option>
+                    <option value="decharge">Décharge (Contre avis médical)</option>
+                    <option value="fuite">Fuite / Fugue du patient</option>
+                  </select>
+                  <input
+                    type="date"
+                    id="mgr-status-date"
+                    className="sm:col-span-3 p-2 border rounded-lg bg-white"
+                  />
+                  <input
+                    type="text"
+                    id="mgr-status-note"
+                    placeholder="Précisions (ordonnance, décharge signée, circonstances fugue...)"
+                    className="sm:col-span-5 p-2 border rounded-lg bg-white"
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void saveManagerPatientOutcome(false)}
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-check mr-1" /> Enregistrer le statut
+                  </button>
+                  <button
+                    type="button"
+                    id="mgr-release-bed-btn"
+                    onClick={() => void saveManagerPatientOutcome(true)}
+                    className="hidden px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-bed mr-1" /> Enregistrer &amp; Libérer le lit
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-1.5">
@@ -808,6 +1258,12 @@ export default function App() {
               </div>
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span
+                  id="form-patient-outcome-badge"
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 border border-sky-200"
+                >
+                  Hospitalisé
+                </span>
+                <span
                   id="form-save-status-badge"
                   className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600"
                 >
@@ -833,12 +1289,12 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 bg-slate-200/80 p-1 rounded-2xl text-xs font-bold">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-200/80 p-1 rounded-2xl text-xs font-bold">
               <button
                 type="button"
                 onClick={() => switchFormTab('obs')}
                 id="tab-btn-obs"
-                className="py-2.5 rounded-xl bg-white text-medical-700 shadow flex items-center justify-center gap-1.5 transition"
+                className="py-2.5 px-2 rounded-xl bg-white text-medical-700 shadow flex items-center justify-center gap-1.5 transition leading-normal"
               >
                 <i className="fa-solid fa-file-medical" />
                 <span>Observation</span>
@@ -847,7 +1303,7 @@ export default function App() {
                 type="button"
                 onClick={() => switchFormTab('evo')}
                 id="tab-btn-evo"
-                className="py-2.5 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition"
+                className="py-2.5 px-2 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition leading-normal"
               >
                 <i className="fa-solid fa-chart-line" />
                 <span>
@@ -858,59 +1314,100 @@ export default function App() {
                 type="button"
                 onClick={() => switchFormTab('presentation')}
                 id="tab-btn-presentation"
-                className="py-2.5 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition"
+                className="py-2.5 px-2 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition leading-normal"
               >
                 <i className="fa-solid fa-display" />
                 <span>Présentation</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchFormTab('settings')}
+                id="tab-btn-settings"
+                className="py-2.5 px-2 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition leading-normal"
+              >
+                <i className="fa-solid fa-sliders" />
+                <span>Paramètres</span>
               </button>
             </div>
 
             {/* TAB 1: OBSERVATION MÉDICALE */}
             <div id="tab-content-obs" className="space-y-4">
-              <div className="bg-white p-3 rounded-2xl shadow-sm border border-slate-200 flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-bold text-slate-700 flex items-center gap-1.5">
-                  <i className="fa-solid fa-layer-group text-medical-600" /> Modèles du compte :
-                </span>
-                <select
-                  id="user-template-select"
-                  className="flex-1 min-w-[180px] p-2 border rounded-xl bg-slate-50 font-semibold outline-none"
-                >
-                  <option value="">-- Insérer un modèle de mon compte --</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => applySelectedUserTemplate('field-obs-medicale')}
-                  className="px-3 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn"
-                >
-                  Insérer
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openAccountModal()}
-                  className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold touch-btn"
-                >
-                  Gérer / Zéro
-                </button>
+              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-700 flex items-center gap-1.5">
+                    <i className="fa-solid fa-layer-group text-medical-600" /> Modèles du compte
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openSettingsView(true)}
+                    className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg font-bold text-[11px] flex items-center gap-1.5 touch-btn"
+                  >
+                    <i className="fa-solid fa-sliders" /> Personnaliser structure &amp; boutons
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-stretch">
+                  <select
+                    id="user-template-select"
+                    className="md:col-span-7 w-full min-w-0 p-2.5 border rounded-xl bg-slate-50 font-semibold outline-none text-xs leading-normal"
+                  >
+                    <option value="">-- Insérer un modèle de mon compte --</option>
+                  </select>
+                  <div className="md:col-span-5 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => applySelectedUserTemplate('field-obs-medicale')}
+                      className="px-3 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn leading-normal"
+                    >
+                      Insérer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openAccountModal()}
+                      className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold touch-btn leading-normal"
+                    >
+                      Gérer / Zéro
+                    </button>
+                  </div>
+                </div>
               </div>
+
+              {/* BARRE BOUTONS BLEUS PERSONNALISÉS */}
+              <div id="custom-blue-buttons-bar" className="hidden bg-blue-50/60 p-3.5 rounded-2xl border border-blue-200 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-bold text-blue-700 flex items-center gap-1.5">
+                    <i className="fa-solid fa-bolt" /> Mes boutons bleus (Auto-remplissage)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openSettingsView(true)}
+                    className="text-[11px] font-bold text-blue-700 hover:underline"
+                  >
+                    + Ajouter / Modifier
+                  </button>
+                </div>
+                <div id="custom-blue-buttons-list" className="flex flex-wrap gap-2" />
+              </div>
+
+              <div id="custom-zones-form_top" className="hidden space-y-3" />
 
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200 space-y-3">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-medical-600 flex items-center gap-1.5">
                   <i className="fa-solid fa-id-card" /> Identité &amp; Données Socio-Démographiques
                 </h4>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-                  <div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5 text-xs">
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Nom</label>
                     <input type="text" id="field-nom" placeholder="Nom" className="w-full p-2 border rounded-lg font-semibold" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Prénom(s)</label>
                     <input type="text" id="field-prenom" placeholder="Prénom(s)" className="w-full p-2 border rounded-lg font-semibold" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Âge</label>
                     <input type="text" id="field-age" placeholder="ex: 24 ans" className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Sexe</label>
                     <select
                       id="field-sexe"
@@ -922,51 +1419,80 @@ export default function App() {
                       <option value="F">Féminin (F)</option>
                     </select>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">État civil</label>
                     <input type="text" id="field-etatcivil" placeholder="Célibataire..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Profession</label>
                     <input type="text" id="field-profession" placeholder="Profession..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">NSE (Socio-Éco)</label>
                     <input type="text" id="field-nse" placeholder="Niveau..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Scolarité</label>
                     <input type="text" id="field-scolarite" placeholder="Niveau..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Religion</label>
                     <input type="text" id="field-religion" placeholder="Religion..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Fratrie</label>
                     <input type="text" id="field-fratrie" placeholder="ex: 2/5..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Originaire de</label>
                     <input type="text" id="field-origine" placeholder="Ville..." className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Nationalité</label>
                     <input type="text" id="field-nationalite" defaultValue="Malagasy" className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Salle</label>
                     <input type="text" id="field-salle" placeholder="ex: Salle A" className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className="font-medium text-slate-500">Lit</label>
                     <input type="text" id="field-lit" placeholder="ex: Lit 1" className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div className="col-span-2">
+                  <div className="min-w-0 sm:col-span-2 md:col-span-1">
                     <label className="font-medium text-slate-500">Partager avec un groupe</label>
                     <select id="field-shared-group" className="w-full p-2 border rounded-lg bg-white">
                       <option value="">Privé (moi uniquement)</option>
                     </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-2 border-t border-slate-100">
+                  <div className="min-w-0">
+                    <label className="font-medium text-slate-500">Statut / Sortie du patient</label>
+                    <select
+                      id="field-patient-status"
+                      defaultValue="hospitalise"
+                      onChange={() => handleFormPatientStatusChange()}
+                      className="w-full p-2 border rounded-lg bg-white font-semibold"
+                    >
+                      <option value="hospitalise">Hospitalisé (En cours)</option>
+                      <option value="exeat">Exeat (Sortie autorisée)</option>
+                      <option value="decharge">Décharge (Contre avis)</option>
+                      <option value="fuite">Fuite / Fugue</option>
+                    </select>
+                  </div>
+                  <div className="min-w-0">
+                    <label className="font-medium text-slate-500">Date de sortie / évènement</label>
+                    <input type="date" id="field-status-date" className="w-full p-2 border rounded-lg bg-white" />
+                  </div>
+                  <div className="min-w-0">
+                    <label className="font-medium text-slate-500">Précisions (Exeat / Décharge / Fuite)</label>
+                    <input
+                      type="text"
+                      id="field-status-note"
+                      placeholder="ex: Sortie autorisée, décharge signée, fugue..."
+                      className="w-full p-2 border rounded-lg"
+                    />
                   </div>
                 </div>
                 <div className="pt-2">
@@ -990,21 +1516,21 @@ export default function App() {
                   <span className="font-bold text-slate-700 flex items-center gap-1.5">
                     <i className="fa-solid fa-wine-bottle text-amber-600" /> A. Habitudes Toxiques :
                   </span>
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-1.5">
-                    <label className="flex items-center gap-1.5 bg-white p-2 rounded-lg border cursor-pointer">
-                      <input type="checkbox" className="atcd-tox-chip" data-tox-key="alcool" value="Alcool" onChange={() => toggleToxDetails()} /> Alcool
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    <label className="flex items-center gap-2 bg-white p-2.5 rounded-lg border cursor-pointer leading-snug">
+                      <input type="checkbox" className="atcd-tox-chip shrink-0" data-tox-key="alcool" value="Alcool" onChange={() => toggleToxDetails()} /> <span>Alcool</span>
                     </label>
-                    <label className="flex items-center gap-1.5 bg-white p-2 rounded-lg border cursor-pointer">
-                      <input type="checkbox" className="atcd-tox-chip" data-tox-key="tabac" value="Tabac" onChange={() => toggleToxDetails()} /> Tabac
+                    <label className="flex items-center gap-2 bg-white p-2.5 rounded-lg border cursor-pointer leading-snug">
+                      <input type="checkbox" className="atcd-tox-chip shrink-0" data-tox-key="tabac" value="Tabac" onChange={() => toggleToxDetails()} /> <span>Tabac</span>
                     </label>
-                    <label className="flex items-center gap-1.5 bg-white p-2 rounded-lg border cursor-pointer">
-                      <input type="checkbox" className="atcd-tox-chip" data-tox-key="cannabis" value="Cannabis / THC" onChange={() => toggleToxDetails()} /> Cannabis / THC
+                    <label className="flex items-center gap-2 bg-white p-2.5 rounded-lg border cursor-pointer leading-snug">
+                      <input type="checkbox" className="atcd-tox-chip shrink-0" data-tox-key="cannabis" value="Cannabis / THC" onChange={() => toggleToxDetails()} /> <span>Cannabis / THC</span>
                     </label>
-                    <label className="flex items-center gap-1.5 bg-white p-2 rounded-lg border cursor-pointer">
-                      <input type="checkbox" className="atcd-tox-chip" data-tox-key="medicaments" value="Médicaments détournés" onChange={() => toggleToxDetails()} /> Médicaments
+                    <label className="flex items-center gap-2 bg-white p-2.5 rounded-lg border cursor-pointer leading-snug">
+                      <input type="checkbox" className="atcd-tox-chip shrink-0" data-tox-key="medicaments" value="Médicaments détournés" onChange={() => toggleToxDetails()} /> <span>Médicaments détournés</span>
                     </label>
-                    <label className="flex items-center gap-1.5 bg-white p-2 rounded-lg border cursor-pointer font-bold text-slate-600">
-                      <input type="checkbox" id="atcd-tox-none" onChange={(e) => checkToxNone(e.currentTarget)} /> Aucune habitude toxique
+                    <label className="flex items-center gap-2 bg-white p-2.5 rounded-lg border cursor-pointer font-bold text-slate-600 leading-snug sm:col-span-2 lg:col-span-1">
+                      <input type="checkbox" id="atcd-tox-none" className="shrink-0" onChange={(e) => checkToxNone(e.currentTarget)} /> <span>Aucune habitude toxique</span>
                     </label>
                   </div>
 
@@ -1105,6 +1631,7 @@ export default function App() {
                   </div>
                   <textarea id="atcd-gyneco-free" rows={2} placeholder="G... P..., cycles, DDR, contraception..." className="w-full p-2 border border-rose-200 rounded-lg bg-white" />
                 </div>
+                <div id="custom-zones-atcd" className="hidden space-y-2.5" />
               </div>
 
               {/* BIOGRAPHIE */}
@@ -1214,12 +1741,14 @@ export default function App() {
                   <button type="button" className="chip bg-sky-50 text-sky-700 border border-sky-200 px-3 py-1.5 rounded-full text-xs cursor-pointer hover:bg-sky-100" onClick={() => addTag('Aucun traitement reçu au préalable')}>+ Aucun traitement reçu</button>
                 </div>
 
+                <div id="custom-blue-slot-field-hdm" className="hidden flex-wrap gap-1.5" />
                 <textarea
                   id="field-hdm"
                   rows={4}
                   placeholder="Tapez les notes brutes / mots-clés de l'HdM ici..."
                   className="w-full p-2.5 border rounded-xl bg-slate-50 text-xs mt-2 focus:bg-white outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
                 />
+                <div id="custom-zones-hdm" className="hidden space-y-2.5 pt-1" />
               </div>
 
               {/* BILANS PARACLINIQUES */}
@@ -1256,12 +1785,53 @@ export default function App() {
                     <label className="flex items-center gap-1 bg-white p-2 rounded-lg border cursor-pointer"><input type="checkbox" className="om-gen-chip" value="Absence de signes de déshydratation." /> Absence de signes de déshydratation</label>
                     <label className="flex items-center gap-1 bg-white p-2 rounded-lg border cursor-pointer"><input type="checkbox" className="om-gen-chip" value="Absence de détresse respiratoire." /> Absence de détresse respiratoire</label>
                   </div>
+                  <div id="custom-blue-slot-om-gen-free" className="hidden flex-wrap gap-1.5 pt-1" />
                   <textarea id="om-gen-free" rows={2} placeholder="✎ Précisions état général..." className="w-full p-2 border rounded-lg bg-white mt-1" />
                 </div>
 
-                <div className="p-3 bg-slate-50 rounded-xl border space-y-2 text-xs">
+                <div className="p-3 bg-slate-50 rounded-xl border space-y-2.5 text-xs">
                   <span className="font-bold text-slate-700 block">2. Constantes Vitales</span>
-                  <input type="text" id="om-constantes" placeholder="ex: PA: 120/80 mmHg, Pouls: 78/min, T°: 36.8°C, SpO2: 98%" className="w-full p-2 border rounded-lg bg-white" />
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">TA (mmHg)</label>
+                      <input type="text" id="om-vital-ta" placeholder="ex: 120/80" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">FC (bpm)</label>
+                      <input type="text" id="om-vital-fc" placeholder="ex: 78" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">FR (cpm)</label>
+                      <input type="text" id="om-vital-fr" placeholder="ex: 18" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">T° (°C)</label>
+                      <input type="text" id="om-vital-temp" placeholder="ex: 37.0" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">SpO2 (%)</label>
+                      <input type="text" id="om-vital-spo2" placeholder="ex: 98" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">Poids (kg)</label>
+                      <input type="text" id="om-vital-poids" placeholder="ex: 65" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">IMC (kg/m²)</label>
+                      <input type="text" id="om-vital-imc" placeholder="ex: 22.4" className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">Indice Perf. Status (IPS)</label>
+                      <input type="text" id="om-vital-ips" list="ips-presets" placeholder="ex: 0, 1, 2..." className="w-full p-2 border rounded-lg bg-white font-semibold" />
+                      <datalist id="ips-presets">
+                        <option value="0 (Activité normale sans restriction)" />
+                        <option value="1 (Gêne aux efforts physiques intenses)" />
+                        <option value="2 (Autonome, incapable de travailler)" />
+                        <option value="3 (Soins limités, alité > 50%)" />
+                        <option value="4 (Invalide, alité 100%)" />
+                      </datalist>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="p-3 bg-slate-50 rounded-xl border space-y-2 text-xs">
@@ -1312,6 +1882,7 @@ export default function App() {
                   </div>
                   <textarea id="om-gang-free" rows={2} placeholder="✎ Précisions aires ganglionnaires..." className="w-full p-2 border rounded-lg bg-white mt-1" />
                 </div>
+                <div id="custom-zones-examen_phy" className="hidden space-y-2.5" />
               </div>
 
               {/* EXAMEN PSYCHIATRIQUE INITIAL */}
@@ -1395,8 +1966,10 @@ export default function App() {
                     <button type="button" className="chip bg-sky-50 text-sky-700 border border-sky-200 px-2.5 py-1 rounded-full cursor-pointer hover:bg-sky-100" onClick={() => addOmTag('om-aff-free', "Pas d'anxiété manifeste")}>+ Pas d&apos;anxiété</button>
                     <button type="button" className="chip bg-sky-50 text-sky-700 border border-sky-200 px-2.5 py-1 rounded-full cursor-pointer hover:bg-sky-100" onClick={() => addOmTag('om-aff-free', 'Anxiété / angoisse (type, intensité, signes somatiques)')}>+ Anxiété / angoisse</button>
                   </div>
+                  <div id="custom-blue-slot-om-aff-free" className="hidden flex-wrap gap-1.5 pt-1" />
                   <textarea id="om-aff-free" rows={2} placeholder="✎ Caractéristiques humeur, affects, anxiété..." className="w-full p-2 border rounded-lg bg-white mt-1" />
                 </div>
+                <div id="custom-zones-examen_psy" className="hidden space-y-2.5" />
               </div>
 
               {/* TRAITEMENT */}
@@ -1404,6 +1977,7 @@ export default function App() {
                 <h4 className="text-xs font-bold uppercase tracking-wider text-medical-600 flex items-center gap-1.5">
                   <i className="fa-solid fa-scale-balanced" /> Traitement Prescrit
                 </h4>
+                <div id="custom-blue-slot-field-traitement" className="hidden flex-wrap gap-1.5" />
                 <textarea id="field-traitement" rows={3} placeholder="Prescriptions..." className="w-full p-2 border rounded-lg text-xs font-mono" />
               </div>
 
@@ -1434,6 +2008,7 @@ export default function App() {
                     <label className="font-bold text-rose-800 block mb-1">Arguments contre :</label>
                     <textarea id="field-hypothese-contre" rows={4} placeholder="Paragraphe sur les diagnostics différentiels / limites..." className="w-full p-2.5 border border-rose-200 rounded-xl bg-rose-50/30 focus:bg-white outline-none focus:ring-2 focus:ring-rose-500 leading-relaxed" />
                   </div>
+                  <div id="custom-zones-conclusion" className="hidden space-y-2.5 pt-1" />
                 </div>
               </div>
 
@@ -1467,6 +2042,7 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                <div id="custom-blue-slot-field-obs-medicale" className="hidden flex-wrap gap-1.5" />
                 <textarea
                   id="field-obs-medicale"
                   rows={14}
@@ -1701,37 +2277,453 @@ export default function App() {
               </div>
             </section>
           </section>
+
+          {/* VUE 3 : RÉSEAU CLINIQUE, AMIS & ANNUAIRE FIREBASE */}
+          <section id="view-friends" className="hidden space-y-4">
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-user-group text-emerald-600" />
+                    <span>Réseau Clinique, Amis &amp; Annuaire Firebase</span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Consultez les collègues inscrits sur Firebase, ajoutez des amis par matricule ou e-mail et lancez une discussion privée.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    id="friends-cloud-badge"
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800"
+                  >
+                    Annuaire Firebase
+                  </span>
+                  <button
+                    type="button"
+                    id="friends-refresh-btn"
+                    onClick={() => void refreshFirebaseDirectory()}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 touch-btn"
+                  >
+                    <i className="fa-solid fa-rotate" /> Actualiser
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                  <div id="friends-stat-online" className="text-base font-extrabold text-emerald-800">
+                    0
+                  </div>
+                  <div className="text-[11px] font-semibold text-emerald-700">En ligne</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200">
+                  <div id="friends-stat-friends" className="text-base font-extrabold text-indigo-800">
+                    0
+                  </div>
+                  <div className="text-[11px] font-semibold text-indigo-700">Mes amis</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-sky-50 border border-sky-200">
+                  <div id="friends-stat-total" className="text-base font-extrabold text-sky-800">
+                    0
+                  </div>
+                  <div className="text-[11px] font-semibold text-sky-700">Inscrits Firebase</div>
+                </div>
+              </div>
+            </div>
+
+            {/* MÉTHODE D'AJOUT PAR MATRICULE OU ADRESSE E-MAIL */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                <i className="fa-solid fa-user-plus text-medical-600" /> Ajouter un ami / collègue
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <select
+                  id="friends-add-method"
+                  defaultValue="matricule"
+                  className="sm:col-span-3 px-3 py-2 border border-slate-200 rounded-xl bg-slate-50 font-bold outline-none"
+                >
+                  <option value="matricule">Par Matricule</option>
+                  <option value="email">Par Adresse E-mail</option>
+                </select>
+                <input
+                  type="text"
+                  id="friends-add-input"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void addFriendByMethodFromUI();
+                    }
+                  }}
+                  placeholder="ex: MAT2026-002 ou collegue@hopital.mg"
+                  className="sm:col-span-6 px-3 py-2 border border-slate-200 rounded-xl bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-medical-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void addFriendByMethodFromUI()}
+                  className="sm:col-span-3 px-4 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold shadow-sm touch-btn"
+                >
+                  <i className="fa-solid fa-plus mr-1" /> Vérifier &amp; Ajouter
+                </button>
+              </div>
+              <div id="friends-add-feedback" className="hidden" />
+            </div>
+
+            {/* RECHERCHE & ONGLETS DE GESTION */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex gap-2">
+                <div className="relative flex-1">
+                  <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs" />
+                  <input
+                    type="text"
+                    id="friends-search-input"
+                    onInput={(e) => handleFriendsSearchInput(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void searchFriendsByIdentifier();
+                      }
+                    }}
+                    placeholder="Rechercher par matricule (ex: MAT2026), e-mail ou nom..."
+                    className="w-full pl-8 pr-3 py-2 border border-slate-200 rounded-xl bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void searchFriendsByIdentifier()}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shrink-0 touch-btn"
+                >
+                  Rechercher
+                </button>
+              </div>
+
+              <div className="flex rounded-xl bg-slate-100 p-1 gap-1 text-xs">
+                <button
+                  type="button"
+                  id="friends-tab-all"
+                  onClick={() => setFriendsDirectoryTab('all')}
+                  className="flex-1 py-2 rounded-lg bg-white text-medical-700 font-bold shadow-sm"
+                >
+                  Inscrits Firebase
+                </button>
+                <button
+                  type="button"
+                  id="friends-tab-online"
+                  onClick={() => setFriendsDirectoryTab('online')}
+                  className="flex-1 py-2 rounded-lg text-slate-600 font-semibold"
+                >
+                  En ligne
+                </button>
+                <button
+                  type="button"
+                  id="friends-tab-list"
+                  onClick={() => setFriendsDirectoryTab('friends')}
+                  className="flex-1 py-2 rounded-lg text-slate-600 font-semibold"
+                >
+                  Mes amis
+                </button>
+              </div>
+            </div>
+
+            <div id="friends-list-container" className="space-y-2.5" />
+          </section>
+
+          {/* VUE 4 : PARAMÈTRES D'OBSERVATION & PERSONNALISATION UTILISATEUR */}
+          <section id="view-settings" className="hidden space-y-4">
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-sliders text-blue-600" />
+                    <span>Paramètres de l&apos;Observation &amp; Rédaction</span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Personnalisez la structure, les consignes de rédaction, vos zones de texte et vos boutons bleus d&apos;auto-remplissage.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    id="settings-stage-badge"
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200"
+                  >
+                    Service : Psychiatrie
+                  </span>
+                  <span
+                    id="settings-owner-badge"
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-200"
+                  >
+                    Profil actif : —
+                  </span>
+                  <button
+                    type="button"
+                    id="settings-return-patient-btn"
+                    onClick={() => returnFromSettingsView()}
+                    className="hidden px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 touch-btn"
+                  >
+                    <i className="fa-solid fa-arrow-left" /> Retour à l&apos;observation
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* GESTION DU STAGE VALIDÉ, RETRAIT & HISTORIQUE DES PÉRIODES */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <i className="fa-solid fa-hospital-user text-emerald-600" /> Stage validé, retrait &amp; historique des périodes
+                </h3>
+              </div>
+              <div id="settings-stage-membership-body" />
+              <div className="space-y-1.5 pt-1">
+                <div className="font-bold text-slate-700">
+                  Historique de mes stages &amp; cas conservés par période :
+                </div>
+                <div id="settings-stage-history-list" className="space-y-2" />
+              </div>
+            </div>
+
+            {/* STRUCTURE & RÉDACTION */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <i className="fa-solid fa-list-check text-medical-600" /> 1. Structure et ordre de l&apos;observation
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void saveGeneralSettingsFromUI()}
+                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                >
+                  <i className="fa-solid fa-floppy-disk mr-1" /> Enregistrer mes paramètres
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Titre général de l&apos;observation</label>
+                  <input
+                    type="text"
+                    id="settings-obs-title"
+                    placeholder="ex: L'observation en psychiatrie"
+                    className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white font-semibold outline-none focus:ring-2 focus:ring-medical-500"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer w-full font-semibold text-slate-700">
+                    <input type="checkbox" id="settings-include-hyphens" className="rounded text-medical-600" defaultChecked />
+                    <span>Afficher &laquo; - &raquo; pour les champs non renseignés</span>
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">
+                  Consignes personnalisées de rédaction (pour IA &amp; style clinique)
+                </label>
+                <textarea
+                  id="settings-drafting-prompt"
+                  rows={3}
+                  placeholder="Ex: Toujours rédiger en phrases complètes, insister sur la tolérance du traitement et le contexte socio-familial..."
+                  className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-medical-500 leading-relaxed"
+                />
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <div className="font-bold text-slate-700">Rubriques actives, libellés et ordre d&apos;affichage :</div>
+                <div id="settings-sections-list" className="space-y-2" />
+              </div>
+            </div>
+
+            {/* ZONES DE TEXTE PERSONNALISÉES */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
+                <i className="fa-solid fa-square-plus text-blue-600" /> 2. Ajouter des zones de texte personnalisées
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Titre de la zone</label>
+                  <input
+                    type="text"
+                    id="new-zone-title"
+                    placeholder="ex: Examens antérieurs / Contexte familial"
+                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Emplacement dans la fiche</label>
+                  <select id="new-zone-placement" defaultValue="conclusion" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
+                    <option value="form_top">Haut de la fiche</option>
+                    <option value="atcd">Section ATCD</option>
+                    <option value="hdm">Section Histoire de la maladie</option>
+                    <option value="examen_phy">Section Examen physique</option>
+                    <option value="examen_psy">Section Examen psychiatrique</option>
+                    <option value="conclusion">Section Conclusion / CAT</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Texte pré-rempli par défaut (optionnel)</label>
+                  <input
+                    type="text"
+                    id="new-zone-default"
+                    placeholder="Texte inséré automatiquement..."
+                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Indication (placeholder)</label>
+                  <input
+                    type="text"
+                    id="new-zone-placeholder"
+                    placeholder="ex: Saisir ici..."
+                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                  <input type="checkbox" id="new-zone-include" defaultChecked className="rounded text-blue-600" />
+                  <span>Inclure automatiquement cette zone dans l&apos;observation générée et Word</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void addCustomTextZoneFromUI()}
+                  className="px-4 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn"
+                >
+                  <i className="fa-solid fa-plus mr-1" /> Ajouter la zone de texte
+                </button>
+              </div>
+              <div id="settings-custom-zones-list" className="space-y-2 pt-1" />
+            </div>
+
+            {/* BOUTONS BLEUS AVEC AUTO-REMPLISSAGE */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
+                <i className="fa-solid fa-wand-magic-sparkles text-blue-600" /> 3. Boutons bleus avec auto-remplissage
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Libellé du bouton bleu</label>
+                  <input
+                    type="text"
+                    id="new-blue-label"
+                    placeholder="ex: + Patient calme et coopérant"
+                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-600 block mb-1">Champ cible à remplir</label>
+                  <select id="new-blue-target" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none" />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="font-bold text-slate-600 block mb-1">Texte inséré automatiquement au clic</label>
+                  <textarea
+                    id="new-blue-text"
+                    rows={2}
+                    placeholder="Texte complet qui sera ajouté ou remplacé dans le champ choisi..."
+                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="font-bold text-slate-600">Action :</label>
+                  <select id="new-blue-mode" defaultValue="append" className="p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
+                    <option value="append">Ajouter à la suite du texte</option>
+                    <option value="replace">Remplacer le contenu du champ</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void addCustomBlueButtonFromUI()}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                >
+                  <i className="fa-solid fa-plus mr-1" /> Créer le bouton bleu
+                </button>
+              </div>
+              <div id="settings-blue-buttons-list" className="space-y-2 pt-1" />
+            </div>
+
+            {/* ACTIONS GLOBALES PARAMÈTRES */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3.5 rounded-2xl border border-slate-200">
+              <button
+                type="button"
+                id="settings-reset-btn"
+                onClick={() => void resetObservationSettingsToDefault()}
+                className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold touch-btn"
+              >
+                Réinitialiser par défaut
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveGeneralSettingsFromUI()}
+                className="px-5 py-2.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl text-xs font-bold shadow touch-btn"
+              >
+                <i className="fa-solid fa-check mr-1" /> Tout enregistrer pour mon compte
+              </button>
+            </div>
+          </section>
         </main>
 
         {/* Bottom Navigation */}
         <footer className="bg-white border-t border-slate-200 fixed bottom-0 left-0 right-0 z-30">
-          <div className="max-w-5xl mx-auto grid grid-cols-3 p-1.5 gap-1">
+          <div className="max-w-5xl mx-auto grid grid-cols-6 p-1.5 gap-1">
+            <button
+              type="button"
+              onClick={() => switchView('stages')}
+              id="nav-btn-stages"
+              className="py-2 flex flex-col items-center text-medical-600 font-bold text-[10px] sm:text-xs rounded-xl bg-sky-50 relative min-w-0"
+            >
+              <i className="fa-solid fa-hospital text-base" />
+              <span className="truncate max-w-full">Stages</span>
+            </button>
             <button
               type="button"
               onClick={() => switchView('rooms')}
               id="nav-btn-rooms"
-              className="py-2 flex flex-col items-center text-medical-600 font-bold text-xs rounded-xl bg-sky-50"
+              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
             >
               <i className="fa-solid fa-bed-pulse text-base" />
-              <span>Salles &amp; Lits</span>
+              <span className="truncate max-w-full">Salles</span>
             </button>
             <button
               type="button"
               onClick={() => switchView('list')}
               id="nav-btn-list"
-              className="py-2 flex flex-col items-center text-slate-500 font-medium text-xs rounded-xl hover:bg-slate-50"
+              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
             >
               <i className="fa-solid fa-list-ul text-base" />
-              <span>Patients</span>
+              <span className="truncate max-w-full">Patients</span>
             </button>
             <button
               type="button"
               onClick={() => startNewPatient()}
               id="nav-btn-new"
-              className="py-2 flex flex-col items-center text-slate-500 font-medium text-xs rounded-xl hover:bg-slate-50"
+              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
             >
               <i className="fa-solid fa-circle-plus text-base" />
-              <span>Nouveau Dossier</span>
+              <span className="truncate max-w-full">Nouveau</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openFriendsView()}
+              id="nav-btn-friends"
+              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
+            >
+              <i className="fa-solid fa-user-group text-base" />
+              <span className="truncate max-w-full">Amis</span>
+              <span
+                id="nav-friends-badge"
+                className="hidden absolute top-1 right-1 sm:right-3 bg-emerald-500 text-white text-[9px] font-bold px-1.5 py-0.2 rounded-full"
+              >
+                0
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openSettingsView(false)}
+              id="nav-btn-settings"
+              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
+            >
+              <i className="fa-solid fa-sliders text-base" />
+              <span className="truncate max-w-full">Param.</span>
             </button>
           </div>
         </footer>
@@ -1740,9 +2732,9 @@ export default function App() {
       {/* MODAL COMPTE & TEMPLATES */}
       <div
         id="account-modal"
-        className="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+        className="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4"
       >
-        <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
+        <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl p-4 sm:p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
           <div className="flex items-center justify-between border-b pb-2.5">
             <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
               <i className="fa-solid fa-user-doctor text-medical-600" /> Mon Compte &amp; Sécurité
@@ -1905,7 +2897,7 @@ export default function App() {
               </button>
             </div>
 
-            <div id="user-templates-list" className="space-y-1.5 max-h-36 overflow-y-auto" />
+            <div id="user-templates-list" className="space-y-2 max-h-56 overflow-y-auto pr-1" />
           </div>
         </div>
       </div>
