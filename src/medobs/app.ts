@@ -9,6 +9,7 @@ import {
 } from 'firebase/firestore';
 import {
   db,
+  formatPseudoMatriculeLabel,
   getAccountProfile,
   getActiveUserId,
   getCurrentAuthorLabel,
@@ -83,6 +84,7 @@ import type {
   PatientOutcomeStatus,
   PatientRecord,
   RoomRecord,
+  ShareVisibility,
   StageId,
   ToxSubDetail,
   UserTemplate,
@@ -111,6 +113,10 @@ const DEFAULT_TEMPLATES: Omit<UserTemplate, 'id' | 'ownerUid' | 'updatedAt'>[] =
   {
     name: 'Observation Psychiatrique Standard',
     category: 'obs',
+    visibility: 'private',
+    sharedGroupId: '',
+    sharedGroupName: '',
+    memberIds: [],
     content: `Patient(e) {{NOM}} {{PRENOM}}, âgé(e) de {{AGE}}, hospitalisé(e) en {{SALLE}} / {{LIT}} pour : {{MOTIF}}.
 - Présentation et contact : à préciser.
 - Conduites instinctuelles : sommeil, appétit, sphincters.
@@ -120,6 +126,10 @@ const DEFAULT_TEMPLATES: Omit<UserTemplate, 'id' | 'ownerUid' | 'updatedAt'>[] =
   {
     name: 'Évolution Journalière Calme & Observante',
     category: 'evo',
+    visibility: 'private',
+    sharedGroupId: '',
+    sharedGroupName: '',
+    memberIds: [],
     content: `Patient(e) calme, coopérant(e), bonne tolérance et observance du traitement prescrit.
 Sommeil nocturne conservé, appétit satisfaisant. Pas d'idée suicidaire ni d'hétéro-agressivité.`,
   },
@@ -204,13 +214,75 @@ function saveLocalRooms(): void {
   }
 }
 
+function getEffectivePatientVisibility(p: PatientRecord): ShareVisibility {
+  if (p.visibility === 'public' || p.visibility === 'group' || p.visibility === 'private') {
+    return p.visibility;
+  }
+  return p.sharedGroupId ? 'group' : 'private';
+}
+
+function getEffectiveTemplateVisibility(t: UserTemplate): ShareVisibility {
+  if (t.visibility === 'public' || t.visibility === 'group' || t.visibility === 'private') {
+    return t.visibility;
+  }
+  return t.sharedGroupId ? 'group' : 'private';
+}
+
+function getSafeAuthorBadge(ownerUid?: string, storedAuthor?: string): string {
+  const myUid = getActiveUserId();
+  if (!ownerUid || ownerUid === myUid) {
+    return getCurrentAuthorLabel();
+  }
+  const dirUser = getDirectoryUsersSnapshot().find((u) => u.uid === ownerUid);
+  if (dirUser) {
+    return formatPseudoMatriculeLabel(dirUser.pseudo, dirUser.matricule, 'Collègue');
+  }
+  const cleanStored = String(storedAuthor || '').trim();
+  if (cleanStored && !cleanStored.includes('@') && cleanStored.includes('·')) {
+    return cleanStored;
+  }
+  return 'Collègue';
+}
+
+function getVisibilityMeta(vis: ShareVisibility, groupName = ''): {
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  icon: string;
+} {
+  if (vis === 'public') {
+    return {
+      label: 'Public (tous les utilisateurs)',
+      shortLabel: 'Public',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+      icon: 'fa-globe',
+    };
+  }
+  if (vis === 'group') {
+    return {
+      label: groupName ? `Groupe : ${groupName}` : 'Groupe sélectionné',
+      shortLabel: groupName ? `Groupe · ${groupName}` : 'Groupe',
+      badgeClass: 'bg-indigo-100 text-indigo-800 border border-indigo-200',
+      icon: 'fa-users',
+    };
+  }
+  return {
+    label: 'Privé (moi uniquement)',
+    shortLabel: 'Privé',
+    badgeClass: 'bg-slate-100 text-slate-700 border border-slate-200',
+    icon: 'fa-lock',
+  };
+}
+
 function createEmptyPatient(): PatientRecord {
   const uid = getActiveUserId();
   const sched = getActiveStageSchedule();
   return {
     id: 'pat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
     ownerId: uid !== 'local_user' ? uid : undefined,
+    authorLabel: getCurrentAuthorLabel(),
     memberIds: [],
+    visibility: 'private',
     stageId: getActiveStageId(),
     stageSubPole: sched.subPole || '',
     stageStartDate: sched.startDate || '',
@@ -249,11 +321,7 @@ function createEmptyPatient(): PatientRecord {
   };
 }
 
-function refreshSharedGroupSelect(groupsOverride?: GroupRecord[]): void {
-  const select = $input('field-shared-group') as HTMLSelectElement | null;
-  if (!select) return;
-
-  const currentVal = select.value;
+function getMergedGroupsList(groupsOverride?: GroupRecord[]): Array<{ id: string; name: string }> {
   const messengerGroups = getMessengerGroups();
   const merged = new Map<string, { id: string; name: string }>();
 
@@ -267,15 +335,132 @@ function refreshSharedGroupSelect(groupsOverride?: GroupRecord[]): void {
     if (g?.id) merged.set(g.id, { id: g.id, name: g.name || 'Groupe' });
   });
 
-  select.innerHTML =
-    `<option value="">Privé (moi uniquement)</option>` +
-    Array.from(merged.values())
-      .map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name)}</option>`)
-      .join('');
+  return Array.from(merged.values());
+}
 
-  if (currentVal && merged.has(currentVal)) {
-    select.value = currentVal;
+function resolveGroupName(groupId: string): string {
+  if (!groupId) return '';
+  return getMergedGroupsList().find((g) => g.id === groupId)?.name || '';
+}
+
+function refreshSharedGroupSelect(groupsOverride?: GroupRecord[]): void {
+  const groups = getMergedGroupsList(groupsOverride);
+  const groupIds = new Set(groups.map((g) => g.id));
+  const optionsHtml =
+    groups.length > 0
+      ? `<option value="">-- Choisir un groupe --</option>` +
+        groups.map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name)}</option>`).join('')
+      : `<option value="">Aucun groupe créé (créez-en un dans Messenger)</option>`;
+
+  [
+    'field-shared-group',
+    'obs-visibility-group',
+    'pres-visibility-group',
+    'tpl-group-input',
+    'active-tpl-group-select',
+  ].forEach((id) => {
+    const select = $input(id) as HTMLSelectElement | null;
+    if (!select) return;
+    const prev = select.value;
+    select.innerHTML = optionsHtml;
+    if (prev && groupIds.has(prev)) {
+      select.value = prev;
+    }
+  });
+}
+
+function syncObservationVisibilityUI(visibility: ShareVisibility, sharedGroupId = ''): void {
+  const effectiveGroup = visibility === 'group' ? sharedGroupId : '';
+  ['field-visibility-mode', 'obs-visibility-mode', 'pres-visibility-mode'].forEach((id) => {
+    setValue(id, visibility);
+  });
+  ['field-shared-group', 'obs-visibility-group', 'pres-visibility-group'].forEach((id) => {
+    const el = $input(id) as HTMLSelectElement | null;
+    if (!el) return;
+    el.classList.toggle('hidden', visibility !== 'group');
+    if (visibility === 'group' && effectiveGroup) {
+      el.value = effectiveGroup;
+    } else if (visibility !== 'group') {
+      el.value = '';
+    }
+  });
+}
+
+export function handleObservationVisibilityChange(source: 'identite' | 'obs' | 'pres'): void {
+  const modeId =
+    source === 'obs'
+      ? 'obs-visibility-mode'
+      : source === 'pres'
+      ? 'pres-visibility-mode'
+      : 'field-visibility-mode';
+  const visibility = (getValue(modeId) || 'private') as ShareVisibility;
+  let grpId = getValue('field-shared-group') || getValue('obs-visibility-group') || getValue('pres-visibility-group');
+
+  if (visibility === 'group' && !grpId) {
+    const groups = getMergedGroupsList();
+    if (groups.length > 0) {
+      grpId = groups[0].id;
+    } else {
+      showToast('Créez d’abord un groupe dans Messenger pour partager à un groupe');
+    }
   }
+
+  syncObservationVisibilityUI(visibility, grpId);
+
+  if (state.currentPatientId && state.patients.some((p) => p.id === state.currentPatientId)) {
+    void updatePatientVisibilityById(state.currentPatientId, visibility, grpId, true);
+  }
+}
+
+export function handleObservationGroupChange(source: 'identite' | 'obs' | 'pres'): void {
+  const grpSelectId =
+    source === 'obs'
+      ? 'obs-visibility-group'
+      : source === 'pres'
+      ? 'pres-visibility-group'
+      : 'field-shared-group';
+  const grpId = getValue(grpSelectId);
+  syncObservationVisibilityUI('group', grpId);
+
+  if (state.currentPatientId && state.patients.some((p) => p.id === state.currentPatientId)) {
+    void updatePatientVisibilityById(state.currentPatientId, 'group', grpId, true);
+  }
+}
+
+export async function updatePatientVisibilityById(
+  patientId: string,
+  visibility: ShareVisibility,
+  sharedGroupId = '',
+  silentIfEmptyGroup = false
+): Promise<void> {
+  const patient = state.patients.find((p) => p.id === patientId);
+  if (!patient) return;
+
+  const uid = getActiveUserId();
+  if (patient.ownerId && uid !== 'local_user' && patient.ownerId !== uid) {
+    showToast("Seul l'auteur du dossier peut modifier son statut de partage");
+    renderPatientsList();
+    return;
+  }
+
+  const effectiveGroupId = visibility === 'group' ? sharedGroupId : '';
+  if (visibility === 'group' && !effectiveGroupId && !silentIfEmptyGroup) {
+    showToast('Sélectionnez le groupe destinataire');
+  }
+
+  const updated: PatientRecord = {
+    ...patient,
+    visibility,
+    sharedGroupId: effectiveGroupId,
+    authorLabel: patient.authorLabel || getCurrentAuthorLabel(),
+  };
+
+  await upsertAndSavePatient(updated);
+  if (state.currentPatientId === updated.id) {
+    syncObservationVisibilityUI(visibility, effectiveGroupId);
+  }
+  const meta = getVisibilityMeta(visibility, resolveGroupName(effectiveGroupId));
+  showToast(`Observation définie en : ${meta.shortLabel}`);
 }
 
 function resolveGroupMemberIds(groupId: string): string[] {
@@ -294,14 +479,20 @@ async function syncPatientToCloud(patient: PatientRecord): Promise<void> {
   if (!uid || uid === 'local_user') return;
 
   const ownerId = patient.ownerId || uid;
-  const groupMembers = resolveGroupMemberIds(patient.sharedGroupId);
-  const memberIds = Array.from(new Set([...(patient.memberIds || []), ...groupMembers])).filter(
-    (id) => Boolean(id) && id !== ownerId
-  );
+  const visibility = getEffectivePatientVisibility(patient);
+  const sharedGroupId = visibility === 'group' ? patient.sharedGroupId || '' : '';
+  const groupMembers = sharedGroupId ? resolveGroupMemberIds(sharedGroupId) : [];
+  const memberIds =
+    visibility === 'group' && sharedGroupId
+      ? Array.from(new Set(groupMembers)).filter((id) => Boolean(id) && id !== ownerId)
+      : [];
 
   const payload: PatientRecord = {
     ...patient,
     ownerId,
+    authorLabel: patient.authorLabel || getCurrentAuthorLabel(),
+    visibility,
+    sharedGroupId,
     memberIds,
     updatedAt: new Date().toISOString(),
   };
@@ -320,12 +511,19 @@ async function syncPatientToCloud(patient: PatientRecord): Promise<void> {
 
 async function upsertAndSavePatient(patient: PatientRecord): Promise<void> {
   const uid = getActiveUserId();
+  const ownerId = patient.ownerId || (uid !== 'local_user' ? uid : undefined);
+  const visibility = getEffectivePatientVisibility(patient);
+  const sharedGroupId = visibility === 'group' ? patient.sharedGroupId || '' : '';
   const normalized: PatientRecord = {
     ...patient,
-    ownerId: patient.ownerId || (uid !== 'local_user' ? uid : undefined),
-    memberIds: patient.sharedGroupId
-      ? resolveGroupMemberIds(patient.sharedGroupId).filter((id) => id !== (patient.ownerId || uid))
-      : [],
+    ownerId,
+    authorLabel: patient.authorLabel || getCurrentAuthorLabel(),
+    visibility,
+    sharedGroupId,
+    memberIds:
+      visibility === 'group' && sharedGroupId
+        ? resolveGroupMemberIds(sharedGroupId).filter((id) => id !== (ownerId || uid))
+        : [],
     updatedAt: new Date().toISOString(),
   };
 
@@ -415,8 +613,8 @@ function resetAllClinicalInputs(): void {
   textIds.forEach((id) => setValue(id, ''));
   setValue('field-sexe', 'M');
   setValue('field-nationalite', 'Malagasy');
-  setValue('field-shared-group', '');
   setValue('field-patient-status', 'hospitalise');
+  syncObservationVisibilityUI('private', '');
 
   TOX_KEYS.forEach((key) => {
     setValue(`tox-${key}-debut`, '');
@@ -527,7 +725,9 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setValue('field-salle', patient.salle || '');
   setValue('field-lit', patient.lit || '');
   refreshSharedGroupSelect();
-  setValue('field-shared-group', patient.sharedGroupId || '');
+  const patVis = getEffectivePatientVisibility(patient);
+  const patGrp = patVis === 'group' ? patient.sharedGroupId || '' : '';
+  syncObservationVisibilityUI(patVis, patGrp);
   setValue('field-patient-status', patient.patientStatus || 'hospitalise');
   setValue('field-status-date', patient.statusDate || '');
   setValue('field-status-note', patient.statusNote || '');
@@ -658,9 +858,14 @@ function collectPatientFromForm(): PatientRecord {
   const statusDate = statusVal === 'hospitalise' ? '' : getValue('field-status-date') || getTodayDateKey(0);
   const statusNote = statusVal === 'hospitalise' ? '' : getValue('field-status-note');
   const activeSched = getActiveStageSchedule();
+  const visMode = (getValue('field-visibility-mode') || 'private') as ShareVisibility;
+  const grpId = visMode === 'group' ? getValue('field-shared-group') : '';
 
   return {
     ...existing,
+    authorLabel: existing.authorLabel || getCurrentAuthorLabel(),
+    visibility: visMode,
+    sharedGroupId: grpId,
     stageId: existing.stageId || getActiveStageId(),
     stageSubPole: existing.stageSubPole !== undefined ? existing.stageSubPole : activeSched.subPole || '',
     stageStartDate: existing.stageStartDate || activeSched.startDate || '',
@@ -682,7 +887,6 @@ function collectPatientFromForm(): PatientRecord {
     nationalite: getValue('field-nationalite') || 'Malagasy',
     salle: getValue('field-salle'),
     lit: getValue('field-lit'),
-    sharedGroupId: getValue('field-shared-group'),
     motif: getValue('field-motif'),
     biographie: getValue('field-biographie'),
     hdm: getValue('field-hdm'),
@@ -1035,6 +1239,17 @@ export function refreshPresentationTab(): void {
       .join(' · ') || 'Dossier clinique'
   );
 
+  const presVis = getEffectivePatientVisibility(patient);
+  const presGrp = presVis === 'group' ? patient.sharedGroupId || '' : '';
+  refreshSharedGroupSelect();
+  syncObservationVisibilityUI(presVis, presGrp);
+  const presVisMeta = getVisibilityMeta(presVis, resolveGroupName(presGrp));
+  const safeAuthor = getSafeAuthorBadge(patient.ownerId, patient.authorLabel);
+  setText(
+    'pres-author-badge',
+    presVis === 'private' ? 'Privé' : `${presVisMeta.shortLabel} · Par ${safeAuthor}`
+  );
+
   const liveObs = getValue('field-obs-medicale');
   const obsOutput = liveObs || patient.observationMedicale || patient.obs_medicale || buildObservationFromFormOrPatient(patient);
   setText('pres-obs-output', obsOutput);
@@ -1291,25 +1506,51 @@ export function renderPatientsList(): void {
     return;
   }
 
+  const groups = getMergedGroupsList();
+  const activeUid = getActiveUserId();
+
   container.innerHTML = filtered
     .map((p) => {
       const fullName = `${p.nom || ''} ${p.prenom || ''}`.trim() || 'Patient sans nom';
       const isPendingDelete = state.pendingDeletePatientId === p.id;
       const outcomeMeta = getPatientStatusMeta(p.patientStatus);
       const patStage = getPatientStageId(p);
+      const patVis = getEffectivePatientVisibility(p);
+      const patGrpId = patVis === 'group' ? p.sharedGroupId || '' : '';
+      const patVisMeta = getVisibilityMeta(patVis, resolveGroupName(patGrpId));
+      const isOwner = !p.ownerId || p.ownerId === activeUid;
+      const safeAuthor = getSafeAuthorBadge(p.ownerId, p.authorLabel);
       const periodTag =
         p.stageStartDate || p.stageEndDate
           ? ` · ${formatShortFrDate(p.stageStartDate)}→${formatShortFrDate(p.stageEndDate)}`
           : '';
+      const groupSelectOptions =
+        groups.length > 0
+          ? `<option value="">-- Groupe --</option>` +
+            groups
+              .map(
+                (g) =>
+                  `<option value="${escapeHtml(g.id)}" ${patGrpId === g.id ? 'selected' : ''}>${escapeHtml(g.name)}</option>`
+              )
+              .join('')
+          : `<option value="">Aucun groupe</option>`;
 
       return `
         <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-          <div class="min-w-0 flex-1">
+          <div class="min-w-0 flex-1 space-y-1">
             <div class="flex items-center gap-2 flex-wrap">
               <span class="font-bold text-sm text-slate-900">${escapeHtml(fullName)}</span>
               <span class="text-[10px] px-2 py-0.5 rounded-full font-bold ${outcomeMeta.badgeClass}">
                 ${escapeHtml(outcomeMeta.shortLabel)}${p.statusDate && outcomeMeta.value !== 'hospitalise' ? ` · ${escapeHtml(p.statusDate)}` : ''}
               </span>
+              <span class="text-[10px] px-2 py-0.5 rounded-full font-bold ${patVisMeta.badgeClass}">
+                <i class="fa-solid ${patVisMeta.icon} mr-1"></i>${escapeHtml(patVisMeta.shortLabel)}
+              </span>
+              ${
+                !isOwner
+                  ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold">Par ${escapeHtml(safeAuthor)}</span>`
+                  : ''
+              }
               ${
                 state.patientStageScope === 'all'
                   ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">${escapeHtml(getStageDisplayName(patStage, p.stageSubPole) + periodTag)}</span>`
@@ -1323,8 +1564,19 @@ export function renderPatientsList(): void {
               }
               <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">${(p.evolutions || []).length} évol.</span>
             </div>
-            <div class="text-xs text-slate-500 truncate mt-0.5">
+            <div class="text-xs text-slate-500 truncate">
               ${escapeHtml(p.motif || 'Motif non précisé')}${p.statusNote && outcomeMeta.value !== 'hospitalise' ? ` · ${escapeHtml(p.statusNote)}` : ''}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+              <label class="text-slate-500 font-semibold">Statut obs. :</label>
+              <select data-pat-vis="${escapeHtml(p.id)}" ${!isOwner ? 'disabled title="Seul l’auteur peut modifier le statut"' : ''} class="pat-vis-select px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 font-semibold text-slate-800 text-[11px] disabled:opacity-60">
+                <option value="private" ${patVis === 'private' ? 'selected' : ''}>Privé (moi uniquement)</option>
+                <option value="group" ${patVis === 'group' ? 'selected' : ''}>Groupe sélectionné</option>
+                <option value="public" ${patVis === 'public' ? 'selected' : ''}>Public (tous)</option>
+              </select>
+              <select data-pat-grp="${escapeHtml(p.id)}" ${!isOwner ? 'disabled' : ''} class="pat-grp-select px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/50 font-semibold text-indigo-900 text-[11px] ${patVis === 'group' ? '' : 'hidden'}">
+                ${groupSelectOptions}
+              </select>
             </div>
           </div>
 
@@ -1338,16 +1590,42 @@ export function renderPatientsList(): void {
             <button type="button" data-pat-mgr="${escapeHtml(p.id)}" class="pat-mgr-btn px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold touch-btn">
               Gérer
             </button>
-            <button type="button" data-pat-del="${escapeHtml(p.id)}" class="pat-del-btn px-2.5 py-1.5 rounded-xl font-bold touch-btn ${
-              isPendingDelete ? 'bg-rose-600 text-white' : 'bg-rose-50 hover:bg-rose-100 text-rose-700'
-            }">
-              ${isPendingDelete ? 'Confirmer' : 'Suppr.'}
-            </button>
+            ${
+              isOwner
+                ? `<button type="button" data-pat-del="${escapeHtml(p.id)}" class="pat-del-btn px-2.5 py-1.5 rounded-xl font-bold touch-btn ${
+                    isPendingDelete ? 'bg-rose-600 text-white' : 'bg-rose-50 hover:bg-rose-100 text-rose-700'
+                  }">
+                    ${isPendingDelete ? 'Confirmer' : 'Suppr.'}
+                  </button>`
+                : ''
+            }
           </div>
         </div>
       `;
     })
     .join('');
+
+  container.querySelectorAll<HTMLSelectElement>('.pat-vis-select').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const pid = sel.dataset.patVis || '';
+      const newVis = (sel.value || 'private') as ShareVisibility;
+      if (!pid) return;
+      const existing = state.patients.find((item) => item.id === pid);
+      let grpId = existing?.sharedGroupId || '';
+      if (newVis === 'group' && !grpId && groups.length > 0) {
+        grpId = groups[0].id;
+      }
+      void updatePatientVisibilityById(pid, newVis, grpId);
+    });
+  });
+
+  container.querySelectorAll<HTMLSelectElement>('.pat-grp-select').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const pid = sel.dataset.patGrp || '';
+      if (!pid) return;
+      void updatePatientVisibilityById(pid, 'group', sel.value);
+    });
+  });
 
   container.querySelectorAll<HTMLButtonElement>('.pat-open-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1389,6 +1667,12 @@ export function renderPatientsList(): void {
 }
 
 async function deletePatientById(patientId: string): Promise<void> {
+  const target = state.patients.find((p) => p.id === patientId);
+  const uid = getActiveUserId();
+  if (target?.ownerId && uid !== 'local_user' && target.ownerId !== uid) {
+    showToast("Seul l'auteur peut supprimer ce dossier");
+    return;
+  }
   state.patients = state.patients.filter((p) => p.id !== patientId);
   if (state.currentPatientId === patientId) state.currentPatientId = null;
   if (state.managerPatientId === patientId) closeRecordsManager();
@@ -1614,8 +1898,13 @@ export async function syncUserTemplatesFromCloud(): Promise<void> {
     state.userTemplates = DEFAULT_TEMPLATES.map((tpl, idx) => ({
       id: `tpl_default_${idx}_${uid}`,
       ownerUid: uid,
+      authorLabel: getCurrentAuthorLabel(),
       name: tpl.name,
       category: tpl.category,
+      visibility: 'private',
+      sharedGroupId: '',
+      sharedGroupName: '',
+      memberIds: [],
       content: tpl.content,
       updatedAt: new Date().toISOString(),
     }));
@@ -1624,14 +1913,34 @@ export async function syncUserTemplatesFromCloud(): Promise<void> {
 
   if (!isOfflineMode() && db && uid !== 'local_user') {
     try {
-      const snap = await getDocs(
-        query(collection(db, 'user_templates'), where('ownerUid', '==', uid))
-      );
-      if (!snap.empty) {
-        state.userTemplates = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<UserTemplate, 'id'>),
-        }));
+      const [ownRes, pubRes, grpRes] = await Promise.allSettled([
+        getDocs(query(collection(db, 'user_templates'), where('ownerUid', '==', uid))),
+        getDocs(query(collection(db, 'user_templates'), where('visibility', '==', 'public'))),
+        getDocs(query(collection(db, 'user_templates'), where('memberIds', 'array-contains', uid))),
+      ]);
+
+      const mergedMap = new Map<string, UserTemplate>();
+      [ownRes, grpRes, pubRes].forEach((res) => {
+        if (res.status !== 'fulfilled') return;
+        res.value.docs.forEach((d) => {
+          mergedMap.set(d.id, {
+            id: d.id,
+            ...(d.data() as Omit<UserTemplate, 'id'>),
+          });
+        });
+      });
+
+      if (mergedMap.size > 0) {
+        // Conserver aussi les modèles par défaut s'ils ne sont pas encore dans le cloud
+        const hasOwnCloud = ownRes.status === 'fulfilled' && !ownRes.value.empty;
+        if (!hasOwnCloud) {
+          state.userTemplates.forEach((lt) => {
+            if (!mergedMap.has(lt.id)) mergedMap.set(lt.id, lt);
+          });
+        }
+        state.userTemplates = Array.from(mergedMap.values()).sort((a, b) =>
+          (b.updatedAt || '').localeCompare(a.updatedAt || '')
+        );
         saveLocalUserTemplates();
       }
     } catch (err) {
@@ -1642,43 +1951,249 @@ export async function syncUserTemplatesFromCloud(): Promise<void> {
   renderUserTemplatesUI();
 }
 
+export function handleTemplateVisibilityInputChange(): void {
+  const vis = (getValue('tpl-visibility-input') || 'private') as ShareVisibility;
+  const grpEl = $input('tpl-group-input') as HTMLSelectElement | null;
+  if (!grpEl) return;
+  grpEl.classList.toggle('hidden', vis !== 'group');
+  if (vis === 'group' && !grpEl.value) {
+    const groups = getMergedGroupsList();
+    if (groups.length > 0) grpEl.value = groups[0].id;
+  } else if (vis !== 'group') {
+    grpEl.value = '';
+  }
+}
+
+export function syncActiveTemplateVisibilityBar(): void {
+  const tplId = getValue('user-template-select');
+  const visSel = $input('active-tpl-visibility-select') as HTMLSelectElement | null;
+  const grpSel = $input('active-tpl-group-select') as HTMLSelectElement | null;
+  const badgeEl = $('active-tpl-author-badge');
+  const uid = getActiveUserId();
+
+  if (!visSel || !grpSel) return;
+
+  const tpl = state.userTemplates.find((t) => t.id === tplId);
+  if (!tpl) {
+    visSel.value = 'private';
+    visSel.disabled = true;
+    grpSel.value = '';
+    grpSel.classList.add('hidden');
+    grpSel.disabled = true;
+    if (badgeEl) {
+      badgeEl.textContent = 'Sélectionnez un modèle';
+      badgeEl.classList.remove('hidden');
+    }
+    return;
+  }
+
+  const vis = getEffectiveTemplateVisibility(tpl);
+  const grpId = vis === 'group' ? tpl.sharedGroupId || '' : '';
+  const isOwner = !tpl.ownerUid || tpl.ownerUid === uid || tpl.ownerUid === 'local_user';
+  visSel.value = vis;
+  visSel.disabled = !isOwner;
+  grpSel.classList.toggle('hidden', vis !== 'group');
+  grpSel.disabled = !isOwner;
+  if (vis === 'group' && grpId) {
+    grpSel.value = grpId;
+  } else {
+    grpSel.value = '';
+  }
+  if (badgeEl) {
+    const meta = getVisibilityMeta(vis, tpl.sharedGroupName || resolveGroupName(grpId));
+    const safeAuthor = getSafeAuthorBadge(tpl.ownerUid, tpl.authorLabel);
+    badgeEl.textContent = isOwner
+      ? `Statut : ${meta.shortLabel}`
+      : `${meta.shortLabel} · Par ${safeAuthor}`;
+    badgeEl.classList.remove('hidden');
+  }
+}
+
+export async function handleActiveTemplateVisibilityChange(): Promise<void> {
+  const tplId = getValue('user-template-select');
+  if (!tplId) {
+    showToast('Sélectionnez d’abord un modèle');
+    return;
+  }
+  const vis = (getValue('active-tpl-visibility-select') || 'private') as ShareVisibility;
+  let grpId = getValue('active-tpl-group-select');
+  if (vis === 'group' && !grpId) {
+    const groups = getMergedGroupsList();
+    if (groups.length > 0) {
+      grpId = groups[0].id;
+      setValue('active-tpl-group-select', grpId);
+    } else {
+      showToast('Créez un groupe dans Messenger pour partager à un groupe');
+    }
+  }
+  await updateTemplateVisibilityById(tplId, vis, grpId);
+}
+
+async function updateTemplateVisibilityById(
+  tplId: string,
+  visibility: ShareVisibility,
+  sharedGroupId = ''
+): Promise<void> {
+  const tpl = state.userTemplates.find((t) => t.id === tplId);
+  if (!tpl) return;
+
+  const uid = getActiveUserId();
+  if (tpl.ownerUid && tpl.ownerUid !== uid && tpl.ownerUid !== 'local_user' && uid !== 'local_user') {
+    showToast("Seul l'auteur du modèle peut changer son statut");
+    renderUserTemplatesUI();
+    return;
+  }
+
+  const effectiveGroupId = visibility === 'group' ? sharedGroupId : '';
+  const effectiveGroupName = effectiveGroupId ? resolveGroupName(effectiveGroupId) : '';
+  const memberIds =
+    visibility === 'group' && effectiveGroupId
+      ? resolveGroupMemberIds(effectiveGroupId).filter((id) => id !== uid)
+      : [];
+
+  const updated: UserTemplate = {
+    ...tpl,
+    ownerUid: uid !== 'local_user' ? uid : tpl.ownerUid || uid,
+    authorLabel: getCurrentAuthorLabel(),
+    visibility,
+    sharedGroupId: effectiveGroupId,
+    sharedGroupName: effectiveGroupName,
+    memberIds,
+    updatedAt: new Date().toISOString(),
+  };
+
+  state.userTemplates = state.userTemplates.map((t) => (t.id === updated.id ? updated : t));
+  saveLocalUserTemplates();
+  renderUserTemplatesUI();
+
+  if (!isOfflineMode() && db && uid !== 'local_user') {
+    try {
+      await setDoc(doc(db, 'user_templates', updated.id), updated, { merge: true });
+    } catch (err) {
+      console.warn('Mise à jour visibilité template impossible :', err);
+    }
+  }
+
+  const meta = getVisibilityMeta(visibility, effectiveGroupName);
+  showToast(`Modèle défini en : ${meta.shortLabel}`);
+}
+
+export async function duplicateUserTemplate(tplId: string): Promise<void> {
+  const src = state.userTemplates.find((t) => t.id === tplId);
+  if (!src) return;
+  const uid = getActiveUserId();
+  const copy: UserTemplate = {
+    id: `tpl_${Date.now()}`,
+    ownerUid: uid,
+    authorLabel: getCurrentAuthorLabel(),
+    name: `${src.name} (Copie)`,
+    category: src.category,
+    visibility: 'private',
+    sharedGroupId: '',
+    sharedGroupName: '',
+    memberIds: [],
+    content: src.content,
+    updatedAt: new Date().toISOString(),
+  };
+  state.userTemplates.unshift(copy);
+  saveLocalUserTemplates();
+  renderUserTemplatesUI();
+  if (!isOfflineMode() && db && uid !== 'local_user') {
+    try {
+      await setDoc(doc(db, 'user_templates', copy.id), copy, { merge: true });
+    } catch {
+      // non-blocking
+    }
+  }
+  showToast('Modèle dupliqué dans vos modèles privés');
+}
+
 function renderUserTemplatesUI(): void {
+  refreshSharedGroupSelect();
   const select = $input('user-template-select') as HTMLSelectElement | null;
   if (select) {
     const cur = select.value;
     select.innerHTML =
       `<option value="">-- Insérer un modèle de mon compte --</option>` +
       state.userTemplates
-        .map(
-          (t) =>
-            `<option value="${escapeHtml(t.id)}">[${escapeHtml(t.category.toUpperCase())}] ${escapeHtml(t.name)}</option>`
-        )
+        .map((t) => {
+          const vis = getEffectiveTemplateVisibility(t);
+          const visTag = vis === 'public' ? 'Public' : vis === 'group' ? 'Groupe' : 'Privé';
+          return `<option value="${escapeHtml(t.id)}">[${escapeHtml(t.category.toUpperCase())} · ${visTag}] ${escapeHtml(t.name)}</option>`;
+        })
         .join('');
     if (cur && state.userTemplates.some((t) => t.id === cur)) {
       select.value = cur;
     }
   }
+  syncActiveTemplateVisibilityBar();
 
   setText('user-templates-count', `${state.userTemplates.length} modèle(s)`);
   const listEl = $('user-templates-list');
   if (!listEl) return;
 
+  const uid = getActiveUserId();
+  const groups = getMergedGroupsList();
+
   listEl.innerHTML = state.userTemplates.length
     ? state.userTemplates
-        .map(
-          (t) => `
-        <div class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 leading-normal">
-          <div class="min-w-0 flex-1">
-            <div class="font-bold text-slate-800 break-words leading-snug">${escapeHtml(t.name)}</div>
-            <div class="text-[10px] text-slate-500 uppercase mt-0.5">${escapeHtml(t.category)}</div>
+        .map((t) => {
+          const vis = getEffectiveTemplateVisibility(t);
+          const grpId = vis === 'group' ? t.sharedGroupId || '' : '';
+          const visMeta = getVisibilityMeta(vis, t.sharedGroupName || resolveGroupName(grpId));
+          const isOwner = !t.ownerUid || t.ownerUid === uid || t.ownerUid === 'local_user';
+          const safeAuthor = getSafeAuthorBadge(t.ownerUid, t.authorLabel);
+          const grpOptions =
+            groups.length > 0
+              ? `<option value="">-- Groupe --</option>` +
+                groups
+                  .map(
+                    (g) =>
+                      `<option value="${escapeHtml(g.id)}" ${grpId === g.id ? 'selected' : ''}>${escapeHtml(g.name)}</option>`
+                  )
+                  .join('')
+              : `<option value="">Aucun groupe</option>`;
+
+          return `
+        <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 leading-normal space-y-2">
+          <div class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-bold text-slate-800 break-words leading-snug">${escapeHtml(t.name)}</span>
+                <span class="text-[10px] px-2 py-0.5 rounded-full font-bold ${visMeta.badgeClass}">
+                  <i class="fa-solid ${visMeta.icon} mr-1"></i>${escapeHtml(visMeta.shortLabel)}
+                </span>
+              </div>
+              <div class="text-[10px] text-slate-500 uppercase mt-0.5">
+                ${escapeHtml(t.category)}${!isOwner ? ` · Par ${escapeHtml(safeAuthor)}` : ''}
+              </div>
+            </div>
+            <div class="flex gap-1.5 shrink-0">
+              ${
+                isOwner
+                  ? `<button type="button" data-tpl-edit="${escapeHtml(t.id)}" class="tpl-edit-btn px-2.5 py-1.5 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded-lg font-bold text-[11px]">Éditer</button>
+                     <button type="button" data-tpl-del="${escapeHtml(t.id)}" class="tpl-del-btn px-2.5 py-1.5 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded-lg font-bold text-[11px]">Suppr.</button>`
+                  : `<button type="button" data-tpl-dup="${escapeHtml(t.id)}" class="tpl-dup-btn px-2.5 py-1.5 bg-indigo-100 hover:bg-indigo-200 text-indigo-800 rounded-lg font-bold text-[11px]">Dupliquer</button>`
+              }
+            </div>
           </div>
-          <div class="flex gap-1.5 shrink-0">
-            <button type="button" data-tpl-edit="${escapeHtml(t.id)}" class="tpl-edit-btn px-2.5 py-1.5 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded-lg font-bold text-[11px]">Éditer</button>
-            <button type="button" data-tpl-del="${escapeHtml(t.id)}" class="tpl-del-btn px-2.5 py-1.5 bg-rose-100 hover:bg-rose-200 text-rose-800 rounded-lg font-bold text-[11px]">Suppr.</button>
-          </div>
+          ${
+            isOwner
+              ? `<div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70">
+                   <select data-tpl-vis="${escapeHtml(t.id)}" class="tpl-vis-select px-2 py-1 rounded-lg border border-slate-200 bg-white font-semibold text-[11px]">
+                     <option value="private" ${vis === 'private' ? 'selected' : ''}>Privé (moi uniquement)</option>
+                     <option value="group" ${vis === 'group' ? 'selected' : ''}>Groupe sélectionné</option>
+                     <option value="public" ${vis === 'public' ? 'selected' : ''}>Public (tous)</option>
+                   </select>
+                   <select data-tpl-grp="${escapeHtml(t.id)}" class="tpl-grp-select px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/40 font-semibold text-[11px] ${vis === 'group' ? '' : 'hidden'}">
+                     ${grpOptions}
+                   </select>
+                 </div>`
+              : ''
+          }
         </div>
-      `
-        )
+      `;
+        })
         .join('')
     : `<div class="text-slate-400 italic text-[11px]">Aucun modèle enregistré.</div>`;
 
@@ -1693,14 +2208,46 @@ function renderUserTemplatesUI(): void {
       if (btn.dataset.tplDel) void deleteUserTemplate(btn.dataset.tplDel);
     });
   });
+
+  listEl.querySelectorAll<HTMLButtonElement>('.tpl-dup-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.tplDup) void duplicateUserTemplate(btn.dataset.tplDup);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLSelectElement>('.tpl-vis-select').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const id = sel.dataset.tplVis || '';
+      const newVis = (sel.value || 'private') as ShareVisibility;
+      if (!id) return;
+      const existing = state.userTemplates.find((item) => item.id === id);
+      let grpId = existing?.sharedGroupId || '';
+      if (newVis === 'group' && !grpId && groups.length > 0) {
+        grpId = groups[0].id;
+      }
+      void updateTemplateVisibilityById(id, newVis, grpId);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLSelectElement>('.tpl-grp-select').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const id = sel.dataset.tplGrp || '';
+      if (!id) return;
+      void updateTemplateVisibilityById(id, 'group', sel.value);
+    });
+  });
 }
 
 function editUserTemplate(tplId: string): void {
   const tpl = state.userTemplates.find((t) => t.id === tplId);
   if (!tpl) return;
+  const vis = getEffectiveTemplateVisibility(tpl);
   setValue('tpl-edit-id', tpl.id);
   setValue('tpl-name-input', tpl.name);
   setValue('tpl-category-input', tpl.category);
+  setValue('tpl-visibility-input', vis);
+  setValue('tpl-group-input', vis === 'group' ? tpl.sharedGroupId || '' : '');
+  handleTemplateVisibilityInputChange();
   setValue('tpl-content-input', tpl.content);
 }
 
@@ -1709,6 +2256,9 @@ export async function saveUserTemplateFromUI(): Promise<void> {
   const category = getValue('tpl-category-input') || 'obs';
   const content = getValue('tpl-content-input');
   const editId = getValue('tpl-edit-id');
+  const visibility = (getValue('tpl-visibility-input') || 'private') as ShareVisibility;
+  const sharedGroupId = visibility === 'group' ? getValue('tpl-group-input') : '';
+  const sharedGroupName = sharedGroupId ? resolveGroupName(sharedGroupId) : '';
 
   if (!name || !content) {
     showToast('Renseignez un nom et un contenu pour le modèle');
@@ -1716,11 +2266,21 @@ export async function saveUserTemplateFromUI(): Promise<void> {
   }
 
   const uid = getActiveUserId();
+  const memberIds =
+    visibility === 'group' && sharedGroupId
+      ? resolveGroupMemberIds(sharedGroupId).filter((id) => id !== uid)
+      : [];
+
   const tpl: UserTemplate = {
     id: editId || `tpl_${Date.now()}`,
     ownerUid: uid,
+    authorLabel: getCurrentAuthorLabel(),
     name,
     category,
+    visibility,
+    sharedGroupId,
+    sharedGroupName,
+    memberIds,
     content,
     updatedAt: new Date().toISOString(),
   };
@@ -1745,6 +2305,9 @@ export async function saveUserTemplateFromUI(): Promise<void> {
 
   setValue('tpl-edit-id', '');
   setValue('tpl-name-input', '');
+  setValue('tpl-visibility-input', 'private');
+  setValue('tpl-group-input', '');
+  handleTemplateVisibilityInputChange();
   setValue('tpl-content-input', '');
   showToast('Modèle enregistré');
 }
@@ -1754,16 +2317,27 @@ export function loadCurrentFormAsNewTemplate(): void {
   setValue('tpl-edit-id', '');
   setValue('tpl-name-input', `Modèle ${getValue('field-motif') || 'Clinique'}`);
   setValue('tpl-category-input', 'obs');
+  const curVis = (getValue('field-visibility-mode') || 'private') as ShareVisibility;
+  const curGrp = curVis === 'group' ? getValue('field-shared-group') : '';
+  setValue('tpl-visibility-input', curVis);
+  setValue('tpl-group-input', curGrp);
+  handleTemplateVisibilityInputChange();
   setValue('tpl-content-input', content);
   showToast('Observation actuelle copiée dans l’éditeur de modèle');
 }
 
 async function deleteUserTemplate(tplId: string): Promise<void> {
+  const target = state.userTemplates.find((t) => t.id === tplId);
+  const uid = getActiveUserId();
+  if (target?.ownerUid && target.ownerUid !== uid && target.ownerUid !== 'local_user' && uid !== 'local_user') {
+    showToast("Seul l'auteur peut supprimer ce modèle");
+    return;
+  }
   state.userTemplates = state.userTemplates.filter((t) => t.id !== tplId);
   saveLocalUserTemplates();
   renderUserTemplatesUI();
 
-  if (!isOfflineMode() && db && getActiveUserId() !== 'local_user') {
+  if (!isOfflineMode() && db && uid !== 'local_user') {
     try {
       await deleteDoc(doc(db, 'user_templates', tplId));
     } catch {
@@ -1778,8 +2352,13 @@ export async function resetAccountTemplates(): Promise<void> {
   state.userTemplates = DEFAULT_TEMPLATES.map((tpl, idx) => ({
     id: `tpl_default_${idx}_${uid}`,
     ownerUid: uid,
+    authorLabel: getCurrentAuthorLabel(),
     name: tpl.name,
     category: tpl.category,
+    visibility: 'private',
+    sharedGroupId: '',
+    sharedGroupName: '',
+    memberIds: [],
     content: tpl.content,
     updatedAt: new Date().toISOString(),
   }));
@@ -1787,6 +2366,9 @@ export async function resetAccountTemplates(): Promise<void> {
   renderUserTemplatesUI();
   setValue('tpl-edit-id', '');
   setValue('tpl-name-input', '');
+  setValue('tpl-visibility-input', 'private');
+  setValue('tpl-group-input', '');
+  handleTemplateVisibilityInputChange();
   setValue('tpl-content-input', '');
   showToast('Modèles réinitialisés');
 }
@@ -1898,7 +2480,7 @@ export function initMedObsApp(): void {
     onChatWithColleague: async (user) => {
       await startDirectMessageWithMember({
         uid: user.uid,
-        name: user.displayName || user.matricule || user.email || 'Collègue',
+        name: formatPseudoMatriculeLabel(user.pseudo, user.matricule, 'Collègue'),
         matricule: user.matricule || '',
         email: user.email || user.backupEmail || '',
       });
@@ -1943,7 +2525,8 @@ export function initMedObsApp(): void {
         return isOfflineMode()
           ? {
               uid: 'local-user',
-              displayName: profile.displayName || 'Mode Local',
+              pseudo: profile.pseudo || '',
+              displayName: profile.pseudo || 'Mode Local',
               matricule: profile.matricule || '',
               email: profile.backupEmail || '',
             }
@@ -1951,7 +2534,8 @@ export function initMedObsApp(): void {
       }
       return {
         uid,
-        displayName: profile.displayName || '',
+        pseudo: profile.pseudo || '',
+        displayName: profile.pseudo || '',
         matricule: profile.matricule || '',
         email: profile.backupEmail || '',
       };
@@ -1967,6 +2551,7 @@ export function initMedObsApp(): void {
           members: g.memberUids,
         }))
       );
+      renderUserTemplatesUI();
     },
     onOpenFriends: () => {
       openFriendsView();
@@ -1986,6 +2571,7 @@ export function initMedObsApp(): void {
     onDirectoryUpdated: () => {
       renderStagesView();
       refreshMessengerDirectoryUI();
+      renderPatientsList();
     },
   });
 
@@ -2011,10 +2597,12 @@ export function initMedObsApp(): void {
     onGroupsUpdated: (groups) => {
       state.groups = groups;
       refreshSharedGroupSelect(groups);
+      renderUserTemplatesUI();
     },
     onProfileSynced: () => {
       renderFriendsViewContent();
       refreshMessengerDirectoryUI();
+      renderUserTemplatesUI();
     },
     onAuthReady: (user) => {
       bindStagesUserSession();

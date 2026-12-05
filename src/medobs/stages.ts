@@ -753,7 +753,9 @@ export function renderSameServiceStudents(): void {
       const aOn = isUserCurrentlyOnline(a.isOnline, a.lastSeenMs) ? 1 : 0;
       const bOn = isUserCurrentlyOnline(b.isOnline, b.lastSeenMs) ? 1 : 0;
       if (aOn !== bOn) return bOn - aOn;
-      return a.displayName.localeCompare(b.displayName, 'fr');
+      const aLabel = (a.pseudo && !a.pseudo.includes('@') ? a.pseudo : a.matricule || '').toLowerCase();
+      const bLabel = (b.pseudo && !b.pseudo.includes('@') ? b.pseudo : b.matricule || '').toLowerCase();
+      return aLabel.localeCompare(bLabel, 'fr');
     });
 
   const onlinePeers = peers.filter((u) => isUserCurrentlyOnline(u.isOnline, u.lastSeenMs)).length;
@@ -772,6 +774,8 @@ export function renderSameServiceStudents(): void {
     .map((u) => {
       const online = isUserCurrentlyOnline(u.isOnline, u.lastSeenMs);
       const isFriend = stagesState.opts!.isFriendUser(u.uid);
+      const safePseudo = u.pseudo && !u.pseudo.includes('@') ? u.pseudo : '';
+      const peerTitle = safePseudo || u.matricule || 'Clinicien';
       const subLabel =
         u.currentStageId === 'pediatrie' && u.currentStageSubPole
           ? u.currentStageSubPole === 'neonat'
@@ -790,7 +794,7 @@ export function renderSameServiceStudents(): void {
               <div class="w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs ${
                 online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
               }">
-                ${escapeHtml((u.displayName || '?').slice(0, 2).toUpperCase())}
+                ${escapeHtml((peerTitle || '?').slice(0, 2).toUpperCase())}
               </div>
               <span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
                 online ? 'bg-emerald-500' : 'bg-slate-400'
@@ -798,7 +802,7 @@ export function renderSameServiceStudents(): void {
             </div>
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5 flex-wrap">
-                <span class="font-bold text-xs text-slate-900 truncate">${escapeHtml(u.displayName)}</span>
+                <span class="font-bold text-xs text-slate-900 truncate">${escapeHtml(peerTitle)}</span>
                 ${
                   u.matricule
                     ? `<span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-medical-700 border border-sky-200">${escapeHtml(u.matricule)}</span>`

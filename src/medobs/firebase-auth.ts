@@ -89,6 +89,7 @@ export interface AuthCallbacks {
 let callbacks: AuthCallbacks | null = null;
 let unsubscribeOwn: Unsubscribe | null = null;
 let unsubscribeShared: Unsubscribe | null = null;
+let unsubscribePublic: Unsubscribe | null = null;
 let unsubscribeGroups: Unsubscribe | null = null;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let offlineMode = false;
@@ -110,11 +111,25 @@ export function isUserCurrentlyOnline(isOnline?: boolean, lastSeenMs?: number): 
 
 let accountProfile: AccountProfile = safeJsonParse<AccountProfile>(
   localStorage.getItem(STORAGE_KEYS.accountProfile),
-  { displayName: '', matricule: '', backupEmail: '', mode: 'local' }
+  { displayName: '', pseudo: '', matricule: '', backupEmail: '', mode: 'local' }
 );
 
 export function normalizeMatricule(raw: string): string {
   return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+export function formatPseudoMatriculeLabel(
+  pseudo?: string,
+  matricule?: string,
+  fallback = 'Clinicien'
+): string {
+  const cleanPseudo = String(pseudo || '').trim();
+  const safePseudo = cleanPseudo && !cleanPseudo.includes('@') ? cleanPseudo : '';
+  const mat = normalizeMatricule(matricule || '');
+  if (mat && safePseudo) return `${mat} · ${safePseudo}`;
+  if (mat) return mat;
+  if (safePseudo) return safePseudo;
+  return fallback;
 }
 
 export function getAccountProfile(): AccountProfile {
@@ -135,14 +150,11 @@ export function getOrCreateDeviceId(): string {
 }
 
 export function getCurrentAuthorLabel(): string {
-  const mat = normalizeMatricule(accountProfile?.matricule || '');
-  const name = (accountProfile?.displayName || '').trim();
-  const email = auth?.currentUser?.email || '';
-  if (name && mat) return `${name} (${mat})`;
-  if (mat) return mat;
-  if (name) return name;
-  if (email) return email;
-  return 'Utilisateur local';
+  return formatPseudoMatriculeLabel(
+    accountProfile?.pseudo || '',
+    accountProfile?.matricule || '',
+    'Utilisateur local'
+  );
 }
 
 export function getActiveUserId(): string {
@@ -162,39 +174,37 @@ export function buildAuthEmailFromInput(matriculeRaw: string, backupEmailRaw: st
 
 export function updateAccountHeaderUI(user: User | null = null): void {
   const activeUser = user || auth?.currentUser || null;
-  const savedName = accountProfile?.displayName || '';
+  const savedPseudo = (accountProfile?.pseudo || '').trim();
   const savedMat = normalizeMatricule(accountProfile?.matricule || '');
 
   if (activeUser && !offlineMode) {
-    setText('header-account-label', savedMat || savedName || 'Compte');
+    setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Compte'));
     setText('sync-status', 'Cloud actif');
   } else {
-    setText('header-account-label', savedMat || savedName || 'Mode Local');
+    setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Mode Local'));
     setText('sync-status', 'Mode Local');
   }
 }
 
 export function openAccountModal(): void {
   const activeUser = auth?.currentUser || null;
-  const savedName = accountProfile?.displayName || '';
+  const savedPseudo = (accountProfile?.pseudo || '').trim();
   const savedMat = normalizeMatricule(accountProfile?.matricule || '');
   const savedBackupEmail = accountProfile?.backupEmail || '';
   const devId = getOrCreateDeviceId();
+  const identityLabel = formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Pseudonyme non défini');
 
   if (activeUser && !offlineMode) {
-    const realEmail =
-      savedBackupEmail ||
-      (activeUser.email && !activeUser.email.endsWith('@medobs.local') ? activeUser.email : 'Compte par matricule');
-    setText('account-current-email', `${savedName ? savedName + ' · ' : ''}${realEmail}`);
-    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'}`);
+    setText('account-current-email', identityLabel);
+    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'} · Pseudo : ${savedPseudo || 'Non défini'}`);
     setText('account-current-uid', `UID : ${activeUser.uid} · Appareil : ${devId}`);
   } else {
-    setText('account-current-email', `${savedName || 'Utilisateur local'} (Mode Local / Hors-ligne)`);
-    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'}`);
+    setText('account-current-email', `${identityLabel} (Mode Local / Hors-ligne)`);
+    setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'} · Pseudo : ${savedPseudo || 'Non défini'}`);
     setText('account-current-uid', `UID : local_user · Appareil : ${devId}`);
   }
 
-  setValue('account-display-name', savedName);
+  setValue('account-display-name', savedPseudo);
   setValue('account-recovery-email', savedBackupEmail);
   setValue('account-current-password', '');
   setValue('account-new-password', '');
@@ -237,18 +247,22 @@ export async function saveStageProfileToLocalAndCloud(payload: {
 }
 
 export async function handleUpdateDisplayName(): Promise<void> {
-  const nameVal = ($input('account-display-name')?.value || '').trim();
-  if (!nameVal) {
-    showToast('Saisissez un nom ou identifiant clinique');
+  const pseudoVal = ($input('account-display-name')?.value || '').trim();
+  if (!pseudoVal) {
+    showToast('Saisissez un pseudonyme clinique');
     return;
   }
-  saveProfileLocal({ displayName: nameVal });
+  if (pseudoVal.includes('@')) {
+    showToast("Évitez d'utiliser une adresse e-mail comme pseudonyme");
+    return;
+  }
+  saveProfileLocal({ pseudo: pseudoVal, displayName: pseudoVal });
   updateAccountHeaderUI();
   openAccountModal();
   if (auth?.currentUser && !offlineMode) {
     await syncUserProfile(auth.currentUser, { forceDevice: true });
   }
-  showToast('Nom clinique enregistré');
+  showToast('Pseudonyme enregistré');
 }
 
 export async function handleUpdateRecoveryEmail(): Promise<void> {
@@ -427,8 +441,9 @@ export async function syncUserProfile(
     const devId = getOrCreateDeviceId();
     const savedMat = normalizeMatricule(accountProfile?.matricule || '');
     const savedBackupEmail = (accountProfile?.backupEmail || '').trim().toLowerCase();
-    const displayName =
-      accountProfile?.displayName || savedMat || user.email?.split('@')[0] || '';
+    const savedPseudo = (accountProfile?.pseudo || '').trim();
+    const safePseudo = savedPseudo && !savedPseudo.includes('@') ? savedPseudo : '';
+    const displayName = safePseudo || savedMat || 'Clinicien';
     const nowMs = Date.now();
     const payload = {
       uid: user.uid,
@@ -437,6 +452,7 @@ export async function syncUserProfile(
         savedBackupEmail ||
         (user.email && !user.email.endsWith('@medobs.local') ? user.email.toLowerCase() : ''),
       matricule: savedMat,
+      pseudo: safePseudo,
       displayName,
       currentStageId: accountProfile?.currentStageId ?? '',
       currentStageName: accountProfile?.currentStageName ?? '',
@@ -514,11 +530,12 @@ async function markUserOffline(user: User | null): Promise<void> {
 
 function detachListeners(): void {
   stopPresenceHeartbeat();
-  [unsubscribeOwn, unsubscribeShared, unsubscribeGroups].forEach((u) => {
+  [unsubscribeOwn, unsubscribeShared, unsubscribePublic, unsubscribeGroups].forEach((u) => {
     if (typeof u === 'function') u();
   });
   unsubscribeOwn = null;
   unsubscribeShared = null;
+  unsubscribePublic = null;
   unsubscribeGroups = null;
 }
 
@@ -528,10 +545,11 @@ function startCloudListeners(user: User): void {
 
   let ownDocs: PatientRecord[] = [];
   let sharedDocs: PatientRecord[] = [];
+  let publicDocs: PatientRecord[] = [];
 
   const recompute = () => {
     const byId = new Map<string, PatientRecord>();
-    [...ownDocs, ...sharedDocs].forEach((item) => {
+    [...publicDocs, ...sharedDocs, ...ownDocs].forEach((item) => {
       if (item?.id) byId.set(item.id, item);
     });
     const merged = Array.from(byId.values());
@@ -553,6 +571,16 @@ function startCloudListeners(user: User): void {
     qShared,
     (snapshot) => {
       sharedDocs = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Omit<PatientRecord, 'id'>) }));
+      recompute();
+    },
+    () => {}
+  );
+
+  const qPublic = query(collection(db, 'patients_medobs'), where('visibility', '==', 'public'));
+  unsubscribePublic = onSnapshot(
+    qPublic,
+    (snapshot) => {
+      publicDocs = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Omit<PatientRecord, 'id'>) }));
       recompute();
     },
     () => {}
@@ -588,7 +616,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       if (
         db &&
         (accountProfile.validatedStageId === undefined ||
-          !accountProfile.displayName ||
+          !accountProfile.pseudo ||
           !accountProfile.matricule)
       ) {
         try {
@@ -598,11 +626,12 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
             const remoteValidated = typeof d.validatedStageId === 'string' ? (d.validatedStageId as StageId | '') : '';
             const remoteCurrent = typeof d.currentStageId === 'string' ? (d.currentStageId as StageId | '') : '';
             const remoteHistory = Array.isArray(d.stageHistory) ? (d.stageHistory as StageHistoryEntry[]) : [];
-            const remoteName = typeof d.displayName === 'string' ? d.displayName : '';
+            const remotePseudo = typeof d.pseudo === 'string' ? d.pseudo : '';
             const remoteMat = typeof d.matricule === 'string' ? normalizeMatricule(d.matricule) : '';
             const remoteBackup = typeof d.backupEmail === 'string' ? d.backupEmail : '';
             saveProfileLocal({
-              displayName: accountProfile.displayName || remoteName,
+              pseudo: accountProfile.pseudo || remotePseudo,
+              displayName: accountProfile.pseudo || remotePseudo || accountProfile.displayName || '',
               matricule: accountProfile.matricule || remoteMat,
               backupEmail: accountProfile.backupEmail || remoteBackup,
               validatedStageId:
@@ -657,16 +686,17 @@ function setAuthFeedback(errMsg = '', infoMsg = ''): void {
 }
 
 function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: string } {
-  const nameVal = ($input('auth-display-name')?.value || '').trim();
+  const pseudoVal = ($input('auth-display-name')?.value || '').trim();
   const matVal = normalizeMatricule($input('auth-matricule')?.value || '');
   const emailVal = ($input('auth-email')?.value || '').trim().toLowerCase();
 
   saveProfileLocal({
-    displayName: nameVal || accountProfile.displayName || '',
+    pseudo: pseudoVal || accountProfile.pseudo || '',
+    displayName: pseudoVal || accountProfile.pseudo || accountProfile.displayName || '',
     matricule: matVal || accountProfile.matricule || '',
     backupEmail: emailVal || accountProfile.backupEmail || '',
   });
-  return { nameVal, matVal, emailVal };
+  return { nameVal: pseudoVal, matVal, emailVal };
 }
 
 export function bypassAuth(): void {

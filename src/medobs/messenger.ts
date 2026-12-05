@@ -35,7 +35,7 @@ const MAX_DELETED_HISTORY = 200;
 
 interface MessengerInitOptions {
   db: Firestore | null;
-  getUser: () => { uid: string; displayName?: string; matricule?: string; email?: string } | null;
+  getUser: () => { uid: string; pseudo?: string; displayName?: string; matricule?: string; email?: string } | null;
   isOffline: () => boolean;
   showToast: (msg: string) => void;
   onGroupsChanged?: (groups: MessengerConversation[]) => void;
@@ -49,7 +49,7 @@ interface MessengerInitOptions {
 
 const msgState = {
   db: null as Firestore | null,
-  getUser: () => null as { uid: string; displayName?: string; matricule?: string; email?: string } | null,
+  getUser: () => null as { uid: string; pseudo?: string; displayName?: string; matricule?: string; email?: string } | null,
   isOffline: () => true,
   toast: (m: string) => console.log(m),
   onGroupsChanged: undefined as ((groups: MessengerConversation[]) => void) | undefined,
@@ -86,11 +86,17 @@ function normMat(v: string): string {
 function getMe(): MessengerMember {
   const u = msgState.getUser() || { uid: 'local-user' };
   const uid = u.uid || 'local-user';
-  const cleanName = u.displayName && !u.displayName.includes('@') ? u.displayName : '';
+  const rawPseudo = String(u.pseudo || '').trim();
+  const safePseudo = rawPseudo && !rawPseudo.includes('@') ? rawPseudo : '';
+  const cleanMat = normMat(u.matricule || '');
+  const label =
+    cleanMat && safePseudo
+      ? `${cleanMat} · ${safePseudo}`
+      : safePseudo || cleanMat || (uid === 'local-user' ? 'Mode Local' : 'Clinicien');
   return {
     uid,
-    name: cleanName || normMat(u.matricule || '') || (uid === 'local-user' ? 'Mode Local' : 'Clinicien'),
-    matricule: normMat(u.matricule || ''),
+    name: label,
+    matricule: cleanMat,
     email: String(u.email || '').trim().toLowerCase(),
   };
 }
@@ -420,34 +426,39 @@ function ensureDefaultLocalGeneral(): void {
 function syncLegacyGroupSelects(): void {
   const groups = getMessengerGroups();
   msgState.onGroupsChanged?.(groups);
-
-  const fieldSel = document.getElementById('field-shared-group') as HTMLSelectElement | null;
-  if (fieldSel) {
-    const cur = fieldSel.value;
-    fieldSel.innerHTML =
-      `<option value="">Privé (moi uniquement)</option>` +
-      groups.map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name || 'Groupe')}</option>`).join('');
-    if (cur && groups.some((g) => g.id === cur)) {
-      fieldSel.value = cur;
-    }
-  }
 }
 
 export function getMessengerGroups(): MessengerConversation[] {
   return getVisibleConversations().filter((c) => c.type === 'group');
 }
 
-function safeUserLabel(name?: string, matricule?: string): string {
-  const clean = String(name || '').trim();
-  if (clean && !clean.includes('@')) return clean;
-  return normMat(matricule || '') || 'Clinicien';
+function resolveUserDisplay(
+  uid?: string,
+  matricule?: string,
+  fallbackPseudo?: string
+): { primary: string; matricule: string; pseudo: string } {
+  const live = uid ? msgState.getDirectoryUsers().find((u) => u.uid === uid) : undefined;
+  const rawPseudo = String(live?.pseudo || fallbackPseudo || '').trim();
+  const safePseudo = rawPseudo && !rawPseudo.includes('@') ? rawPseudo : '';
+  const mat = normMat(live?.matricule || matricule || '');
+  const primary =
+    mat && safePseudo
+      ? `${mat} · ${safePseudo}`
+      : safePseudo || mat || 'Clinicien';
+  return { primary, matricule: mat, pseudo: safePseudo };
+}
+
+function safeUserLabel(_name?: string, matricule?: string, uid?: string, pseudo?: string): string {
+  return resolveUserDisplay(uid, matricule, pseudo).primary;
 }
 
 function friendUserToMember(u: FriendUser): MessengerMember {
+  const safePseudo = u.pseudo && !u.pseudo.includes('@') ? u.pseudo : '';
+  const mat = normMat(u.matricule || '');
   return {
     uid: u.uid,
-    name: safeUserLabel(u.displayName, u.matricule),
-    matricule: normMat(u.matricule || ''),
+    name: mat && safePseudo ? `${mat} · ${safePseudo}` : safePseudo || mat || 'Clinicien',
+    matricule: mat,
     email: String(u.email || u.backupEmail || '').toLowerCase(),
   };
 }
@@ -464,12 +475,12 @@ function matchDirectoryUserList(users: FriendUser[], raw: string): FriendUser | 
       (mat && normMat(u.matricule || '') === mat) ||
       (u.email && u.email.toLowerCase() === lower) ||
       (u.backupEmail && u.backupEmail.toLowerCase() === lower) ||
-      (u.displayName && u.displayName.trim().toLowerCase() === lower)
+      (u.pseudo && u.pseudo.trim().toLowerCase() === lower)
   );
   if (exact) return exact;
 
   const partial = users.filter((u) => {
-    const hay = `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''}`.toLowerCase();
+    const hay = `${u.pseudo || ''} ${u.matricule} ${u.email} ${u.backupEmail || ''}`.toLowerCase();
     return hay.includes(lower) || (Boolean(mat) && normMat(u.matricule || '').includes(mat));
   });
   return partial.length > 0 ? partial[0] : null;
@@ -495,7 +506,7 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
     const slug = (mat || raw).toLowerCase().replace(/[^a-z0-9]/g, '') || 'membre';
     return {
       uid: 'local_' + slug,
-      name: raw,
+      name: mat || 'Contact local',
       matricule: mat,
       email: email.includes('@') ? email : `${slug}@medobs.local`,
     };
@@ -507,9 +518,11 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
       if (!snapMat.empty) {
         const d = snapMat.docs[0].data();
         const foundMat = normMat(String(d.matricule || mat));
+        const foundPseudo = String(d.pseudo || '').trim();
+        const uid = String(d.uid || snapMat.docs[0].id);
         return {
-          uid: String(d.uid || snapMat.docs[0].id),
-          name: safeUserLabel(String(d.displayName || ''), foundMat),
+          uid,
+          name: safeUserLabel('', foundMat, uid, foundPseudo),
           matricule: foundMat,
           email: String(d.email || d.backupEmail || '').toLowerCase(),
         };
@@ -524,24 +537,30 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<MessengerMem
       if (!snapEmail.empty) {
         const d = snapEmail.docs[0].data();
         const foundMat = normMat(String(d.matricule || ''));
+        const foundPseudo = String(d.pseudo || '').trim();
+        const uid = String(d.uid || snapEmail.docs[0].id);
         return {
-          uid: String(d.uid || snapEmail.docs[0].id),
-          name: safeUserLabel(String(d.displayName || ''), foundMat),
+          uid,
+          name: safeUserLabel('', foundMat, uid, foundPseudo),
           matricule: foundMat,
           email: String(d.email || d.backupEmail || email).toLowerCase(),
         };
       }
     }
 
-    // Repli : recherche par nom, e-mail ou matricule partiel dans la collection users
+    // Repli : recherche par pseudo, e-mail ou matricule partiel dans la collection users
     const allSnap = await getDocs(query(collection(msgState.db, 'users'), limit(200)));
     const allMapped: FriendUser[] = allSnap.docs
       .map((docSnap) => {
         const d = docSnap.data();
         const foundMat = normMat(String(d.matricule || ''));
+        const rawPseudo = String(d.pseudo || '').trim();
+        const safePseudo = rawPseudo && !rawPseudo.includes('@') ? rawPseudo : '';
+        const uid = String(d.uid || docSnap.id);
         return {
-          uid: String(d.uid || docSnap.id),
-          displayName: safeUserLabel(String(d.displayName || ''), foundMat),
+          uid,
+          displayName: safePseudo || foundMat || 'Clinicien',
+          pseudo: safePseudo,
           matricule: foundMat,
           email: String(d.email || d.backupEmail || '').toLowerCase(),
           backupEmail: String(d.backupEmail || '').toLowerCase(),
@@ -858,17 +877,14 @@ function getConversationDisplayTitle(conv: MessengerConversation | null): string
   if (conv.type === 'group') return conv.name || 'Groupe';
   const other = getOtherDmMember(conv);
   if (!other) return 'Message privé';
-  const label = safeUserLabel(other.name, other.matricule);
-  return other.matricule && label !== other.matricule
-    ? `${label} (${other.matricule})`
-    : label;
+  return safeUserLabel(other.name, other.matricule, other.uid);
 }
 
 function getConversationShortName(conv: MessengerConversation | null): string {
   if (!conv) return 'Messagerie';
   if (conv.type === 'group') return conv.name || 'Groupe';
   const other = getOtherDmMember(conv);
-  return other ? safeUserLabel(other.name, other.matricule) : 'Message privé';
+  return other ? safeUserLabel(other.name, other.matricule, other.uid) : 'Message privé';
 }
 
 function markConversationRead(convId: string, atMs = Date.now()): void {
@@ -1606,7 +1622,7 @@ function renderNewModalUsersList(): void {
 
   const filtered = q
     ? dirUsers.filter((u) =>
-        `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
+        `${u.pseudo || ''} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
           .toLowerCase()
           .includes(q)
       )
@@ -1637,7 +1653,8 @@ function renderNewModalUsersList(): void {
   listEl.innerHTML = filtered
     .map((u) => {
       const online = msgState.isUserOnline(u.uid);
-      const label = safeUserLabel(u.displayName, u.matricule);
+      const disp = resolveUserDisplay(u.uid, u.matricule, u.pseudo);
+      const label = disp.pseudo || disp.matricule || 'Clinicien';
       const subText = u.currentStageName
         ? u.currentStageName
         : u.matricule
@@ -1700,7 +1717,7 @@ function renderGroupPickerUsers(): void {
   pickerEl.innerHTML = dirUsers
     .map((u) => {
       const selected = msgState.selectedGroupMemberUids.has(u.uid);
-      const label = safeUserLabel(u.displayName, u.matricule);
+      const label = safeUserLabel('', u.matricule, u.uid, u.pseudo);
       return `
         <button type="button" data-grp-uid="${escapeHtml(u.uid)}"
           class="msg-grp-pick-chip px-2 py-1 rounded-lg text-[10px] font-bold border transition flex items-center gap-1 ${
@@ -1709,7 +1726,7 @@ function renderGroupPickerUsers(): void {
               : 'bg-slate-50 hover:bg-teal-50 text-slate-700 border-slate-200'
           }">
           <i class="fa-solid ${selected ? 'fa-check' : 'fa-plus'} text-[9px]"></i>
-          <span>${escapeHtml(label)}${u.matricule && label !== u.matricule ? ` (${escapeHtml(u.matricule)})` : ''}</span>
+          <span>${escapeHtml(label)}</span>
         </button>
       `;
     })
@@ -1768,7 +1785,7 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
     .map(
       (m) => `
       <div class="flex items-center justify-between bg-white px-2 py-1 rounded-lg border">
-        <span class="truncate font-medium">${escapeHtml(safeUserLabel(m.name, m.matricule))} ${m.matricule ? `(${escapeHtml(m.matricule)})` : ''}</span>
+        <span class="truncate font-medium">${escapeHtml(safeUserLabel(m.name, m.matricule, m.uid))}</span>
         <button type="button" data-remove-uid="${escapeHtml(m.uid)}" class="msg-remove-member text-rose-600 font-bold text-[10px] hover:underline">
           ${m.uid === me.uid ? 'Quitter' : 'Retirer'}
         </button>
@@ -1786,8 +1803,8 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
            ${availableToAdd
              .slice(0, 12)
              .map((u) => {
-               const label = safeUserLabel(u.displayName, u.matricule);
-               return `<button type="button" data-quick-add-uid="${escapeHtml(u.uid)}" class="msg-drawer-quick-add px-2 py-0.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[10px] font-bold">+ ${escapeHtml(label)}${u.matricule && label !== u.matricule ? ` (${escapeHtml(u.matricule)})` : ''}</button>`;
+               const label = safeUserLabel('', u.matricule, u.uid, u.pseudo);
+               return `<button type="button" data-quick-add-uid="${escapeHtml(u.uid)}" class="msg-drawer-quick-add px-2 py-0.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[10px] font-bold">+ ${escapeHtml(label)}</button>`;
              })
              .join('')}
          </div>
@@ -1800,7 +1817,7 @@ function toggleGroupInfoDrawer(forceState: boolean | null = null): void {
       <button type="button" id="msg-drawer-rename" class="px-2 py-1 bg-indigo-600 text-white rounded-lg text-[11px] font-bold">Renommer</button>
     </div>
     <div class="flex items-center gap-1.5">
-      <input type="text" id="msg-drawer-add-input" class="flex-1 px-2 py-1 border rounded-lg bg-white text-[11px]" placeholder="Nom, matricule ou e-mail à ajouter...">
+      <input type="text" id="msg-drawer-add-input" class="flex-1 px-2 py-1 border rounded-lg bg-white text-[11px]" placeholder="Pseudo, matricule ou e-mail à ajouter...">
       <button type="button" id="msg-drawer-add-btn" class="px-2 py-1 bg-teal-600 text-white rounded-lg text-[11px] font-bold">+ Ajouter</button>
     </div>
     ${quickAddChipsHtml}
@@ -1916,7 +1933,7 @@ function renderConversationsList(): void {
 
   const matchingDirUsers = msgState.searchQuery
     ? dirUsers.filter((u) =>
-        `${u.displayName} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
+        `${u.pseudo || ''} ${u.matricule} ${u.email} ${u.backupEmail || ''} ${u.currentStageName || ''}`
           .toLowerCase()
           .includes(msgState.searchQuery)
       )
@@ -1942,12 +1959,12 @@ function renderConversationsList(): void {
           ${shown
             .map((u) => {
               const online = msgState.isUserOnline(u.uid);
-              const label = safeUserLabel(u.displayName, u.matricule);
-              const subLabel = u.matricule
+              const label = safeUserLabel('', u.matricule, u.uid, u.pseudo);
+              const subLabel = u.currentStageName
                 ? u.currentStageName
-                  ? `${u.matricule} · ${u.currentStageName}`
-                  : `Matricule : ${u.matricule}`
-                : u.currentStageName || 'Inscrit Firebase';
+                : u.pseudo
+                ? `Pseudo : ${u.pseudo}`
+                : 'Inscrit Firebase';
               return `
                 <button type="button" data-quick-dm-uid="${escapeHtml(u.uid)}"
                   class="msg-quick-dm-btn w-full text-left px-2.5 py-1.5 hover:bg-white flex items-center gap-2 transition">
@@ -2097,7 +2114,7 @@ function renderMessagesStream(msgs: MessengerMessage[]): void {
           <div class="max-w-[80%] px-3 py-2 rounded-2xl ${
             mine ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'
           }">
-            ${!mine ? `<div class="text-[10px] font-bold text-indigo-600 mb-0.5">${escapeHtml(m.senderName || 'Collègue')}</div>` : ''}
+            ${!mine ? `<div class="text-[10px] font-bold text-indigo-600 mb-0.5">${escapeHtml(safeUserLabel('', m.senderMatricule, m.senderUid))}</div>` : ''}
             ${m.text ? `<div class="whitespace-pre-line break-words">${escapeHtml(m.text)}</div>` : ''}
             ${attHtml}
             <div class="text-[9px] opacity-70 mt-1 text-right">${escapeHtml(m.timeStr || '')}</div>

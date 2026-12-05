@@ -137,6 +137,8 @@ export type PediatrieSubPole = 'neonat' | 'pediatrie_generale';
 
 export type PatientOutcomeStatus = 'hospitalise' | 'exeat' | 'decharge' | 'fuite';
 
+export type ShareVisibility = 'private' | 'group' | 'public';
+
 export interface StageSchedule {
   stageId: StageId;
   subPole?: PediatrieSubPole | '';
@@ -171,6 +173,8 @@ export interface PatientRecord {
   id: string;
   ownerId?: string;
   memberIds?: string[];
+  visibility?: ShareVisibility;
+  authorLabel?: string;
   stageId?: StageId;
   stageSubPole?: PediatrieSubPole | '';
   stageStartDate?: string;
@@ -236,11 +240,17 @@ export interface UserTemplate {
   name: string;
   category: string;
   content: string;
+  visibility?: ShareVisibility;
+  sharedGroupId?: string;
+  sharedGroupName?: string;
+  memberIds?: string[];
+  authorLabel?: string;
   updatedAt: string;
 }
 
 export interface AccountProfile {
   displayName: string;
+  pseudo?: string;
   matricule: string;
   backupEmail: string;
   mode: string;
@@ -317,6 +327,7 @@ export interface DeletedMessengerEntry {
 export interface FriendUser {
   uid: string;
   displayName: string;
+  pseudo?: string;
   matricule: string;
   email: string;
   backupEmail?: string;

@@ -12,10 +12,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  formatPseudoMatriculeLabel,
   getAccountProfile,
   getProfileSyncDiagnostic,
   isUserCurrentlyOnline,
   normalizeMatricule,
+  openAccountModal,
 } from './firebase-auth';
 import { refreshMessengerPresence, startDirectMessageWithMember } from './messenger';
 import type { FriendUser, MessengerConversation, PediatrieSubPole, StageId } from './types';
@@ -118,15 +120,14 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
   const email = String(data.email || '').trim().toLowerCase();
   const backupEmail = String(data.backupEmail || '').trim().toLowerCase();
   const matricule = normalizeMatricule(String(data.matricule || ''));
-  const rawName = String(data.displayName || '').trim();
-  const displayName =
-    (rawName && !rawName.includes('@') ? rawName : '') ||
-    matricule ||
-    'Clinicien';
+  const rawPseudo = String(data.pseudo || '').trim();
+  const pseudo = rawPseudo && !rawPseudo.includes('@') ? rawPseudo : '';
+  const displayName = pseudo || matricule || 'Clinicien';
 
   return {
     uid,
     displayName,
+    pseudo,
     matricule,
     email: email && !email.endsWith('@medobs.local') ? email : backupEmail || email,
     backupEmail,
@@ -182,10 +183,12 @@ export function syncPeersFromConversations(convs: MessengerConversation[]): void
       if (!m?.uid || m.uid === myUid || m.uid === 'local-user') return;
       if (!peerMap.has(m.uid)) {
         const cleanMat = normalizeMatricule(m.matricule || '');
-        const cleanName = m.name && !m.name.includes('@') ? m.name : '';
+        const liveDir = friendsState.directoryUsers.find((u) => u.uid === m.uid);
+        const pseudo = liveDir?.pseudo || '';
         peerMap.set(m.uid, {
           uid: m.uid,
-          displayName: cleanName || cleanMat || 'Clinicien',
+          displayName: pseudo || cleanMat || 'Clinicien',
+          pseudo,
           matricule: cleanMat,
           email: (m.email || '').toLowerCase(),
           isOnline: false,
@@ -264,7 +267,7 @@ function formatLastSeen(user: FriendUser): string {
 function matchesSearchQuery(user: FriendUser, rawQuery: string): boolean {
   const lower = rawQuery.toLowerCase().trim();
   const normQ = normalizeMatricule(rawQuery);
-  const hay = `${user.email} ${user.backupEmail || ''} ${user.matricule} ${user.displayName}`.toLowerCase();
+  const hay = `${user.email} ${user.backupEmail || ''} ${user.matricule} ${user.pseudo || ''}`.toLowerCase();
   if (hay.includes(lower)) return true;
   if (normQ && user.matricule && normalizeMatricule(user.matricule).includes(normQ)) return true;
   return false;
@@ -631,7 +634,7 @@ export async function addFriendByMethodFromUI(): Promise<void> {
     await addFriendUser(target);
     if (input) input.value = '';
     setAddFeedback(
-      `${target.displayName}${target.matricule ? ` (${target.matricule})` : ''} ajouté(e) à votre liste d'amis.`
+      `${formatPseudoMatriculeLabel(target.pseudo, target.matricule, 'Collègue')} ajouté(e) à votre liste d'amis.`
     );
     setFriendsDirectoryTab('friends');
     return;
@@ -639,10 +642,12 @@ export async function addFriendByMethodFromUI(): Promise<void> {
 
   if (!canUseCloud()) {
     const slug = raw.toLowerCase().replace(/[^a-z0-9]/g, '_') || 'contact';
+    const localMat = methodVal === 'matricule' ? normalizeMatricule(raw) : '';
     const localContact: FriendUser = {
       uid: `local_${slug}`,
-      displayName: methodVal === 'matricule' ? normalizeMatricule(raw) : raw.split('@')[0] || raw,
-      matricule: methodVal === 'matricule' ? normalizeMatricule(raw) : '',
+      displayName: localMat || 'Contact local',
+      pseudo: '',
+      matricule: localMat,
       email: methodVal === 'email' ? raw.toLowerCase() : '',
       isOnline: false,
       isFriend: true,
@@ -666,7 +671,9 @@ export async function addFriendUser(user: FriendUser): Promise<void> {
   const myUid = friendsState.getActiveUid();
   if (!user?.uid || user.uid === myUid) return;
 
-  const entry: FriendUser = { ...user, isFriend: true };
+  const safePseudo = user.pseudo && !user.pseudo.includes('@') ? user.pseudo : '';
+  const safeDisplay = safePseudo || user.matricule || 'Clinicien';
+  const entry: FriendUser = { ...user, pseudo: safePseudo, displayName: safeDisplay, isFriend: true };
   if (!friendsState.savedFriends.some((f) => f.uid === entry.uid)) {
     friendsState.savedFriends.unshift(entry);
     saveLocalFriends();
@@ -678,7 +685,8 @@ export async function addFriendUser(user: FriendUser): Promise<void> {
         doc(friendsState.db, 'users', myUid, 'friends', entry.uid),
         {
           uid: entry.uid,
-          displayName: entry.displayName,
+          pseudo: safePseudo,
+          displayName: safeDisplay,
           matricule: entry.matricule,
           email: entry.email,
           backupEmail: entry.backupEmail || '',
@@ -693,7 +701,7 @@ export async function addFriendUser(user: FriendUser): Promise<void> {
 
   updateOnlineHeaderBadge();
   renderFriendsViewContent();
-  showToast(`${entry.displayName} ajouté à vos amis`);
+  showToast(`${formatPseudoMatriculeLabel(safePseudo, entry.matricule, 'Collègue')} ajouté à vos amis`);
 }
 
 export async function removeFriendUser(friendUid: string): Promise<void> {
@@ -715,10 +723,10 @@ export async function removeFriendUser(friendUid: string): Promise<void> {
 }
 
 async function openChatWithFriend(user: FriendUser): Promise<void> {
-  const safeName = user.displayName && !user.displayName.includes('@') ? user.displayName : '';
+  const safePseudo = user.pseudo && !user.pseudo.includes('@') ? user.pseudo : '';
   await startDirectMessageWithMember({
     uid: user.uid,
-    name: safeName || user.matricule || 'Collègue',
+    name: formatPseudoMatriculeLabel(safePseudo, user.matricule, 'Collègue'),
     matricule: user.matricule || '',
     email: user.email || user.backupEmail || '',
   });
@@ -728,7 +736,11 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
   const online = isUserCurrentlyOnline(u.isOnline, u.lastSeenMs);
   const isFriend = friendIds.has(u.uid);
   const statusLabel = formatLastSeen(u);
-  const safeDisplayName = u.displayName && !u.displayName.includes('@') ? u.displayName : u.matricule || 'Clinicien';
+  const safePseudo = u.pseudo && !u.pseudo.includes('@') ? u.pseudo : '';
+  const safeTitle = safePseudo || u.matricule || 'Clinicien';
+  const subParts: string[] = [];
+  if (u.matricule) subParts.push(`Matricule : ${u.matricule}`);
+  subParts.push(safePseudo ? `Pseudo : ${safePseudo}` : 'Pseudo non défini');
 
   return `
     <div class="p-3 rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-wrap items-center justify-between gap-3">
@@ -737,7 +749,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
           <div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-xs ${
             online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
           }">
-            ${escapeHtml((safeDisplayName || '?').slice(0, 2).toUpperCase())}
+            ${escapeHtml((safeTitle || '?').slice(0, 2).toUpperCase())}
           </div>
           <span class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
             online ? 'bg-emerald-500' : 'bg-slate-400'
@@ -745,7 +757,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
         </div>
         <div class="min-w-0 flex-1 space-y-0.5">
           <div class="flex items-center gap-1.5 flex-wrap">
-            <span class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(safeDisplayName)}</span>
+            <span class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(safeTitle)}</span>
             ${
               u.matricule
                 ? `<span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-medical-700 border border-sky-200">${escapeHtml(u.matricule)}</span>`
@@ -772,7 +784,7 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
             }
           </div>
           <div class="text-[11px] text-slate-500 truncate">
-            ${escapeHtml(u.matricule ? `Matricule : ${u.matricule}` : 'Inscrit Firebase')}
+            ${escapeHtml(subParts.join(' · '))}
           </div>
         </div>
       </div>
@@ -809,17 +821,22 @@ function renderSelfStatusBanner(cloudOk: boolean): void {
   const profile = getAccountProfile();
   const profileSync = getProfileSyncDiagnostic();
   const myUid = friendsState.getActiveUid();
-  const myName = profile.displayName || profile.matricule || 'Clinicien';
+  const myPseudo = (profile.pseudo || '').trim();
   const myMat = normalizeMatricule(profile.matricule || '');
+  const myIdentity = formatPseudoMatriculeLabel(myPseudo, myMat, 'Pseudo non défini');
 
   if (!cloudOk) {
     el.innerHTML = `
       <div class="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
         <div>
-          <span class="font-bold">Mode local actif</span> — Connectez-vous avec un compte Firebase pour publier votre profil et voir les collègues inscrits.
+          <span class="font-bold">Mode local actif (${escapeHtml(myIdentity)})</span> — Connectez-vous avec un compte Firebase pour publier votre profil et voir les collègues inscrits.
         </div>
+        <button type="button" id="friends-edit-pseudo-btn" class="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold text-[11px]">
+          ${myPseudo ? 'Modifier pseudo' : 'Définir un pseudo'}
+        </button>
       </div>
     `;
+    $('friends-edit-pseudo-btn')?.addEventListener('click', () => openAccountModal());
     return;
   }
 
@@ -836,25 +853,36 @@ function renderSelfStatusBanner(cloudOk: boolean): void {
         : 'bg-sky-50 border-sky-200 text-sky-900'
     } border text-xs flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2 min-w-0">
-        <span class="font-bold">Mon profil : ${escapeHtml(myName)}</span>
+        <span class="font-bold">Mon profil : ${escapeHtml(myIdentity)}</span>
         ${
           myMat
             ? `<span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">${escapeHtml(myMat)}</span>`
             : `<span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900">Matricule non renseigné</span>`
+        }
+        ${
+          myPseudo
+            ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800">Pseudo : ${escapeHtml(myPseudo)}</span>`
+            : `<span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900">Aucun pseudo</span>`
         }
         <span class="text-[11px] opacity-85 truncate">
           ${
             syncBlocked
               ? 'Lecture/écriture bloquée par les règles Firestore.'
               : isPublished
-              ? `Visible dans l'annuaire Firebase (${friendsState.totalRemoteDocs} profil(s) au total).`
+              ? `Visible sans nom réel dans l'annuaire (${friendsState.totalRemoteDocs} profil(s)).`
               : 'Synchronisation du profil en cours...'
           }
         </span>
       </div>
-      <span class="font-mono text-[10px] opacity-70 truncate">UID : ${escapeHtml(myUid)}</span>
+      <div class="flex items-center gap-2 shrink-0">
+        <button type="button" id="friends-edit-pseudo-btn" class="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-bold text-[11px]">
+          <i class="fa-solid fa-user-secret mr-1 text-indigo-600"></i>${myPseudo ? 'Modifier pseudo' : 'Définir pseudo'}
+        </button>
+        <span class="font-mono text-[10px] opacity-70 truncate hidden sm:inline">UID : ${escapeHtml(myUid)}</span>
+      </div>
     </div>
   `;
+  $('friends-edit-pseudo-btn')?.addEventListener('click', () => openAccountModal());
 }
 
 function buildPermissionDeniedCard(): string {

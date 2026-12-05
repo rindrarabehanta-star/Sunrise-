@@ -9,7 +9,11 @@ import {
   copyEvolutionForAI,
   copyPresentationFull,
   extendEvolutionHistory,
+  handleActiveTemplateVisibilityChange,
   handleFormPatientStatusChange,
+  handleObservationGroupChange,
+  handleObservationVisibilityChange,
+  handleTemplateVisibilityInputChange,
   initMedObsApp,
   jumpToTodayEvolution,
   loadCurrentFormAsNewTemplate,
@@ -27,6 +31,7 @@ import {
   startNewPatient,
   switchFormTab,
   switchView,
+  syncActiveTemplateVisibilityBar,
   toggleThemeMode,
 } from './medobs/app';
 import {
@@ -168,12 +173,12 @@ export default function App() {
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Nom / Prénom (pour inscription)
+                Pseudonyme clinique (remplace votre nom, pour inscription)
               </label>
               <input
                 type="text"
                 id="auth-display-name"
-                placeholder="ex: Dr Rindratiana"
+                placeholder="ex: InternePsy01"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-medical-500 outline-none"
               />
             </div>
@@ -1348,6 +1353,7 @@ export default function App() {
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-stretch">
                   <select
                     id="user-template-select"
+                    onChange={() => syncActiveTemplateVisibilityBar()}
                     className="md:col-span-7 w-full min-w-0 p-2.5 border rounded-xl bg-slate-50 font-semibold outline-none text-xs leading-normal"
                   >
                     <option value="">-- Insérer un modèle de mon compte --</option>
@@ -1368,6 +1374,36 @@ export default function App() {
                       Gérer / Zéro
                     </button>
                   </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                  <span className="text-[11px] font-bold text-slate-600 flex items-center gap-1">
+                    <i className="fa-solid fa-share-nodes text-indigo-600" /> Visibilité du modèle :
+                  </span>
+                  <select
+                    id="active-tpl-visibility-select"
+                    defaultValue="private"
+                    disabled
+                    onChange={() => void handleActiveTemplateVisibilityChange()}
+                    className="px-2.5 py-1.5 border rounded-lg bg-slate-50 font-semibold text-[11px] disabled:opacity-60"
+                  >
+                    <option value="private">Privé (moi uniquement)</option>
+                    <option value="group">Groupe sélectionné</option>
+                    <option value="public">Public (tous les utilisateurs)</option>
+                  </select>
+                  <select
+                    id="active-tpl-group-select"
+                    disabled
+                    onChange={() => void handleActiveTemplateVisibilityChange()}
+                    className="hidden px-2.5 py-1.5 border border-indigo-200 rounded-lg bg-indigo-50/60 font-semibold text-[11px] text-indigo-900 disabled:opacity-60"
+                  >
+                    <option value="">-- Choisir un groupe --</option>
+                  </select>
+                  <span
+                    id="active-tpl-author-badge"
+                    className="text-[11px] text-slate-500 font-semibold ml-auto"
+                  >
+                    Sélectionnez un modèle
+                  </span>
                 </div>
               </div>
 
@@ -1459,10 +1495,24 @@ export default function App() {
                     <label className="font-medium text-slate-500">Lit</label>
                     <input type="text" id="field-lit" placeholder="ex: Lit 1" className="w-full p-2 border rounded-lg" />
                   </div>
-                  <div className="min-w-0 sm:col-span-2 md:col-span-1">
-                    <label className="font-medium text-slate-500">Partager avec un groupe</label>
-                    <select id="field-shared-group" className="w-full p-2 border rounded-lg bg-white">
-                      <option value="">Privé (moi uniquement)</option>
+                  <div className="min-w-0 sm:col-span-2 md:col-span-1 space-y-1">
+                    <label className="font-medium text-slate-500">Visibilité / Partage observation</label>
+                    <select
+                      id="field-visibility-mode"
+                      defaultValue="private"
+                      onChange={() => handleObservationVisibilityChange('identite')}
+                      className="w-full p-2 border rounded-lg bg-white font-semibold"
+                    >
+                      <option value="private">Privé (moi uniquement)</option>
+                      <option value="group">Groupe sélectionné</option>
+                      <option value="public">Public (tous les utilisateurs)</option>
+                    </select>
+                    <select
+                      id="field-shared-group"
+                      onChange={() => handleObservationGroupChange('identite')}
+                      className="hidden w-full p-2 border border-indigo-200 rounded-lg bg-indigo-50/40 font-semibold text-indigo-900"
+                    >
+                      <option value="">-- Choisir un groupe --</option>
                     </select>
                   </div>
                 </div>
@@ -2042,6 +2092,28 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-white/90 border border-indigo-100 text-xs">
+                  <span className="font-bold text-indigo-800 flex items-center gap-1.5">
+                    <i className="fa-solid fa-eye" /> Statut de cette observation :
+                  </span>
+                  <select
+                    id="obs-visibility-mode"
+                    defaultValue="private"
+                    onChange={() => handleObservationVisibilityChange('obs')}
+                    className="px-2.5 py-1.5 border rounded-lg bg-slate-50 font-semibold text-xs"
+                  >
+                    <option value="private">Privé (moi uniquement)</option>
+                    <option value="group">Groupe sélectionné</option>
+                    <option value="public">Public (tous les utilisateurs)</option>
+                  </select>
+                  <select
+                    id="obs-visibility-group"
+                    onChange={() => handleObservationGroupChange('obs')}
+                    className="hidden px-2.5 py-1.5 border border-indigo-200 rounded-lg bg-indigo-50/50 font-semibold text-xs text-indigo-900"
+                  >
+                    <option value="">-- Choisir un groupe --</option>
+                  </select>
+                </div>
                 <div id="custom-blue-slot-field-obs-medicale" className="hidden flex-wrap gap-1.5" />
                 <textarea
                   id="field-obs-medicale"
@@ -2182,9 +2254,17 @@ export default function App() {
             <section id="tab-content-presentation" className="hidden space-y-4 pres-page">
               <div className="pres-hero rounded-2xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <span className="pres-badge text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
-                    Mode Présentation
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="pres-badge text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                      Mode Présentation
+                    </span>
+                    <span
+                      id="pres-author-badge"
+                      className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200"
+                    >
+                      Privé
+                    </span>
+                  </div>
                   <h2 id="pres-patient-title" className="text-base sm:text-lg font-extrabold text-slate-900">
                     Présentation clinique
                   </h2>
@@ -2193,6 +2273,23 @@ export default function App() {
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    id="pres-visibility-mode"
+                    defaultValue="private"
+                    onChange={() => handleObservationVisibilityChange('pres')}
+                    className="text-xs px-2.5 py-2 rounded-xl border border-slate-200 bg-slate-50 font-semibold"
+                  >
+                    <option value="private">Privé (moi uniquement)</option>
+                    <option value="group">Groupe sélectionné</option>
+                    <option value="public">Public (tous)</option>
+                  </select>
+                  <select
+                    id="pres-visibility-group"
+                    onChange={() => handleObservationGroupChange('pres')}
+                    className="hidden text-xs px-2.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50/50 font-semibold text-indigo-900"
+                  >
+                    <option value="">-- Groupe --</option>
+                  </select>
                   <button
                     type="button"
                     onClick={() => refreshPresentationTab()}
@@ -2762,12 +2859,14 @@ export default function App() {
           </div>
 
           <div className="space-y-2 border-t pt-3">
-            <label className="font-bold text-slate-700 block">Nom / Identifiant clinique affiché</label>
+            <label className="font-bold text-slate-700 block">
+              Pseudonyme clinique (affiché avec votre matricule à la place du nom)
+            </label>
             <div className="flex gap-2">
               <input
                 type="text"
                 id="account-display-name"
-                placeholder="ex: Dr Rindratiana"
+                placeholder="ex: InternePsy01"
                 className="flex-1 p-2 border rounded-lg"
               />
               <button
@@ -2865,6 +2964,24 @@ export default function App() {
                 <option value="obs">Observation</option>
                 <option value="evo">Évolution</option>
                 <option value="cat">CAT / Traitement</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select
+                id="tpl-visibility-input"
+                defaultValue="private"
+                onChange={() => handleTemplateVisibilityInputChange()}
+                className="p-2 border rounded-lg bg-slate-50 font-semibold"
+              >
+                <option value="private">Privé (moi uniquement)</option>
+                <option value="group">Groupe sélectionné</option>
+                <option value="public">Public (tous les utilisateurs)</option>
+              </select>
+              <select
+                id="tpl-group-input"
+                className="hidden p-2 border border-indigo-200 rounded-lg bg-indigo-50/40 font-semibold text-indigo-900"
+              >
+                <option value="">-- Choisir un groupe --</option>
               </select>
             </div>
 
