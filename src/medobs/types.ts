@@ -66,6 +66,100 @@ export interface PatientClinicalDetails {
   omAffFree?: string;
 
   customZoneValues?: Record<string, string>;
+  bilingualInterrogatoire?: InterrogatoireBilingueData;
+}
+
+export type InterrogatoireStatut = 'en_cours' | 'a_injecter' | 'validee';
+
+export type QuestionPonctuelleStatut = 'notee' | 'passee' | 'consultee';
+
+export interface QuestionPonctuelleEntry {
+  questionId: string;
+  odId?: string;
+  axeClinique?: string;
+  statut: QuestionPonctuelleStatut;
+  nbReformulations: number;
+  valeurFr: string;
+  notesBrutes: string;
+  injecteeDansBrouillon: boolean;
+}
+
+export type AntecedentCategorie =
+  | 'medicaux'
+  | 'chirurgicaux_hospitalisations'
+  | 'traitements_recents'
+  | 'allergies_intolerances'
+  | 'terrain_mode_de_vie';
+
+export interface StructuredAntecedentItem {
+  id: string;
+  categorie: AntecedentCategorie;
+  libelleFr: string;
+  statut: 'valide' | 'a_verifier';
+  source: 'question_ponctuelle' | 'hors_propos' | 'brouillon_libre' | 'manuel';
+}
+
+export interface NoteHorsCadreItem {
+  id: string;
+  texte: string;
+  categorieTri: 'note_secondaire' | 'anecdote_ignoree';
+  valide: boolean;
+}
+
+export interface ModeleObservationCible {
+  motif?: string;
+  hdm?: string;
+  atcdMed?: string;
+  atcdPsy?: string;
+  atcdTox?: string;
+  notesSecondaires?: string;
+  injectedAt?: string;
+}
+
+export interface InterrogatoireBilingueData {
+  statut: InterrogatoireStatut;
+  motifEntree: string;
+  odActiveId: string;
+  historiqueOdIds: string[];
+  brouillonLibre: string;
+  questionsPonctuelles: QuestionPonctuelleEntry[];
+  hdm: {
+    brouillonTexte: string;
+    texteCorrige: string;
+    texteInjecte: string;
+  };
+  antecedents: StructuredAntecedentItem[];
+  notesHorsCadre: NoteHorsCadreItem[];
+  modeleObservationCible?: ModeleObservationCible;
+  updatedAt?: string;
+}
+
+export interface OdQuestionItem {
+  id: string;
+  bloc: string;
+  ordre: number;
+  axe_clinique: string;
+  texte_mg: string;
+  texte_fr: string;
+  reformulations_mg: Array<{ mg: string; fr: string }>;
+  questions_decoupees: Array<{ mg: string; fr: string }>;
+  question_fermee?: { mg: string; fr: string; choix: string[] };
+  reponses_types: string[];
+  est_drapeau_rouge: boolean;
+}
+
+export interface OdProtocol {
+  id: string;
+  motif: string;
+  motsClesMg: string[];
+  blocs: Array<{ id: string; titre: string }>;
+  drapeaux_rouges: string[];
+  questions: OdQuestionItem[];
+  aide_memoire: {
+    signes_physiques: string[];
+    bilans_paracliniques: string[];
+    diagnostics_etiologiques: string[];
+  };
 }
 
 export type ObservationSectionKey =

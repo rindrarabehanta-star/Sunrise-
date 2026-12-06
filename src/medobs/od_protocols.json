@@ -1,0 +1,773 @@
+{
+  "version": "3.5",
+  "recentrage_global": [
+    {
+      "id": "rec_1",
+      "contexte": "Revenir doucement sur le symptôme principal",
+      "mg": "Azafady tompoko, mbola hiverina kely amin'ny aretina izay tena mahazo anao amin'izao isika.",
+      "fr": "Excusez-moi, revenons un instant sur le symptôme qui vous gêne le plus actuellement."
+    },
+    {
+      "id": "rec_2",
+      "contexte": "Préciser la chronologie",
+      "mg": "Misaotra nizara izany, fa oviana marina moa no tena nanomboka ity aretina ity?",
+      "fr": "Merci pour cette précision ; à quel moment exact ce trouble a-t-il commencé ?"
+    },
+    {
+      "id": "rec_3",
+      "contexte": "Recentrer sur les médicaments / fanafody récents",
+      "mg": "Azafady, sao dia nisy fanafody na tambavy efa nohaninao tato ho ato?",
+      "fr": "Excusez-moi, avez-vous pris récemment des médicaments ou remèdes traditionnels (fanafody / tambavy) ?"
+    },
+    {
+      "id": "rec_4",
+      "contexte": "Rassurer et poser une question fermée",
+      "mg": "Aza manahy fa valio tsotra hoe Eny na Tsia fotsiny aloha azafady.",
+      "fr": "Ne vous inquiétez pas, répondez simplement par Oui ou Non pour commencer s'il vous plaît."
+    }
+  ],
+  "protocols": [
+    {
+      "id": "od_fievre_aigue",
+      "motif": "Fièvre aiguë",
+      "motsClesMg": ["mafana", "manavy", "mangovitra", "marary ny vatana", "fanaviana"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Chronologie & Caractère" },
+        { "id": "signes_associes", "titre": "Signes d'orientation associés" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Gravité & Drapeaux rouges" },
+        { "id": "antecedents_expositions", "titre": "Traitements, Fanafody & Expositions" }
+      ],
+      "drapeaux_rouges": [
+        "Altération de la conscience, somnolence ou confusion",
+        "Convulsions ou raideur de la nuque",
+        "Détresse respiratoire ou marbrures / choc",
+        "Purpura / saignements spontanés"
+      ],
+      "questions": [
+        {
+          "id": "fiev_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Début et durée de la fièvre",
+          "texte_mg": "Oviana no nanomboka nafana ny vatanao, ary mitohy foana ve sa miverina tsindraindray?",
+          "texte_fr": "Depuis quand avez-vous de la fièvre, et est-elle continue ou intermittente ?",
+          "reformulations_mg": [
+            {
+              "mg": "Firy andro izay ianao no nanavy na nahatsiaro hoe mafana?",
+              "fr": "Cela fait combien de jours que vous avez de la fièvre ou une sensation de chaleur ?"
+            },
+            {
+              "mg": "Amin'ny maraina sa amin'ny hariva no tena mafana ny vatana?",
+              "fr": "Est-ce le matin ou le soir que la fièvre monte le plus ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Firy andro izay no nanomboka ny fanaviana?", "fr": "Depuis combien de jours la fièvre a-t-elle commencé ?" },
+            { "mg": "Miaraka amin'ny fangovitana ve ilay izy?", "fr": "Est-ce accompagné de frissons ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa mihoatra ny telo andro ve ianao no nanavy?",
+            "fr": "Avez-vous de la fièvre depuis plus de 3 jours ?",
+            "choix": ["Oui (< 3 jours)", "Oui (> 3 jours)", "Frissons intenses", "Poussées vespérales"]
+          },
+          "reponses_types": [
+            "Fièvre depuis 24–48 h",
+            "Fièvre depuis ≥ 3 jours",
+            "Fièvre avec frissons",
+            "Fièvre intermittente vespérale"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "fiev_2",
+          "bloc": "gravite_drapeaux_rouges",
+          "ordre": 2,
+          "axe_clinique": "Signes neurologiques graves (conscience, céphalées, nuque, convulsions)",
+          "texte_mg": "Misy aretin'andoha mafy, fanina be, henjana ny hatoka, na fanintona ve?",
+          "texte_fr": "Y a-t-il des céphalées intenses, vertiges/confusion, raideur de nuque ou convulsions ?",
+          "reformulations_mg": [
+            {
+              "mg": "Marary be ve ny loha na sarotra ahetsika ny tenda rehefa miondrika?",
+              "fr": "Avez-vous très mal à la tête ou du mal à fléchir le cou ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Marary mafy ve ny loha?", "fr": "Avez-vous mal à la tête ?" },
+            { "mg": "Efa nisy fanintona na fahaverezan-tsaina ve?", "fr": "Y a-t-il eu des convulsions ou une perte de connaissance ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa nifanintona na tsy nahatsiaro tena ve ianao (na ny marary)?",
+            "fr": "Le patient a-t-il convulsé ou perdu connaissance ?",
+            "choix": ["Non", "Céphalées intenses", "Raideur de nuque", "Convulsions / Confusion"]
+          },
+          "reponses_types": [
+            "Pas de signe neurologique grave",
+            "Céphalées intenses associées",
+            "Somnolence / confusion",
+            "Convulsions rapportées"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "fiev_3",
+          "bloc": "signes_associes",
+          "ordre": 3,
+          "axe_clinique": "Foyer respiratoire ou ORL",
+          "texte_mg": "Misy kohaka, sempotra, marary tenda sa marary sofina ve miaraka amin'ilay fanaviana?",
+          "texte_fr": "Avez-vous une toux, un essoufflement, mal à la gorge ou aux oreilles ?",
+          "reformulations_mg": [
+            {
+              "mg": "Mikohaka ve ianao sa sarotra miaina sa marary ny tratra?",
+              "fr": "Est-ce que vous toussez, avez du mal à respirer ou une douleur thoracique ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Mikohaka ve ianao?", "fr": "Toussez-vous ?" },
+            { "mg": "Sempotra ve ianao?", "fr": "Êtes-vous essoufflé(e) ?" }
+          ],
+          "question_fermee": {
+            "mg": "Mikohaka na sempotra ve ianao amin'izao?",
+            "fr": "Avez-vous une toux ou une gêne respiratoire ?",
+            "choix": ["Non", "Toux sèche", "Toux productive", "Dyspnée"]
+          },
+          "reponses_types": [
+            "Toux sèche",
+            "Toux avec expectorations",
+            "Dyspnée / essoufflement",
+            "Mal de gorge / odynophagie"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "fiev_4",
+          "bloc": "signes_associes",
+          "ordre": 4,
+          "axe_clinique": "Foyer digestif ou urinaire",
+          "texte_mg": "Misy marary kibo, mandoa, mivalana, sa mahamay rehefa mipipy?",
+          "texte_fr": "Avez-vous des douleurs abdominales, vomissements, diarrhée ou brûlures urinaires ?",
+          "reformulations_mg": [
+            {
+              "mg": "Marary ve ny kibo sa mandoa sa manaintaina rehefa mivoaka ny pipy?",
+              "fr": "Avez-vous mal au ventre, des vomissements ou des douleurs en urinant ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Mivalana na mandoa ve?", "fr": "Y a-t-il diarrhée ou vomissements ?" },
+            { "mg": "Mahamay na marary ve rehefa mipipy?", "fr": "Cela brûle-t-il en urinant ?" }
+          ],
+          "question_fermee": {
+            "mg": "Mahamay ve rehefa mipipy na mivalana ve ianao?",
+            "fr": "Brûlures mictionnelles ou diarrhée présentes ?",
+            "choix": ["Non", "Brûlures urinaires", "Diarrhée / Vomissements", "Douleur abdominale"]
+          },
+          "reponses_types": [
+            "Brûlures mictionnelles",
+            "Diarrhée aiguë",
+            "Vomissements répétés",
+            "Pas de signe digestif ni urinaire"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "fiev_5",
+          "bloc": "antecedents_expositions",
+          "ordre": 5,
+          "axe_clinique": "Automédication, fanafody et voyages / paludisme",
+          "texte_mg": "Efa nihinana fanafody (paracetamol, antibiotika, na fanafody gasy) ve ianao, ary avy nandeha faritra mafana ve?",
+          "texte_fr": "Avez-vous déjà pris des médicaments/plantes et avez-vous voyagé récemment en zone endémique ?",
+          "reformulations_mg": [
+            {
+              "mg": "Inona avy ny fanafody na tambavy efa nohaninao talohan'ny nahatongavanao teto?",
+              "fr": "Quels médicaments ou tisanes avez-vous déjà pris avant de venir ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Efa nihinana fanafody ve ianao?", "fr": "Avez-vous pris des médicaments ?" },
+            { "mg": "Avy tany amin'ny faritra misy tazo ve ianao?", "fr": "Revenez-vous d'une zone à risque de paludisme ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa nihinana fanafody na tambavy ve ianao talohan'ny nidirana?",
+            "fr": "Prise préalable de médicaments ou remèdes ?",
+            "choix": ["Aucun traitement", "Paracétamol seul", "Antibiotique pris", "Tambavy / Fanafody gasy"]
+          },
+          "reponses_types": [
+            "Paracétamol pris sans amélioration",
+            "Prise de remède traditionnel (fanafody/tambavy)",
+            "Aucun médicament pris",
+            "Séjour récent en zone côtière / endémique palustre"
+          ],
+          "est_drapeau_rouge": false
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["Température, TA, FC, FR, SpO2", "Examen méningé (raideur de nuque, Kernig/Brudzinski)", "Auscultation cardio-pulmonaire", "Points urétéraux / fosse lombaire / hypochondre droit"],
+        "bilans_paracliniques": ["Goutte épaisse / TDR paludisme", "NFS, CRP", "ECBU / Hémocultures", "Radiographie thoracique si signes respiratoires"],
+        "diagnostics_etiologiques": ["Paludisme", "Pneumopathie / Infection respiratoire", "Infection urinaire / Pyélonéphrite", "Méningite / Encéphalite", "Fièvre typhoïde / Viroses"]
+      }
+    },
+    {
+      "id": "od_douleur_abdominale",
+      "motif": "Douleur abdominale",
+      "motsClesMg": ["marary kibo", "kibo", "mandoha", "mivalana", "manindrona ny kibo"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Siège, Début & Irradiation" },
+        { "id": "signes_associes", "titre": "Signes digestifs & urinaires" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Gravité & Urgence chirurgicale" },
+        { "id": "antecedents_expositions", "titre": "Terrain, Grossesse & Traitements" }
+      ],
+      "drapeaux_rouges": [
+        "Défense ou contracture abdominale (ventre de bois)",
+        "Arrêt des matières et des gaz + vomissements",
+        "Hématémèse ou méléna / rectorragies",
+        "Retard de règles / métrorragies chez la femme (GEU)"
+      ],
+      "questions": [
+        {
+          "id": "abdo_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Localisation, début et intensité",
+          "texte_mg": "Aiza amin'ny kibonao marina no marary, ary tampoka ve sa tsikelikely no nanombohany?",
+          "texte_fr": "Où exactement avez-vous mal au ventre, et la douleur a-t-elle débuté brutalement ou progressivement ?",
+          "reformulations_mg": [
+            {
+              "mg": "Tondroy amin'ny tanana hoe aiza no marary indrindra, ary oviana no nanomboka?",
+              "fr": "Montrez avec la main où cela fait le plus mal, et depuis quand ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Eo ambony, eo afovoany, sa any ambany havanana no marary?", "fr": "La douleur est-elle en haut, au milieu ou en bas à droite ?" },
+            { "mg": "Tampoka be ve no nanomboka sa niandalana?", "fr": "A-t-elle débuté brutalement ou progressivement ?" }
+          ],
+          "question_fermee": {
+            "mg": "Tampoka be ve ilay fanaintainana no tonga?",
+            "fr": "Le début a-t-il été brutal ?",
+            "choix": ["Début brutal", "Début progressif", "Épigastrique", "Fosse iliaque droite"]
+          },
+          "reponses_types": [
+            "Douleur épigastrique en barre",
+            "Douleur fosse iliaque droite",
+            "Douleur pelvienne / hypogastrique",
+            "Douleur abdominale diffuse"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "abdo_2",
+          "bloc": "signes_associes",
+          "ordre": 2,
+          "axe_clinique": "Transit, vomissements et hémorragie digestive",
+          "texte_mg": "Mandoa ve ianao, mivalana ve, sa tsy mandeha rivotra na tay mihitsy, sa misy rà?",
+          "texte_fr": "Avez-vous des vomissements, diarrhées, un arrêt des gaz/selles ou du sang ?",
+          "reformulations_mg": [
+            {
+              "mg": "Mbola mivoaka tsara ve ny tay sy ny etotra, sa mijanona tanteraka?",
+              "fr": "Allez-vous encore à la selle et émettez-vous des gaz, ou tout est-il bloqué ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Misy fandoavana ve?", "fr": "Vomissez-vous ?" },
+            { "mg": "Mbola mivoaka ve ny etotra sy ny fivalanana?", "fr": "Y a-t-il arrêt des matières et des gaz ?" }
+          ],
+          "question_fermee": {
+            "mg": "Misy rà ve rehefa mandoa na mivoaka?",
+            "fr": "Y a-t-il du sang dans les vomissements ou les selles ?",
+            "choix": ["Non", "Vomissements alimentaires/bilieux", "Arrêt matières et gaz", "Sang / méléna"]
+          },
+          "reponses_types": [
+            "Vomissements alimentaires",
+            "Diarrhée liquide sans sang",
+            "Arrêt des matières et des gaz",
+            "Aucun trouble du transit"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "abdo_3",
+          "bloc": "antecedents_expositions",
+          "ordre": 3,
+          "axe_clinique": "AINS, alcool, cycles / grossesse possible",
+          "texte_mg": "Nihinana fanafody manala fanaintainana ve ianao, ary (raha vehivavy) manao ahoana ny fadimbolana?",
+          "texte_fr": "Avez-vous pris des anti-inflammatoires/AINS ou alcool, et (si femme) y a-t-il un retard de règles ?",
+          "reformulations_mg": [
+            {
+              "mg": "Raha vehivavy : tara ve ny fadimbolana na misy rà mandeha tsy ara-potoana?",
+              "fr": "Si femme : y a-t-il un retard de règles ou des saignements inhabituels ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Nihinana fanafody marary vanintaolana (AINS) ve?", "fr": "Prise d'anti-inflammatoires récente ?" },
+            { "mg": "Tara ve ny fadimbolana?", "fr": "Retard de règles éventuel ?" }
+          ],
+          "question_fermee": {
+            "mg": "Mety bevohoka ve ianao na tara ve ny fadimbolana?",
+            "fr": "Retard de règles / grossesse possible ?",
+            "choix": ["Non concerné", "Pas de retard de règles", "Retard de règles", "Prise d'AINS / automédication"]
+          },
+          "reponses_types": [
+            "Prise récente d'AINS",
+            "Retard de règles signalé",
+            "Cycles réguliers sans retard",
+            "Antécédent de chirurgie abdominale"
+          ],
+          "est_drapeau_rouge": true
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["Palpation douce puis profonde : défense, contracture", "Signe de Murphy, point de MacBurney", "Touchers pelviens si indiqués", "Orifices herniaires"],
+        "bilans_paracliniques": ["β-HCG chez toute femme en âge de procréer", "NFS, CRP, Lipasémie, Ionogramme", "ASP / Échographie abdomino-pelvienne"],
+        "diagnostics_etiologiques": ["Appendicite aiguë", "Occlusion intestinale", "Ulcère / Gastrite / Perforation", "Grossesse extra-utérine / Torsion", "Colique néphrétique / hépatique"]
+      }
+    },
+    {
+      "id": "od_dyspnee_toux",
+      "motif": "Dyspnée / Toux / Gêne respiratoire",
+      "motsClesMg": ["sempotra", "mikohaka", "tratra", "sarotra miaina", "mihena ny fofonaina"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Installation & Caractères" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Signes de détresse respiratoire" },
+        { "id": "signes_associes", "titre": "Toux, Douleur, Fièvre" },
+        { "id": "antecedents_expositions", "titre": "Asthme, Tabac, Tuberculose, Cœur" }
+      ],
+      "drapeaux_rouges": [
+        "Impossibilité de terminer une phrase (dyspnée de repos)",
+        "Cyanose ou SpO2 < 90%",
+        "Hémoptysie abondante",
+        "Douleur thoracique constrictive ou œdème asymétrique d'un membre inférieur"
+      ],
+      "questions": [
+        {
+          "id": "dysp_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Installation et facteur déclenchant",
+          "texte_mg": "Tampoka ve no nahazo anao ilay fahasarotana miaina sa efa elaela no nihamafy?",
+          "texte_fr": "L'essoufflement est-il apparu brutalement ou progressivement ?",
+          "reformulations_mg": [
+            {
+              "mg": "Rehefa mandeha ihany ve no sempotra sa na mipetraka aza dia sempotra?",
+              "fr": "Êtes-vous essoufflé(e) seulement à l'effort ou même au repos ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Rehefa mandeha sa na mandry aza dia sempotra?", "fr": "À l'effort ou au repos / allongé ?" },
+            { "mg": "Misy sioka ao amin'ny tratra ve?", "fr": "Entendez-vous un sifflement dans la poitrine ?" }
+          ],
+          "question_fermee": {
+            "mg": "Na mipetraka mangina aza ve dia sempotra?",
+            "fr": "Essoufflement présent même au repos ?",
+            "choix": ["À l'effort uniquement", "Au repos / orthopnée", "Apparition brutale", "Sifflements respiratoires"]
+          },
+          "reponses_types": [
+            "Dyspnée d'installation brutale",
+            "Dyspnée progressive d'effort",
+            "Orthopnée (aggravée allongé)",
+            "Sifflements / crise d'asthme"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "dysp_2",
+          "bloc": "signes_associes",
+          "ordre": 2,
+          "axe_clinique": "Toux, expectorations, hémoptysie",
+          "texte_mg": "Mikohaka ve ianao, misy rehoka sa misy rà miaraka aminy, ary misy fanaviana ve?",
+          "texte_fr": "Toussez-vous, y a-t-il des crachats ou du sang, et avez-vous de la fièvre ?",
+          "reformulations_mg": [
+            {
+              "mg": "Rehefa mikohaka ve dia misy rehoka mivoaka sa maina fotsiny? Misy rà ve?",
+              "fr": "La toux ramène-t-elle des crachats ou est-elle sèche ? Y a-t-il du sang ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Misy rehoka mavo na maitso ve?", "fr": "Y a-t-il des crachats purulents ?" },
+            { "mg": "Misy rà ve miaraka amin'ny kohaka?", "fr": "Crachez-vous du sang ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa maherin'ny tapa-bolana ve no nikohaka?",
+            "fr": "Toux évoluant depuis plus de 15 jours ?",
+            "choix": ["Toux aiguë < 15 j", "Toux chronique > 15 j", "Hémoptysie", "Fièvre associée"]
+          },
+          "reponses_types": [
+            "Toux productive purulente + fièvre",
+            "Toux chronique > 2 semaines + amaigrissement",
+            "Hémoptysie signalée",
+            "Toux sèche"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "dysp_3",
+          "bloc": "antecedents_expositions",
+          "ordre": 3,
+          "axe_clinique": "Asthme, tabac, contact tuberculeux",
+          "texte_mg": "Efa voan'ny asma ve ianao, mifoka sigara ve, sa nisy olona nikohaka ela tao an-trano?",
+          "texte_fr": "Êtes-vous asthmatique, fumeur(se) ou y a-t-il un contage tuberculeux dans l'entourage ?",
+          "reformulations_mg": [
+            {
+              "mg": "Efa nampiasa fanafody tifitra (ventoline) ve ianao taloha?",
+              "fr": "Avez-vous déjà utilisé un inhalateur contre l'asthme auparavant ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Mifoka sigara ve ianao?", "fr": "Fumez-vous ?" },
+            { "mg": "Efa narary tratra na raboka (TB) ve taloha?", "fr": "Antécédent respiratoire ou tuberculose ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa fantatra hoe misy asma na aretim-po ve ianao?",
+            "fr": "Asthme ou cardiopathie connue ?",
+            "choix": ["Asthme connu", "Cardiopathie connue", "Tabagisme actif", "Contage TB"]
+          },
+          "reponses_types": [
+            "Asthme connu",
+            "Tabagisme actif / sevré",
+            "Contage tuberculeux possible",
+            "Aucun antécédent respiratoire connu"
+          ],
+          "est_drapeau_rouge": false
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["FR, SpO2, tirage, cyanose, balancement thoraco-abdominal", "Auscultation : râles crépitants, sibilants, diminution murmure vésiculaire", "OMI, turgescence jugulaire"],
+        "bilans_paracliniques": ["Radiographie thoracique", "Gaz du sang / SpO2", "Crachats BAAR / GeneXpert si toux > 15 j", "ECG / D-dimères / BNP selon contexte"],
+        "diagnostics_etiologiques": ["Crise d'asthme / BPCO", "Pneumopathie aiguë", "Tuberculose pulmonaire", "OAP cardiogénique", "Embolie pulmonaire"]
+      }
+    },
+    {
+      "id": "od_cephalee_neuro",
+      "motif": "Céphalées / Troubles neurologiques",
+      "motsClesMg": ["marary andoha", "loha", "fanina", "malemy", "fanintona", "tsy mahatsiaro tena"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Installation & Profil" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Signes d'alerte neurologiques" },
+        { "id": "signes_associes", "titre": "Déficit focal, Fièvre, Vision" },
+        { "id": "antecedents_expositions", "titre": "HTA, Traumatisme, Crises" }
+      ],
+      "drapeaux_rouges": [
+        "Céphalée brutale « en coup de tonnerre »",
+        "Déficit moteur/sensitif brutal d'un hémicorps ou trouble de la parole (AVC)",
+        "Fièvre + raideur de nuque ou troubles de conscience",
+        "Traumatisme crânien récent ou crise convulsive"
+      ],
+      "questions": [
+        {
+          "id": "neur_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Installation brutale vs progressive",
+          "texte_mg": "Tampoka tao anatin'ny iray segondra ve no narary mafy ny loha sa tsikelikely?",
+          "texte_fr": "La douleur à la tête est-elle survenue brutalement en quelques secondes ou progressivement ?",
+          "reformulations_mg": [
+            {
+              "mg": "Tahaka ny hoe voatifitra tampoka ve ilay aretin'andoha sa nitombo tsikelikely?",
+              "fr": "Est-ce venu comme un coup de tonnerre brutal ou peu à peu ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Tampoka be ve no nanombohany?", "fr": "Le début a-t-il été brutal ?" },
+            { "mg": "Efa nahatsapa ohatra izao ve ianao taloha?", "fr": "Avez-vous déjà eu ce type de mal de tête ?" }
+          ],
+          "question_fermee": {
+            "mg": "Tampoka be ve no nanombohan'ny aretin'andoha?",
+            "fr": "Céphalée brutale en coup de tonnerre ?",
+            "choix": ["Début brutal (alerte)", "Début progressif", "Céphalée habituelle connue", "Aggravation progressive"]
+          },
+          "reponses_types": [
+            "Céphalée brutale inhabituelle",
+            "Céphalée progressive depuis plusieurs jours",
+            "Céphalée pulsatile type migraineux"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "neur_2",
+          "bloc": "gravite_drapeaux_rouges",
+          "ordre": 2,
+          "axe_clinique": "Déficit focal, langage, conscience, convulsions",
+          "texte_mg": "Misy malemy tampoka ve ny tanana na tongotra ilany, sarotra miteny, sa manjavozavo ny maso?",
+          "texte_fr": "Y a-t-il une faiblesse d'un côté du corps, un trouble de la parole ou un trouble visuel ?",
+          "reformulations_mg": [
+            {
+              "mg": "Mbola mahavita manainga ny tanana sy tongotra roa tsara ve sa misy malemy?",
+              "fr": "Pouvez-vous bouger normalement les deux bras et les deux jambes ou un côté est-il faible ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Misy malemy ny ilany iray ve?", "fr": "Faiblesse d'un hémicorps ?" },
+            { "mg": "Sarotra ny miteny na manadino teny ve?", "fr": "Difficulté à parler ?" }
+          ],
+          "question_fermee": {
+            "mg": "Misy tsy fahafehezana na fahalemena amin'ny tanana/tongotra iray ve?",
+            "fr": "Déficit moteur ou trouble de la parole ?",
+            "choix": ["Non", "Faiblesse hémicorps", "Trouble de la parole", "Troubles visuels / diplopie"]
+          },
+          "reponses_types": [
+            "Déficit moteur brutal d'un côté",
+            "Trouble du langage / dysarthrie",
+            "Aucun déficit neurologique focal"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "neur_3",
+          "bloc": "antecedents_expositions",
+          "ordre": 3,
+          "axe_clinique": "HTA, traumatisme crânien, épilepsie",
+          "texte_mg": "Manana tosi-drà ambony (HTA) ve ianao, sa nisy dona tamin'ny loha tato ho ato?",
+          "texte_fr": "Êtes-vous hypertendu(e), ou y a-t-il eu un traumatisme crânien récent ?",
+          "reformulations_mg": [
+            {
+              "mg": "Efa nianjera na voadona tamin'ny loha ve ianao tato ho ato, na mihinana fanafody HTA?",
+              "fr": "Avez-vous eu un choc à la tête ou prenez-vous un traitement pour la tension ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Manana HTA ve ianao?", "fr": "Hypertension connue ?" },
+            { "mg": "Voadona tamin'ny loha ve?", "fr": "Traumatisme crânien récent ?" }
+          ],
+          "question_fermee": {
+            "mg": "Nisy dona tamin'ny loha ve tato ho ato?",
+            "fr": "Notion de traumatisme crânien récent ?",
+            "choix": ["Non", "HTA connue", "Traumatisme crânien", "Épilepsie connue"]
+          },
+          "reponses_types": [
+            "HTA connue mal suivie",
+            "Traumatisme crânien récent",
+            "Épilepsie connue",
+            "Aucun antécédent particulier"
+          ],
+          "est_drapeau_rouge": false
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["Score de Glasgow (GCS), pupilles, déficit moteur/sensitif", "Paires crâniennes, syndrome cérébelleux", "Syndrome méningé, TA aux deux bras"],
+        "bilans_paracliniques": ["TDM cérébrale sans injection en urgence si brutale ou déficit", "Glycémie capillaire systématique", "Ponction lombaire si syndrome méningé (après imagerie si indiquée)"],
+        "diagnostics_etiologiques": ["AVC ischémique ou hémorragique", "Hémorragie méningée", "Méningite / Méningo-encéphalite", "Crise migraineuse / Céphalée de tension", "Crise convulsive / État post-critique"]
+      }
+    },
+    {
+      "id": "od_douleur_thoracique",
+      "motif": "Douleur thoracique",
+      "motsClesMg": ["marary tratra", "tratra", "manindrona tratra", "mihenjana tratra"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Caractère & Irradiation" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Signes coronariens / détresse" },
+        { "id": "antecedents_expositions", "titre": "Facteurs de risque CV" }
+      ],
+      "drapeaux_rouges": [
+        "Douleur rétrosternale constrictive irradiant bras/mâchoire > 20 min",
+        "Sueurs froides, malaise, lipothymie, dyspnée aiguë",
+        "Asymétrie tensionnelle ou pouls absent"
+      ],
+      "questions": [
+        {
+          "id": "thor_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Siège, type constrictif et irradiation",
+          "texte_mg": "Manindrona sa manery mafy eo afovoan'ny tratra ve, ary miparitaka any amin'ny sandry na valanorano?",
+          "texte_fr": "La douleur serre-t-elle le milieu de la poitrine et irradie-t-elle vers le bras ou la mâchoire ?",
+          "reformulations_mg": [
+            {
+              "mg": "Ohatra ny misy zavatra mavesatra manindry eo amin'ny tratra ve, sa manindrona rehefa miaina lalina?",
+              "fr": "Est-ce comme un poids qui serre la poitrine ou un point qui pique à l'inspiration ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Manery eo afovoan'ny tratra ve?", "fr": "Sensation d'étau / oppression rétrosternale ?" },
+            { "mg": "Mandeha any amin'ny sandry na lamosina ve?", "fr": "Irradiation vers le bras ou le dos ?" }
+          ],
+          "question_fermee": {
+            "mg": "Miaraka amin'ny hatsembohana mangatsiaka na fanina ve?",
+            "fr": "Y a-t-il des sueurs froides ou un malaise ?",
+            "choix": ["Constrictive rétrosternale", "Point de côté respiratoire", "Sueurs / malaise", "Soulagée penché en avant"]
+          },
+          "reponses_types": [
+            "Douleur constrictive rétrosternale",
+            "Irradiation bras gauche / mâchoire",
+            "Douleur basithoracique augmentée à l'inspiration"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "thor_2",
+          "bloc": "antecedents_expositions",
+          "ordre": 2,
+          "axe_clinique": "Facteurs de risque cardiovasculaire",
+          "texte_mg": "Manana HTA, diabète, kôlesterôla ambony, na mifoka sigara ve ianao?",
+          "texte_fr": "Avez-vous une hypertension, un diabète, du cholestérol ou un tabagisme ?",
+          "reformulations_mg": [
+            {
+              "mg": "Misy aretim-po, tosi-drà ambony, na diabeta ve ianao na ny fianakaviana?",
+              "fr": "Avez-vous une maladie cardiaque, de la tension ou du diabète ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Manana HTA na diabeta ve?", "fr": "HTA ou diabète ?" },
+            { "mg": "Mifoka sigara ve?", "fr": "Tabagisme ?" }
+          ],
+          "question_fermee": {
+            "mg": "Efa nisy aretim-po na HTA ve teo aloha?",
+            "fr": "Antécédent cardiaque ou HTA ?",
+            "choix": ["HTA", "Diabète", "Tabagisme", "Aucun FDRCV connu"]
+          },
+          "reponses_types": [
+            "HTA + Tabagisme",
+            "Diabète connu",
+            "Aucun facteur de risque connu"
+          ],
+          "est_drapeau_rouge": false
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["TA aux deux bras, FC, SpO2, signes d'insuffisance cardiaque", "Auscultation cardiaque et pulmonaire", "Mollets (signes de TVP)"],
+        "bilans_paracliniques": ["ECG 18 dérivations en urgence (< 10 min)", "Troponine, D-dimères, Radiographie thoracique"],
+        "diagnostics_etiologiques": ["Syndrome coronarien aigu (SCA)", "Embolie pulmonaire", "Dissection aortique", "Péricardite", "Pneumothorax"]
+      }
+    },
+    {
+      "id": "od_trouble_comportement_psy",
+      "motif": "Trouble du comportement / Agitation / Insomnie",
+      "motsClesMg": ["tsy matory", "miteny irery", "mivezivezy", "tezitra", "mahita zavatra", "korontana"],
+      "blocs": [
+        { "id": "chronologie", "titre": "Début, Sommeil & Comportement" },
+        { "id": "signes_associes", "titre": "Perceptions, Discours & Instincts" },
+        { "id": "gravite_drapeaux_rouges", "titre": "Risque suicidaire, Agitation & Somatique" },
+        { "id": "antecedents_expositions", "titre": "Toxiques, ATCD psy & Traitements" }
+      ],
+      "drapeaux_rouges": [
+        "Idées suicidaires actives ou passage à l'acte récent",
+        "Hétéro-agressivité dangereuse ou agitation sévère",
+        "Fièvre + confusion aiguë (penser toujours à une cause organique !)",
+        "Intoxication aiguë ou syndrome de sevrage sévère"
+      ],
+      "questions": [
+        {
+          "id": "psy_1",
+          "bloc": "chronologie",
+          "ordre": 1,
+          "axe_clinique": "Début du changement de comportement et sommeil",
+          "texte_mg": "Oviana no nanomboka niova ny fitondran-tenany, ary mbola mahita tory tsara ve amin'ny alina?",
+          "texte_fr": "Depuis quand le comportement a-t-il changé, et arrive-t-il(elle) encore à dormir la nuit ?",
+          "reformulations_mg": [
+            {
+              "mg": "Firy alina izay no tsy nahita tory izy, ary inona no zavatra voalohany niova taminy?",
+              "fr": "Depuis combien de nuits ne dort-il(elle) plus, et quel a été le premier changement observé ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Oviana no nanomboka tsy natory amin'ny alina?", "fr": "Depuis quand ne dort-il/elle plus ?" },
+            { "mg": "Mivezivezy na tsy mipetraka tsara ve amin'ny alina?", "fr": "Déambule-t-il/elle la nuit ?" }
+          ],
+          "question_fermee": {
+            "mg": "Tsy natory mihitsy ve izy tato ho ato?",
+            "fr": "Insomnie totale récente ?",
+            "choix": ["Insomnie totale", "Réveils / sommeil réduit", "Déambulation nocturne", "Sommeil normal"]
+          },
+          "reponses_types": [
+            "Insomnie totale depuis plusieurs nuits",
+            "Déambulation nocturne et agitation",
+            "Début progressif sur quelques semaines",
+            "Début brutal après un stress ou prise toxique"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "psy_2",
+          "bloc": "signes_associes",
+          "ordre": 2,
+          "axe_clinique": "Hallucinations / propos inhabituels / alimentation",
+          "texte_mg": "Miteny irery ve izy, mahita na maheno zavatra tsy hitan'ny hafa, ary mbola misakafo tsara ve?",
+          "texte_fr": "Parle-t-il(elle) seul(e), voit/entend-il(elle) des choses inhabituelles, et mange-t-il(elle) ?",
+          "reformulations_mg": [
+            {
+              "mg": "Misy feo reny na zavatra hitany ve nefa tsy misy olona eo? Mihinana sakafo sy rano ve?",
+              "fr": "Entend-il(elle) des voix ou voit-il(elle) des choses ? Accepte-t-il(elle) de manger et boire ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Miteny irery na miresaka amin'ny tsy hita maso ve?", "fr": "Soliloque ou attitude d'écoute ?" },
+            { "mg": "Mandà sakafo na rano ve?", "fr": "Refus alimentaire ou hydrique ?" }
+          ],
+          "question_fermee": {
+            "mg": "Mbola misakafo sy misotro rano tsara ve izy?",
+            "fr": "Alimentation et hydratation conservées ?",
+            "choix": ["Alimentation conservée", "Refus alimentaire partiel", "Refus total", "Soliloque / visions rapportées"]
+          },
+          "reponses_types": [
+            "Soliloque et propos incohérents rapportés",
+            "Perceptions sensorielles anormales (visions/voix)",
+            "Refus alimentaire partiel",
+            "Appétit conservé"
+          ],
+          "est_drapeau_rouge": false
+        },
+        {
+          "id": "psy_3",
+          "bloc": "gravite_drapeaux_rouges",
+          "ordre": 3,
+          "axe_clinique": "Dangerosité, idées suicidaires et recherche d'organicité (fièvre)",
+          "texte_mg": "Efa niteny ho faty na handratra ny tenany na ny manodidina ve izy, ary mafana ny vatana ve?",
+          "texte_fr": "Y a-t-il eu des propos suicidaires, une agressivité, et y a-t-il de la fièvre ?",
+          "reformulations_mg": [
+            {
+              "mg": "Nisy fihetsika mampidi-doza ve (nikapoka olona na nitady hanisy ratsy ny tenany)? Mafana ve ny vatany?",
+              "fr": "Y a-t-il eu des gestes dangereux contre soi ou les autres ? A-t-il(elle) de la fièvre ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Nisy eritreritra na fiteny hoe te ho faty ve?", "fr": "Idées ou propos suicidaires ?" },
+            { "mg": "Mafana na nanavy ve izy?", "fr": "Fièvre associée ?" }
+          ],
+          "question_fermee": {
+            "mg": "Nisy fikasana hanisy ratsy ny tenany na ny hafa ve?",
+            "fr": "Risque auto- ou hétéro-agressif ?",
+            "choix": ["Non", "Idées suicidaires", "Hétéro-agressivité", "Fièvre associée (alerte organique)"]
+          },
+          "reponses_types": [
+            "Hétéro-agressivité verbale ou physique",
+            "Idées suicidaires verbalisées",
+            "Sans fièvre (apyrétique)",
+            "Fièvre présente (bilan organique urgent)"
+          ],
+          "est_drapeau_rouge": true
+        },
+        {
+          "id": "psy_4",
+          "bloc": "antecedents_expositions",
+          "ordre": 4,
+          "axe_clinique": "Alcool, cannabis (rongony), traitements antérieurs, fanafody",
+          "texte_mg": "Misotro toaka na mifoka rongony ve izy, ary efa nitsabo tena teto na nihinana fanafody ve?",
+          "texte_fr": "Consomme-t-il(elle) alcool ou cannabis, et y a-t-il des antécédents/traitements psychiatriques ou fanafody ?",
+          "reformulations_mg": [
+            {
+              "mg": "Efa nisy aretina toy izao ve taloha, sa mihinana fanafody na zava-mahadomelina?",
+              "fr": "Y a-t-il déjà eu un épisode semblable, des médicaments ou des substances ?"
+            }
+          ],
+          "questions_decoupees": [
+            { "mg": "Misotro toaka na mifoka rongony (cannabis) ve?", "fr": "Consommation d'alcool ou cannabis ?" },
+            { "mg": "Efa nisy fitsaboana ara-tsaina na fanafody taloha ve?", "fr": "Suivi ou hospitalisation antérieure ?" }
+          ],
+          "question_fermee": {
+            "mg": "Nijanona tampoka tamin'ny fanafody na toaka ve izy tato ho ato?",
+            "fr": "Arrêt récent d'un traitement ou d'un toxique ?",
+            "choix": ["Rupture thérapeutique", "Alcool / Rongony", "Premier épisode", "Prise de fanafody / tambavy"]
+          },
+          "reponses_types": [
+            "Rupture de traitement psychiatrique antérieur",
+            "Consommation d'alcool / cannabis",
+            "Premier épisode rapporté",
+            "Consultation préalable avec traitement prescrit non pris"
+          ],
+          "est_drapeau_rouge": false
+        }
+      ],
+      "aide_memoire": {
+        "signes_physiques": ["Éliminer une organicité d'abord : T°, glycémie, SpO2, examen neurologique", "Présentation, contact, cours et contenu de la pensée, affects", "Signes de déshydratation si refus alimentaire"],
+        "bilans_paracliniques": ["Glycémie capillaire, Ionogramme, Calcémie, TSH", "NFS, CRP, Bilan hépatique/rénal", "Toxiques urinaires / TDM cérébrale si atypie ou déficit"],
+        "diagnostics_etiologiques": ["Trouble psychotique bref / Décompensation schizophrénique", "Épisode maniaque / Trouble bipolaire", "Syndrome confusionnel organique / Toxique", "État de sevrage alcoolique"]
+      }
+    }
+  ]
+}

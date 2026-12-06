@@ -1,6 +1,6 @@
 {
   "name": "MedObs — Suivi Clinique & Neuro-Psychiatrie",
   "description": "Application hospitalière d'observations médicales, suivi des salles et lits, évolutions quotidiennes et messagerie clinique.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -51,6 +51,12 @@ import {
   toggleToxDetails,
 } from './observation';
 import {
+  exportSerializableInterrogatoireData,
+  hydrateInterrogatoireFromPatient,
+  initBilingualInterrogatoireModule,
+  maybePromptMandatoryVoicePurge,
+} from './bilingualInterrogatoire';
+import {
   initCalculatorsModule,
   openCalculatorInFullView,
   renderFullCalculatorsView,
@@ -712,6 +718,7 @@ function collectClinicalDetailsFromForm(): PatientClinicalDetails {
     omAffFree: getValue('om-aff-free'),
 
     customZoneValues: collectCustomZoneValues(),
+    bilingualInterrogatoire: exportSerializableInterrogatoireData(),
   };
 }
 
@@ -846,6 +853,7 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   renderEvoHistoryList(patient);
   renderVitalSignScoresLive();
   renderObsInlineCalculator();
+  hydrateInterrogatoireFromPatient(patient);
 }
 
 export function handleFormPatientStatusChange(): void {
@@ -1112,6 +1120,7 @@ export async function saveCurrentPatient(silent = false): Promise<PatientRecord>
   setText('form-save-status-badge', isOfflineMode() ? 'Enregistré (Local)' : 'Synchronisé');
   if (!silent) {
     showToast('Dossier patient enregistré');
+    await maybePromptMandatoryVoicePurge();
   }
   return collected;
 }
@@ -2600,6 +2609,12 @@ export function initMedObsApp(): void {
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       renderVitalSignScoresLive();
     });
+  });
+
+  initBilingualInterrogatoireModule({
+    onSaveRequested: () => {
+      void saveCurrentPatient(false);
+    },
   });
 
   initCalculatorsModule({

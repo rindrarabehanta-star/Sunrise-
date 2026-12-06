@@ -1,0 +1,1906 @@
+import { buildObservationFromFormOrPatient, isServerSideGeminiSelected } from './observation';
+import odProtocolsJson from './od_protocols.json';
+import type {
+  AntecedentCategorie,
+  InterrogatoireBilingueData,
+  NoteHorsCadreItem,
+  OdProtocol,
+  OdQuestionItem,
+  PatientRecord,
+  QuestionPonctuelleEntry,
+  StructuredAntecedentItem,
+} from './types';
+import { $, $input, escapeHtml, getValue, setValue, showToast } from './utils';
+
+interface RecentragePhrase {
+  id: string;
+  contexte: string;
+  mg: string;
+  fr: string;
+}
+
+interface OdProtocolsReferential {
+  version: string;
+  recentrage_global: RecentragePhrase[];
+  protocols: OdProtocol[];
+}
+
+const REFERENTIAL = odProtocolsJson as OdProtocolsReferential;
+
+const ATCD_CATEGORIES: Array<{ id: AntecedentCategorie; label: string; icon: string }> = [
+  { id: 'medicaux', label: 'Médicaux', icon: 'fa-heart-pulse' },
+  { id: 'chirurgicaux_hospitalisations', label: 'Chirurgicaux & Hospitalisations', icon: 'fa-hospital' },
+  { id: 'traitements_recents', label: 'Traitements récents / Fanafody', icon: 'fa-pills' },
+  { id: 'allergies_intolerances', label: 'Allergies & Intolérances', icon: 'fa-triangle-exclamation' },
+  { id: 'terrain_mode_de_vie', label: 'Terrain & Mode de vie', icon: 'fa-person' },
+];
+
+const MAX_RECORDING_SECONDS = 20;
+
+interface EphemeralVoiceCapture {
+  id: string;
+  blob: Blob;
+  url: string;
+  mimeType: string;
+  durationSec: number;
+  questionId?: string;
+  rawTranscript: string;
+  frenchTranslation: string;
+  clinicalSummaryFr: string;
+  createdAtLabel: string;
+  status: 'transcribing' | 'ready' | 'error';
+  errorMsg?: string;
+}
+
+interface VoiceBufferState {
+  micEnabled: boolean;
+  isRecording: boolean;
+  recordingTarget: 'question' | 'libre' | null;
+  secondsElapsed: number;
+  timerInterval?: ReturnType<typeof setInterval>;
+  mediaRecorder: MediaRecorder | null;
+  mediaStream: MediaStream | null;
+  chunks: Blob[];
+  captures: EphemeralVoiceCapture[];
+  lastError: string;
+}
+
+interface BilingualModuleRuntimeState {
+  data: InterrogatoireBilingueData;
+  activeTab: 'texte' | 'vocale';
+  selectedQuestionId: string | null;
+  showQuestionsDrawer: boolean;
+  showReformulatePanel: boolean;
+  showRecentrage: boolean;
+  showAideMemoire: boolean;
+  bruitEcarteCount: number;
+  aiBusy: boolean;
+  aiErrorMessage: string;
+  manualAtcdDraftCat: AntecedentCategorie;
+  manualAtcdDraftText: string;
+  questionKeywordDraft: string;
+  onPatientSavedCallback?: (() => void) | null;
+}
+
+export function createEmptyInterrogatoireData(): InterrogatoireBilingueData {
+  return {
+    statut: 'en_cours',
+    motifEntree: '',
+    odActiveId: '',
+    historiqueOdIds: [],
+    brouillonLibre: '',
+    questionsPonctuelles: [],
+    hdm: {
+      brouillonTexte: '',
+      texteCorrige: '',
+      texteInjecte: '',
+    },
+    antecedents: [],
+    notesHorsCadre: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const runtime: BilingualModuleRuntimeState = {
+  data: createEmptyInterrogatoireData(),
+  activeTab: 'texte',
+  selectedQuestionId: null,
+  showQuestionsDrawer: true,
+  showReformulatePanel: false,
+  showRecentrage: false,
+  showAideMemoire: false,
+  bruitEcarteCount: 0,
+  aiBusy: false,
+  aiErrorMessage: '',
+  manualAtcdDraftCat: 'medicaux',
+  manualAtcdDraftText: '',
+  questionKeywordDraft: '',
+  onPatientSavedCallback: null,
+};
+
+const voiceBuffer: VoiceBufferState = {
+  micEnabled: false,
+  isRecording: false,
+  recordingTarget: null,
+  secondsElapsed: 0,
+  mediaRecorder: null,
+  mediaStream: null,
+  chunks: [],
+  captures: [],
+  lastError: '',
+};
+
+let lifecycleBound = false;
+let pendingPurgeResolve: (() => void) | null = null;
+
+function getSelectedGeminiModel(): string {
+  const raw = getValue('openrouter-model') || 'google|gemini-4-hydrogen';
+  const [provider, model] = raw.split('|');
+  return provider === 'google' && model ? model : 'gemini-4-hydrogen';
+}
+
+function normalizeText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function getActiveProtocol(): OdProtocol | null {
+  if (!runtime.data.odActiveId) return null;
+  return REFERENTIAL.protocols.find((p) => p.id === runtime.data.odActiveId) || null;
+}
+
+function getSelectedQuestion(): OdQuestionItem | null {
+  const proto = getActiveProtocol();
+  if (!proto || !runtime.selectedQuestionId) return null;
+  return proto.questions.find((q) => q.id === runtime.selectedQuestionId) || null;
+}
+
+function getOrCreateQuestionEntry(q: OdQuestionItem, odId: string): QuestionPonctuelleEntry {
+  let entry = runtime.data.questionsPonctuelles.find((item) => item.questionId === q.id);
+  if (!entry) {
+    entry = {
+      questionId: q.id,
+      odId,
+      axeClinique: q.axe_clinique,
+      statut: 'consultee',
+      nbReformulations: 0,
+      valeurFr: '',
+      notesBrutes: '',
+      injecteeDansBrouillon: false,
+    };
+    runtime.data.questionsPonctuelles.push(entry);
+  }
+  return entry;
+}
+
+function appendToBrouillon(snippet: string): void {
+  const clean = snippet.trim();
+  if (!clean) return;
+  const current = runtime.data.brouillonLibre.trim();
+  runtime.data.brouillonLibre = current ? `${current}\n${clean}` : clean;
+  runtime.data.hdm.brouillonTexte = runtime.data.brouillonLibre;
+  if (!runtime.data.hdm.texteCorrige.trim()) {
+    runtime.data.hdm.texteCorrige = runtime.data.brouillonLibre;
+  }
+  runtime.data.updatedAt = new Date().toISOString();
+}
+
+export function hasPendingVoiceData(): boolean {
+  return (
+    voiceBuffer.isRecording ||
+    voiceBuffer.captures.length > 0 ||
+    voiceBuffer.chunks.length > 0 ||
+    Boolean(voiceBuffer.mediaStream)
+  );
+}
+
+function stopMediaStreamTracks(): void {
+  if (voiceBuffer.timerInterval) {
+    clearInterval(voiceBuffer.timerInterval);
+    voiceBuffer.timerInterval = undefined;
+  }
+  if (voiceBuffer.mediaRecorder && voiceBuffer.mediaRecorder.state !== 'inactive') {
+    try {
+      voiceBuffer.mediaRecorder.stop();
+    } catch {
+      // ignore
+    }
+  }
+  voiceBuffer.mediaRecorder = null;
+  if (voiceBuffer.mediaStream) {
+    voiceBuffer.mediaStream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // ignore
+      }
+    });
+    voiceBuffer.mediaStream = null;
+  }
+  voiceBuffer.isRecording = false;
+  voiceBuffer.recordingTarget = null;
+  voiceBuffer.secondsElapsed = 0;
+  voiceBuffer.chunks = [];
+}
+
+export function purgeAllVoiceDataNow(silent = false): void {
+  stopMediaStreamTracks();
+  voiceBuffer.captures.forEach((cap) => {
+    try {
+      URL.revokeObjectURL(cap.url);
+    } catch {
+      // ignore
+    }
+  });
+  voiceBuffer.captures = [];
+  voiceBuffer.lastError = '';
+  voiceBuffer.micEnabled = false;
+  renderBilingualInterrogatoire();
+  if (!silent) {
+    showToast('Toutes les saisies vocales temporaires ont été définitivement effacées');
+  }
+}
+
+export function cleanupVoiceOnSessionExit(): void {
+  purgeAllVoiceDataNow(true);
+  closeVoicePurgeModalDirect();
+}
+
+function closeVoicePurgeModalDirect(): void {
+  const modal = $('voice-purge-modal');
+  if (modal) modal.classList.add('hidden');
+  pendingPurgeResolve = null;
+}
+
+export function confirmMandatoryVoicePurge(): void {
+  purgeAllVoiceDataNow(true);
+  const modal = $('voice-purge-modal');
+  if (modal) modal.classList.add('hidden');
+  showToast('Saisies vocales purgées avec succès');
+  const cb = pendingPurgeResolve;
+  pendingPurgeResolve = null;
+  if (cb) cb();
+}
+
+export function maybePromptMandatoryVoicePurge(reasonText?: string): Promise<void> {
+  if (!hasPendingVoiceData()) {
+    return Promise.resolve();
+  }
+  const modal = $('voice-purge-modal');
+  if (!modal) {
+    purgeAllVoiceDataNow(true);
+    return Promise.resolve();
+  }
+  const msgEl = $('voice-purge-modal-detail');
+  if (msgEl) {
+    msgEl.textContent =
+      reasonText ||
+      `L'observation écrite a bien été enregistrée. ${voiceBuffer.captures.length} enregistrement(s)/transcription(s) vocale(s) temporaire(s) restent en mémoire vive et doivent être purgés maintenant.`;
+  }
+  modal.classList.remove('hidden');
+  return new Promise<void>((resolve) => {
+    pendingPurgeResolve = resolve;
+  });
+}
+
+export function hydrateInterrogatoireFromPatient(patient: PatientRecord | null | undefined): void {
+  // Always clear ephemeral audio when switching patient files
+  purgeAllVoiceDataNow(true);
+  const saved = patient?.clinicalDetails?.bilingualInterrogatoire;
+  const fresh = createEmptyInterrogatoireData();
+  if (saved) {
+    runtime.data = {
+      statut: saved.statut || 'en_cours',
+      motifEntree: saved.motifEntree || patient?.motif || '',
+      odActiveId: saved.odActiveId || '',
+      historiqueOdIds: Array.isArray(saved.historiqueOdIds) ? [...saved.historiqueOdIds] : [],
+      brouillonLibre: saved.brouillonLibre || '',
+      questionsPonctuelles: Array.isArray(saved.questionsPonctuelles)
+        ? saved.questionsPonctuelles.map((q) => ({ ...q }))
+        : [],
+      hdm: {
+        brouillonTexte: saved.hdm?.brouillonTexte || saved.brouillonLibre || '',
+        texteCorrige: saved.hdm?.texteCorrige || saved.hdm?.brouillonTexte || '',
+        texteInjecte: saved.hdm?.texteInjecte || '',
+      },
+      antecedents: Array.isArray(saved.antecedents)
+        ? saved.antecedents.map((a) => ({ ...a }))
+        : [],
+      notesHorsCadre: Array.isArray(saved.notesHorsCadre)
+        ? saved.notesHorsCadre.map((n) => ({ ...n }))
+        : [],
+      modeleObservationCible: saved.modeleObservationCible
+        ? { ...saved.modeleObservationCible }
+        : undefined,
+      updatedAt: saved.updatedAt || new Date().toISOString(),
+    };
+  } else {
+    fresh.motifEntree = patient?.motif || '';
+    fresh.hdm.brouillonTexte = patient?.hdm || '';
+    fresh.hdm.texteCorrige = patient?.hdm || '';
+    runtime.data = fresh;
+  }
+
+  const proto = getActiveProtocol();
+  runtime.selectedQuestionId = proto?.questions?.[0]?.id || null;
+  runtime.showReformulatePanel = false;
+  runtime.aiErrorMessage = '';
+  runtime.questionKeywordDraft = '';
+  renderBilingualInterrogatoire();
+}
+
+export function exportSerializableInterrogatoireData(): InterrogatoireBilingueData {
+  return {
+    statut: runtime.data.statut,
+    motifEntree: runtime.data.motifEntree,
+    odActiveId: runtime.data.odActiveId,
+    historiqueOdIds: [...runtime.data.historiqueOdIds],
+    brouillonLibre: runtime.data.brouillonLibre,
+    questionsPonctuelles: runtime.data.questionsPonctuelles.map((q) => ({ ...q })),
+    hdm: { ...runtime.data.hdm },
+    antecedents: runtime.data.antecedents.map((a) => ({ ...a })),
+    notesHorsCadre: runtime.data.notesHorsCadre.map((n) => ({ ...n })),
+    modeleObservationCible: runtime.data.modeleObservationCible
+      ? { ...runtime.data.modeleObservationCible }
+      : undefined,
+    updatedAt: runtime.data.updatedAt || new Date().toISOString(),
+  };
+}
+
+function selectOdProtocol(newOdId: string): void {
+  const prevId = runtime.data.odActiveId;
+  if (prevId && prevId !== newOdId && !runtime.data.historiqueOdIds.includes(prevId)) {
+    runtime.data.historiqueOdIds.push(prevId);
+  }
+  runtime.data.odActiveId = newOdId;
+  const proto = getActiveProtocol();
+  if (proto && !runtime.data.motifEntree.trim()) {
+    runtime.data.motifEntree = proto.motif;
+  }
+  runtime.selectedQuestionId = proto?.questions?.[0]?.id || null;
+  runtime.showReformulatePanel = false;
+  runtime.questionKeywordDraft = '';
+  runtime.data.updatedAt = new Date().toISOString();
+  renderBilingualInterrogatoire();
+}
+
+function matchMotifKeywordToProtocol(query: string): OdProtocol | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return null;
+  for (const proto of REFERENTIAL.protocols) {
+    if (proto.motif.toLowerCase().includes(q)) return proto;
+    if (proto.motsClesMg.some((kw) => q.includes(kw.toLowerCase()) || kw.toLowerCase().includes(q))) {
+      return proto;
+    }
+  }
+  return null;
+}
+
+function selectQuestionSafely(questionId: string): void {
+  // Anti-faux clic: selection ONLY highlights the question and NEVER starts recording
+  runtime.selectedQuestionId = questionId;
+  runtime.showReformulatePanel = false;
+  runtime.questionKeywordDraft = '';
+  const proto = getActiveProtocol();
+  const q = proto?.questions.find((item) => item.id === questionId);
+  if (proto && q) {
+    getOrCreateQuestionEntry(q, proto.id);
+  }
+  renderBilingualInterrogatoire();
+}
+
+function triggerIncomprehensionReformulate(): void {
+  const proto = getActiveProtocol();
+  const q = getSelectedQuestion();
+  if (!proto || !q) return;
+  const entry = getOrCreateQuestionEntry(q, proto.id);
+  entry.nbReformulations += 1;
+  runtime.showReformulatePanel = !runtime.showReformulatePanel;
+  runtime.data.updatedAt = new Date().toISOString();
+  renderBilingualInterrogatoire();
+}
+
+function noteActiveQuestionAnswer(text: string, addToDraft = true): void {
+  const proto = getActiveProtocol();
+  const q = getSelectedQuestion();
+  const clean = text.trim();
+  if (!clean) {
+    showToast('Saisissez ou choisissez une réponse avant de noter');
+    return;
+  }
+  if (proto && q) {
+    const entry = getOrCreateQuestionEntry(q, proto.id);
+    entry.statut = 'notee';
+    entry.valeurFr = entry.valeurFr ? `${entry.valeurFr} ; ${clean}` : clean;
+    entry.notesBrutes = clean;
+    if (addToDraft) {
+      appendToBrouillon(`• [${q.axe_clinique}] ${clean}`);
+      entry.injecteeDansBrouillon = true;
+    }
+  } else if (addToDraft) {
+    appendToBrouillon(`• ${clean}`);
+  }
+  runtime.questionKeywordDraft = '';
+  runtime.data.updatedAt = new Date().toISOString();
+  renderBilingualInterrogatoire();
+  showToast('Réponse notée dans le brouillon');
+}
+
+function skipActiveQuestion(): void {
+  const proto = getActiveProtocol();
+  const q = getSelectedQuestion();
+  if (!proto || !q) return;
+  const entry = getOrCreateQuestionEntry(q, proto.id);
+  entry.statut = 'passee';
+  const idx = proto.questions.findIndex((item) => item.id === q.id);
+  const nextQ = proto.questions[idx + 1] || null;
+  if (nextQ) {
+    runtime.selectedQuestionId = nextQ.id;
+  }
+  runtime.showReformulatePanel = false;
+  runtime.questionKeywordDraft = '';
+  renderBilingualInterrogatoire();
+}
+
+async function ensureMicEnabled(): Promise<boolean> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    voiceBuffer.lastError =
+      "Capture audio navigateur indisponible sur cet appareil. Utilisez le brouillon texte ou la saisie manuelle.";
+    renderBilingualInterrogatoire();
+    return false;
+  }
+  voiceBuffer.micEnabled = true;
+  return true;
+}
+
+async function startShortRecording(target: 'question' | 'libre'): Promise<void> {
+  if (voiceBuffer.isRecording) return;
+  const ok = await ensureMicEnabled();
+  if (!ok) return;
+
+  voiceBuffer.lastError = '';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    voiceBuffer.mediaStream = stream;
+
+    const preferredTypes = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus',
+    ];
+    const mimeType =
+      typeof MediaRecorder !== 'undefined'
+        ? preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || ''
+        : '';
+
+    const recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType })
+      : new MediaRecorder(stream);
+
+    voiceBuffer.chunks = [];
+    voiceBuffer.mediaRecorder = recorder;
+    voiceBuffer.isRecording = true;
+    voiceBuffer.recordingTarget = target;
+    voiceBuffer.secondsElapsed = 0;
+
+    const activeQId = target === 'question' ? runtime.selectedQuestionId || undefined : undefined;
+    let canceled = false;
+
+    recorder.ondataavailable = (ev: BlobEvent) => {
+      if (ev.data && ev.data.size > 0) {
+        voiceBuffer.chunks.push(ev.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      const elapsed = voiceBuffer.secondsElapsed;
+      const recordedChunks = [...voiceBuffer.chunks];
+      const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+      stopMediaStreamTracks();
+
+      if (canceled || !recordedChunks.length) {
+        renderBilingualInterrogatoire();
+        return;
+      }
+
+      const blob = new Blob(recordedChunks, { type: finalMime });
+      const url = URL.createObjectURL(blob);
+      const capture: EphemeralVoiceCapture = {
+        id: 'voc_' + Date.now(),
+        blob,
+        url,
+        mimeType: finalMime,
+        durationSec: Math.max(1, elapsed),
+        questionId: activeQId,
+        rawTranscript: '',
+        frenchTranslation: '',
+        clinicalSummaryFr: '',
+        createdAtLabel: new Date().toLocaleTimeString('fr-FR', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        status: 'transcribing',
+      };
+      voiceBuffer.captures.unshift(capture);
+      renderBilingualInterrogatoire();
+      void transcribeCaptureViaServer(capture);
+    };
+
+    // Attach cancel marker to stop handler cleanly
+    (recorder as MediaRecorder & { _medobsCancel?: () => void })._medobsCancel = () => {
+      canceled = true;
+    };
+
+    recorder.start(250);
+    voiceBuffer.timerInterval = setInterval(() => {
+      voiceBuffer.secondsElapsed += 1;
+      const timerEl = $('bilingual-rec-timer');
+      if (timerEl) {
+        timerEl.textContent = `${String(voiceBuffer.secondsElapsed).padStart(2, '0')}s / ${MAX_RECORDING_SECONDS}s`;
+      }
+      if (voiceBuffer.secondsElapsed >= MAX_RECORDING_SECONDS) {
+        stopShortRecording(false);
+      }
+    }, 1000);
+
+    renderBilingualInterrogatoire();
+  } catch (err: unknown) {
+    stopMediaStreamTracks();
+    voiceBuffer.micEnabled = false;
+    voiceBuffer.lastError =
+      err instanceof Error
+        ? `Accès micro refusé ou indisponible (${err.message}). Toutes vos notes texte restent actives.`
+        : 'Accès micro impossible. Utilisez la saisie texte libre.';
+    renderBilingualInterrogatoire();
+  }
+}
+
+function stopShortRecording(cancel = false): void {
+  const rec = voiceBuffer.mediaRecorder as
+    | (MediaRecorder & { _medobsCancel?: () => void })
+    | null;
+  if (cancel && rec?._medobsCancel) {
+    rec._medobsCancel();
+  }
+  if (rec && rec.state !== 'inactive') {
+    rec.stop();
+  } else {
+    stopMediaStreamTracks();
+    renderBilingualInterrogatoire();
+  }
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Lecture audio locale échouée'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
+  try {
+    const audioBase64 = await blobToBase64(capture.blob);
+    const proto = getActiveProtocol();
+    const q = capture.questionId
+      ? proto?.questions.find((item) => item.id === capture.questionId)
+      : null;
+
+    const response = await fetch('/api/gemini/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audioBase64,
+        mimeType: capture.mimeType.split(';')[0] || 'audio/webm',
+        motif: runtime.data.motifEntree || proto?.motif || '',
+        questionMg: q?.texte_mg || '',
+        questionFr: q?.texte_fr || '',
+        model: getSelectedGeminiModel(),
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error || `Erreur transcription HTTP ${response.status}`);
+    }
+
+    capture.rawTranscript = normalizeText(data.rawTranscript);
+    capture.frenchTranslation = normalizeText(data.frenchTranslation) || capture.rawTranscript;
+    capture.clinicalSummaryFr =
+      normalizeText(data.clinicalSummaryFr) || capture.frenchTranslation;
+    capture.status = 'ready';
+    capture.errorMsg = undefined;
+  } catch (err: unknown) {
+    capture.status = 'error';
+    capture.errorMsg =
+      err instanceof Error
+        ? err.message
+        : 'Réseau ou transcription indisponible. Vous pouvez noter manuellement ci-dessous sans perte.';
+  }
+  renderBilingualInterrogatoire();
+}
+
+function acceptVoiceCaptureToDraft(captureId: string): void {
+  const cap = voiceBuffer.captures.find((c) => c.id === captureId);
+  if (!cap) return;
+  const textToAdd =
+    cap.clinicalSummaryFr.trim() || cap.frenchTranslation.trim() || cap.rawTranscript.trim();
+  if (!textToAdd) {
+    showToast('Saisissez ou transcrivez du texte avant de noter');
+    return;
+  }
+
+  const proto = getActiveProtocol();
+  const q = cap.questionId
+    ? proto?.questions.find((item) => item.id === cap.questionId)
+    : null;
+  if (proto && q) {
+    const entry = getOrCreateQuestionEntry(q, proto.id);
+    entry.statut = 'notee';
+    entry.valeurFr = entry.valeurFr ? `${entry.valeurFr} ; ${textToAdd}` : textToAdd;
+    entry.notesBrutes = cap.rawTranscript || textToAdd;
+    entry.injecteeDansBrouillon = true;
+    appendToBrouillon(`• [${q.axe_clinique}] ${textToAdd}`);
+  } else {
+    appendToBrouillon(textToAdd);
+  }
+  showToast('Traduction ajoutée au brouillon libre');
+  renderBilingualInterrogatoire();
+}
+
+function removeSingleVoiceCapture(captureId: string): void {
+  const idx = voiceBuffer.captures.findIndex((c) => c.id === captureId);
+  if (idx < 0) return;
+  try {
+    URL.revokeObjectURL(voiceBuffer.captures[idx].url);
+  } catch {
+    // ignore
+  }
+  voiceBuffer.captures.splice(idx, 1);
+  renderBilingualInterrogatoire();
+}
+
+async function triageTextWithAI(sourceText: string): Promise<void> {
+  const clean = sourceText.trim();
+  if (!clean) {
+    showToast('Saisissez ou dictez d’abord du contenu à trier');
+    return;
+  }
+  runtime.aiBusy = true;
+  runtime.aiErrorMessage = '';
+  renderBilingualInterrogatoire();
+
+  try {
+    const proto = getActiveProtocol();
+    const activeQ = getSelectedQuestion();
+    let result: {
+      hdmPertinent?: string;
+      antecedentsSuggeres?: Array<{ categorie?: string; libelleFr?: string }>;
+      notesSecondaires?: string[];
+      bruitEcarteCount?: number;
+    };
+
+    if (isServerSideGeminiSelected()) {
+      const response = await fetch('/api/gemini/od-triage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawText: clean,
+          activeMotif: runtime.data.motifEntree || proto?.motif || '',
+          activeQuestionFr: activeQ?.texte_fr || '',
+          model: getSelectedGeminiModel(),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.error || `Erreur tri IA HTTP ${response.status}`);
+      }
+      result = data;
+    } else {
+      throw new Error(
+        'Sélectionnez un modèle Google Gemini (ex. Gemini 4 Hydrogen) en haut pour le tri IA automatique, ou utilisez la confirmation manuelle hors-ligne.'
+      );
+    }
+
+    if (result.hdmPertinent && result.hdmPertinent.trim()) {
+      const nextHdm = result.hdmPertinent.trim();
+      if (!runtime.data.hdm.texteCorrige.includes(nextHdm)) {
+        runtime.data.hdm.texteCorrige = runtime.data.hdm.texteCorrige.trim()
+          ? `${runtime.data.hdm.texteCorrige.trim()}\n${nextHdm}`
+          : nextHdm;
+      }
+    }
+
+    const validCats = new Set<AntecedentCategorie>(ATCD_CATEGORIES.map((c) => c.id));
+    (result.antecedentsSuggeres || []).forEach((item) => {
+      const lib = normalizeText(item.libelleFr);
+      if (!lib) return;
+      const cat = validCats.has(item.categorie as AntecedentCategorie)
+        ? (item.categorie as AntecedentCategorie)
+        : 'medicaux';
+      const exists = runtime.data.antecedents.some(
+        (a) => a.libelleFr.toLowerCase() === lib.toLowerCase()
+      );
+      if (!exists) {
+        runtime.data.antecedents.push({
+          id: 'atcd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          categorie: cat,
+          libelleFr: lib,
+          statut: 'a_verifier',
+          source: 'hors_propos',
+        });
+      }
+    });
+
+    (result.notesSecondaires || []).forEach((note) => {
+      const t = normalizeText(note);
+      if (!t) return;
+      const exists = runtime.data.notesHorsCadre.some(
+        (n) => n.texte.toLowerCase() === t.toLowerCase()
+      );
+      if (!exists) {
+        const item: NoteHorsCadreItem = {
+          id: 'note_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          texte: t,
+          categorieTri: 'note_secondaire',
+          valide: true,
+        };
+        runtime.data.notesHorsCadre.push(item);
+      }
+    });
+
+    runtime.bruitEcarteCount += Number(result.bruitEcarteCount || 0);
+    runtime.data.updatedAt = new Date().toISOString();
+    showToast('Tri clinique terminé (antécédents proposés en « À confirmer »)');
+  } catch (err: unknown) {
+    runtime.aiErrorMessage =
+      err instanceof Error
+        ? `${err.message} — Votre brouillon libre et vos notes restent intégralement conservés.`
+        : 'Tri IA indisponible : vos notes brutes sont préservées.';
+  } finally {
+    runtime.aiBusy = false;
+    renderBilingualInterrogatoire();
+  }
+}
+
+function buildLocalCorrectedDraft(): string {
+  const parts: string[] = [];
+  if (runtime.data.brouillonLibre.trim()) {
+    parts.push(runtime.data.brouillonLibre.trim());
+  } else {
+    const noted = runtime.data.questionsPonctuelles
+      .filter((q) => q.statut === 'notee' && (q.valeurFr || q.notesBrutes))
+      .map((q) => `${q.axeClinique ? `${q.axeClinique} : ` : ''}${q.valeurFr || q.notesBrutes}`);
+    if (noted.length) parts.push(noted.join('\n'));
+  }
+  return parts.join('\n').trim();
+}
+
+function applyInjectedFieldsToObservationForm(injected: {
+  motifClean?: string;
+  hdmClean?: string;
+  atcdMed?: string;
+  atcdPsy?: string;
+  atcdTox?: string;
+  notesSecondairesClean?: string;
+}): void {
+  const motifClean = normalizeText(injected.motifClean);
+  const hdmClean = normalizeText(injected.hdmClean);
+  const atcdMed = normalizeText(injected.atcdMed);
+  const atcdPsy = normalizeText(injected.atcdPsy);
+  const atcdTox = normalizeText(injected.atcdTox);
+  const notesClean = normalizeText(injected.notesSecondairesClean);
+
+  if (motifClean && !getValue('field-motif').trim()) {
+    setValue('field-motif', motifClean);
+  }
+  if (hdmClean) {
+    const prevHdm = getValue('field-hdm').trim();
+    if (!prevHdm) {
+      setValue('field-hdm', hdmClean);
+    } else if (!prevHdm.includes(hdmClean)) {
+      setValue('field-hdm', `${prevHdm}\n${hdmClean}`);
+    }
+    runtime.data.hdm.texteInjecte = hdmClean;
+  }
+
+  const appendUnique = (fieldId: string, addition: string) => {
+    if (!addition) return;
+    const prev = getValue(fieldId).trim();
+    if (!prev) {
+      setValue(fieldId, addition);
+    } else if (!prev.includes(addition)) {
+      setValue(fieldId, `${prev} ; ${addition}`);
+    }
+  };
+
+  appendUnique('atcd-med-free', atcdMed);
+  appendUnique('atcd-psy-free', atcdPsy);
+  appendUnique('atcd-tox-free', atcdTox);
+  if (notesClean) {
+    const hdmEl = $input('field-hdm');
+    if (hdmEl) {
+      const cur = hdmEl.value.trim();
+      if (!cur.includes(notesClean)) {
+        hdmEl.value = cur
+          ? `${cur}\n[Notes secondaires] ${notesClean}`
+          : `[Notes secondaires] ${notesClean}`;
+      }
+    }
+  }
+
+  runtime.data.modeleObservationCible = {
+    motif: motifClean || undefined,
+    hdm: hdmClean || undefined,
+    atcdMed: atcdMed || undefined,
+    atcdPsy: atcdPsy || undefined,
+    atcdTox: atcdTox || undefined,
+    notesSecondaires: notesClean || undefined,
+    injectedAt: new Date().toISOString(),
+  };
+  runtime.data.statut = 'validee';
+  runtime.data.updatedAt = new Date().toISOString();
+
+  // Met à jour l'observation médicale cible en mode partiel sans rien inventer
+  const obsBuilt = buildObservationFromFormOrPatient();
+  setValue('field-obs-medicale', obsBuilt);
+}
+
+async function structureAndInject(useAI: boolean): Promise<void> {
+  const correctedHdm =
+    runtime.data.hdm.texteCorrige.trim() || buildLocalCorrectedDraft();
+  const validatedAtcds = runtime.data.antecedents.filter((a) => a.statut === 'valide');
+  const validNotes = runtime.data.notesHorsCadre
+    .filter((n) => n.categorieTri === 'note_secondaire' && n.valide)
+    .map((n) => n.texte);
+  const notedQs = runtime.data.questionsPonctuelles.filter((q) => q.statut === 'notee');
+
+  if (
+    !correctedHdm &&
+    !validatedAtcds.length &&
+    !validNotes.length &&
+    !runtime.data.motifEntree.trim()
+  ) {
+    showToast('Ajoutez au moins une note ou laissez le mode normal enregistrer ce qui existe');
+    return;
+  }
+
+  if (!useAI) {
+    const atcdMedParts = validatedAtcds
+      .filter((a) => a.categorie !== 'terrain_mode_de_vie')
+      .map((a) => a.libelleFr);
+    const atcdToxParts = validatedAtcds
+      .filter((a) => a.categorie === 'terrain_mode_de_vie')
+      .map((a) => a.libelleFr);
+
+    applyInjectedFieldsToObservationForm({
+      motifClean: runtime.data.motifEntree,
+      hdmClean: correctedHdm,
+      atcdMed: atcdMedParts.join(' ; '),
+      atcdTox: atcdToxParts.join(' ; '),
+      notesSecondairesClean: validNotes.join(' ; '),
+    });
+    renderBilingualInterrogatoire();
+    showToast('Contenu injecté proprement dans l’observation (mode partiel hors-ligne)');
+    return;
+  }
+
+  runtime.aiBusy = true;
+  runtime.aiErrorMessage = '';
+  renderBilingualInterrogatoire();
+
+  try {
+    if (!isServerSideGeminiSelected()) {
+      throw new Error(
+        'Sélectionnez un modèle Google Gemini en haut pour la structuration IA, ou cliquez sur « Injecter directement (Hors-ligne) ».'
+      );
+    }
+
+    const response = await fetch('/api/gemini/od-inject', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        motifEntree: runtime.data.motifEntree,
+        brouillonLibre: runtime.data.brouillonLibre,
+        hdmCorrigee: correctedHdm,
+        questionsNoted: notedQs,
+        validatedAntecedents: validatedAtcds,
+        notesSecondaires: validNotes,
+        model: getSelectedGeminiModel(),
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error || `Erreur injection IA HTTP ${response.status}`);
+    }
+
+    applyInjectedFieldsToObservationForm(data);
+    showToast('Observation structurée et injectée proprement (sans données inventées)');
+  } catch (err: unknown) {
+    runtime.aiErrorMessage =
+      err instanceof Error
+        ? `${err.message} — Vos notes et brouillons restent intacts ; vous pouvez utiliser l’injection directe hors-ligne.`
+        : 'Injection IA impossible ; utilisez l’injection directe hors-ligne.';
+  } finally {
+    runtime.aiBusy = false;
+    renderBilingualInterrogatoire();
+  }
+}
+
+export function initBilingualInterrogatoireModule(opts?: {
+  onSaveRequested?: () => void;
+}): void {
+  if (opts?.onSaveRequested) {
+    runtime.onPatientSavedCallback = opts.onSaveRequested;
+  }
+  if (!lifecycleBound) {
+    lifecycleBound = true;
+    const autoClean = () => {
+      cleanupVoiceOnSessionExit();
+    };
+    window.addEventListener('beforeunload', autoClean);
+    window.addEventListener('pagehide', autoClean);
+  }
+  renderBilingualInterrogatoire();
+}
+
+export function renderBilingualInterrogatoire(): void {
+  const container = $('bilingual-od-container');
+  if (!container) return;
+
+  const proto = getActiveProtocol();
+  const activeQ = getSelectedQuestion();
+  const activeQEntry =
+    proto && activeQ
+      ? runtime.data.questionsPonctuelles.find((x) => x.questionId === activeQ.id)
+      : undefined;
+
+  const unconfirmedCount = runtime.data.antecedents.filter(
+    (a) => a.statut === 'a_verifier'
+  ).length;
+  const notedCount = runtime.data.questionsPonctuelles.filter(
+    (q) => q.statut === 'notee'
+  ).length;
+  const captureCount = voiceBuffer.captures.length;
+
+  const protocolOptionsHtml = REFERENTIAL.protocols
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}" ${
+          runtime.data.odActiveId === p.id ? 'selected' : ''
+        }>${escapeHtml(p.motif)} (${p.questions.length} Q bilingues)</option>`
+    )
+    .join('');
+
+  const recentrageHtml = runtime.showRecentrage
+    ? `<div class="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2 text-xs">
+        <div class="flex items-center justify-between">
+          <span class="font-bold text-amber-900 flex items-center gap-1.5">
+            <i class="fa-solid fa-hands-holding-circle"></i> Phrases de recentrage poli (MG ↔ FR)
+          </span>
+          <button type="button" data-od-action="toggle-recentrage" class="text-amber-800 hover:underline font-bold">Fermer</button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+          ${REFERENTIAL.recentrage_global
+            .map(
+              (r) => `<div class="p-2 rounded-lg bg-white border border-amber-100 space-y-1">
+                <div class="text-[10px] font-bold uppercase text-amber-700">${escapeHtml(r.contexte)}</div>
+                <div class="font-bold text-slate-900">🇲🇬 ${escapeHtml(r.mg)}</div>
+                <div class="text-slate-600">🇫🇷 ${escapeHtml(r.fr)}</div>
+              </div>`
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+
+  const aideMemoireHtml =
+    proto && runtime.showAideMemoire
+      ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-slate-700">Aide-mémoire clinique séparé — ${escapeHtml(proto.motif)}</span>
+            <button type="button" data-od-action="toggle-aide" class="text-slate-500 hover:text-slate-800 font-bold">Masquer</button>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div class="p-2 bg-white rounded-lg border">
+              <div class="font-bold text-rose-700 mb-1">Drapeaux rouges</div>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-slate-700">
+                ${proto.drapeaux_rouges.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}
+              </ul>
+            </div>
+            <div class="p-2 bg-white rounded-lg border">
+              <div class="font-bold text-sky-700 mb-1">Examen &amp; Paraclinique</div>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-slate-700">
+                ${proto.aide_memoire.signes_physiques.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}
+                ${proto.aide_memoire.bilans_paracliniques.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}
+              </ul>
+            </div>
+            <div class="p-2 bg-white rounded-lg border">
+              <div class="font-bold text-indigo-700 mb-1">Pistes étiologiques</div>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-slate-700">
+                ${proto.aide_memoire.diagnostics_etiologiques.map((e) => `<li>${escapeHtml(e)}</li>`).join('')}
+              </ul>
+            </div>
+          </div>
+        </div>`
+      : '';
+
+  const activeQuestionCardHtml =
+    proto && activeQ
+      ? `<div class="p-3.5 rounded-2xl border ${
+          activeQ.est_drapeau_rouge
+            ? 'border-rose-300 bg-rose-50/40'
+            : 'border-sky-200 bg-sky-50/50'
+        } space-y-2.5 text-xs">
+          <div class="flex items-start justify-between gap-2 flex-wrap">
+            <div class="space-y-1 flex-1 min-w-[200px]">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="px-2 py-0.5 rounded-full bg-medical-600 text-white text-[10px] font-bold">
+                  Question active #${activeQ.ordre}
+                </span>
+                <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 text-[10px] font-semibold">
+                  ${escapeHtml(activeQ.axe_clinique)}
+                </span>
+                ${
+                  activeQ.est_drapeau_rouge
+                    ? `<span class="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold">Drapeau rouge</span>`
+                    : ''
+                }
+                ${
+                  activeQEntry?.nbReformulations
+                    ? `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">${activeQEntry.nbReformulations} reformul.</span>`
+                    : ''
+                }
+              </div>
+              <div class="text-sm font-extrabold text-slate-900 leading-snug pt-0.5">
+                🇲🇬 « ${escapeHtml(activeQ.texte_mg)} »
+              </div>
+              <div class="text-xs font-medium text-slate-600">
+                🇫🇷 ${escapeHtml(activeQ.texte_fr)}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0 flex-wrap">
+              <button
+                type="button"
+                data-od-action="reformulate"
+                class="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] shadow-sm flex items-center gap-1 touch-btn"
+              >
+                <i class="fa-solid fa-rotate"></i> Incompréhension / Reformuler
+              </button>
+              <button
+                type="button"
+                data-od-action="skip-question"
+                class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold text-[11px] touch-btn"
+              >
+                Passer
+              </button>
+            </div>
+          </div>
+
+          ${
+            runtime.showReformulatePanel
+              ? `<div class="p-2.5 rounded-xl bg-white border border-amber-300 space-y-2">
+                  <div class="font-bold text-amber-800 text-[11px] flex items-center gap-1.5">
+                    <i class="fa-solid fa-language"></i> Reformulations simples hors-ligne (Teny gasy courant)
+                  </div>
+                  ${activeQ.reformulations_mg
+                    .map(
+                      (r) => `<div class="p-2 rounded-lg bg-amber-50/70 border border-amber-100">
+                        <div class="font-bold text-slate-900">🇲🇬 ${escapeHtml(r.mg)}</div>
+                        <div class="text-[11px] text-slate-600">🇫🇷 ${escapeHtml(r.fr)}</div>
+                      </div>`
+                    )
+                    .join('')}
+                  ${
+                    activeQ.questions_decoupees.length
+                      ? `<div class="space-y-1">
+                          <div class="text-[10px] font-bold uppercase text-slate-500">Découpage en questions courtes :</div>
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            ${activeQ.questions_decoupees
+                              .map(
+                                (qd) => `<div class="p-1.5 rounded-lg bg-slate-50 border text-[11px]">
+                                  <div class="font-bold text-slate-800">🇲🇬 ${escapeHtml(qd.mg)}</div>
+                                  <div class="text-slate-600">🇫🇷 ${escapeHtml(qd.fr)}</div>
+                                </div>`
+                              )
+                              .join('')}
+                          </div>
+                        </div>`
+                      : ''
+                  }
+                  ${
+                    activeQ.question_fermee
+                      ? `<div class="p-2 rounded-lg bg-sky-50 border border-sky-200 space-y-1.5">
+                          <div class="text-[10px] font-bold uppercase text-sky-800">Option fermée / guidée :</div>
+                          <div class="font-bold text-slate-900">🇲🇬 ${escapeHtml(activeQ.question_fermee.mg)}</div>
+                          <div class="text-[11px] text-slate-600">🇫🇷 ${escapeHtml(activeQ.question_fermee.fr)}</div>
+                          <div class="flex flex-wrap gap-1 pt-0.5">
+                            ${activeQ.question_fermee.choix
+                              .map(
+                                (c) => `<button type="button" data-od-quick="${escapeHtml(c)}" class="px-2 py-1 rounded-lg bg-white hover:bg-sky-100 border border-sky-200 text-sky-900 font-bold text-[11px]">+ ${escapeHtml(c)}</button>`
+                              )
+                              .join('')}
+                          </div>
+                        </div>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+
+          <div class="space-y-1.5">
+            <div class="text-[10px] font-bold uppercase text-slate-500">Réponses rapides en 1 clic :</div>
+            <div class="flex flex-wrap gap-1.5">
+              ${activeQ.reponses_types
+                .map(
+                  (rep) => `<button type="button" data-od-quick="${escapeHtml(rep)}" class="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 text-slate-800 font-semibold text-[11px] transition">
+                    + ${escapeHtml(rep)}
+                  </button>`
+                )
+                .join('')}
+            </div>
+            <div class="flex gap-1.5 pt-1">
+              <input
+                type="text"
+                id="bilingual-q-keyword-input"
+                value="${escapeHtml(runtime.questionKeywordDraft)}"
+                placeholder="Mots-clés ou précision courte (ex: depuis hier soir, pas de frissons)..."
+                class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+              />
+              <button
+                type="button"
+                data-od-action="note-question"
+                class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shrink-0 touch-btn"
+              >
+                Noter dans le brouillon
+              </button>
+            </div>
+          </div>
+        </div>`
+      : '';
+
+  const questionsListDrawerHtml =
+    proto && runtime.showQuestionsDrawer
+      ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="font-bold text-slate-700">
+              <i class="fa-solid fa-list-check text-medical-600 mr-1"></i> Questions ponctuelles OD — ${escapeHtml(proto.motif)}
+            </span>
+            <span class="text-[10px] text-slate-500">Cliquer sélectionne la question sans lancer le micro</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-60 overflow-y-auto pr-0.5">
+            ${proto.questions
+              .map((q) => {
+                const isSelected = runtime.selectedQuestionId === q.id;
+                const entry = runtime.data.questionsPonctuelles.find((x) => x.questionId === q.id);
+                const statusBadge =
+                  entry?.statut === 'notee'
+                    ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Notée</span>'
+                    : entry?.statut === 'passee'
+                    ? '<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[10px] font-bold">Passée</span>'
+                    : '';
+                return `<button
+                  type="button"
+                  data-od-select-q="${escapeHtml(q.id)}"
+                  class="text-left p-2 rounded-xl border transition space-y-0.5 ${
+                    isSelected
+                      ? 'bg-sky-50 border-medical-500 ring-2 ring-medical-500/20'
+                      : 'bg-white border-slate-200 hover:bg-slate-100/70'
+                  }"
+                >
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="font-bold text-[11px] text-medical-700">#${q.ordre} ${escapeHtml(q.axe_clinique)}</span>
+                    <span class="flex items-center gap-1">
+                      ${q.est_drapeau_rouge ? '<span class="w-2 h-2 rounded-full bg-rose-500" title="Drapeau rouge"></span>' : ''}
+                      ${statusBadge}
+                    </span>
+                  </div>
+                  <div class="text-[11px] font-semibold text-slate-900 line-clamp-2">🇲🇬 ${escapeHtml(q.texte_mg)}</div>
+                  <div class="text-[10px] text-slate-500 line-clamp-1">🇫🇷 ${escapeHtml(q.texte_fr)}</div>
+                </button>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+  const atcdSectionHtml = `
+    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <span class="font-bold text-slate-800 flex items-center gap-1.5">
+          <i class="fa-solid fa-clipboard-check text-indigo-600"></i> Antécédents structurés (uniquement ce qui est détecté ou saisi)
+        </span>
+        ${
+          unconfirmedCount > 0
+            ? `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">${unconfirmedCount} À confirmer</span>`
+            : `<span class="text-[10px] text-slate-500">Aucun champ obligatoire</span>`
+        }
+      </div>
+
+      ${
+        runtime.data.antecedents.length > 0
+          ? `<div class="space-y-1.5">
+              ${runtime.data.antecedents
+                .map((atcd) => {
+                  const catLabel =
+                    ATCD_CATEGORIES.find((c) => c.id === atcd.categorie)?.label || atcd.categorie;
+                  const isPending = atcd.statut === 'a_verifier';
+                  return `<div class="flex items-center justify-between gap-2 p-2 rounded-lg border ${
+                    isPending
+                      ? 'bg-amber-50/70 border-amber-200'
+                      : 'bg-white border-emerald-200'
+                  }">
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="text-[10px] font-bold uppercase text-slate-500">${escapeHtml(catLabel)}</span>
+                        ${
+                          isPending
+                            ? `<span class="px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-900 font-bold text-[10px]">Détecté — À confirmer</span>`
+                            : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">Confirmé</span>`
+                        }
+                      </div>
+                      <div class="font-semibold text-slate-900">${escapeHtml(atcd.libelleFr)}</div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      ${
+                        isPending
+                          ? `<button type="button" data-atcd-keep="${escapeHtml(atcd.id)}" class="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">Garder</button>`
+                          : ''
+                      }
+                      <button type="button" data-atcd-drop="${escapeHtml(atcd.id)}" class="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px]">Écarter</button>
+                    </div>
+                  </div>`;
+                })
+                .join('')}
+            </div>`
+          : `<div class="text-[11px] text-slate-400 italic">Aucun antécédent pertinent détecté pour le moment (les rubriques vides restent non bloquantes).</div>`
+      }
+
+      <div class="flex flex-wrap gap-1.5 pt-1">
+        <select id="bilingual-atcd-cat" class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold">
+          ${ATCD_CATEGORIES.map(
+            (c) =>
+              `<option value="${escapeHtml(c.id)}" ${
+                runtime.manualAtcdDraftCat === c.id ? 'selected' : ''
+              }>${escapeHtml(c.label)}</option>`
+          ).join('')}
+        </select>
+        <input
+          type="text"
+          id="bilingual-atcd-input"
+          value="${escapeHtml(runtime.manualAtcdDraftText)}"
+          placeholder="Ajouter un antécédent ou fanafody (optionnel)..."
+          class="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+        />
+        <button type="button" data-od-action="add-manual-atcd" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px]">
+          + Ajouter
+        </button>
+      </div>
+    </div>
+  `;
+
+  const notesSecondairesHtml =
+    runtime.data.notesHorsCadre.length > 0 || runtime.bruitEcarteCount > 0
+      ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
+          <div class="flex items-center justify-between flex-wrap gap-1">
+            <span class="font-bold text-slate-700">Notes secondaires (hors question courante)</span>
+            ${
+              runtime.bruitEcarteCount > 0
+                ? `<span class="text-[10px] text-slate-400">${runtime.bruitEcarteCount} digression(s) sans valeur clinique filtrée(s)</span>`
+                : ''
+            }
+          </div>
+          ${runtime.data.notesHorsCadre
+            .map(
+              (n) => `<div class="flex items-center justify-between gap-2 p-2 rounded-lg bg-white border border-slate-200">
+                <span class="text-slate-700 flex-1">${escapeHtml(n.texte)}</span>
+                <button type="button" data-note-drop="${escapeHtml(n.id)}" class="px-2 py-0.5 rounded bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 text-[10px] font-bold">Retirer</button>
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  const textTabHtml = `
+    <div class="space-y-3">
+      <!-- Motif optionnel & changement d'OD -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+        <div>
+          <label class="font-semibold text-slate-600 block mb-1">Motif d'entrée rapide (optionnel)</label>
+          <div class="flex gap-1.5">
+            <input
+              type="text"
+              id="bilingual-motif-input"
+              value="${escapeHtml(runtime.data.motifEntree)}"
+              placeholder="ex: Fièvre / mafana, marary kibo, insomnie..."
+              class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold"
+            />
+            <button type="button" data-od-action="match-motif" class="px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-bold shrink-0" title="Associer une fiche OD selon les mots-clés FR/MG">
+              OD auto
+            </button>
+          </div>
+        </div>
+        <div>
+          <label class="font-semibold text-slate-600 block mb-1">Fiche OD bilingue active (modifiable à tout moment)</label>
+          <select id="bilingual-od-select" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold">
+            <option value="">-- Aucune fiche OD (brouillon libre seul) --</option>
+            ${protocolOptionsHtml}
+          </select>
+        </div>
+      </div>
+
+      ${
+        runtime.data.historiqueOdIds.length > 0
+          ? `<div class="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+              <span>OD précédentes consultées :</span>
+              ${runtime.data.historiqueOdIds
+                .map((hid) => {
+                  const hp = REFERENTIAL.protocols.find((p) => p.id === hid);
+                  return `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">${escapeHtml(hp?.motif || hid)}</span>`;
+                })
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <!-- Barre d'outils rapides -->
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button type="button" data-od-action="toggle-questions" class="px-2.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold flex items-center gap-1.5 touch-btn">
+          <i class="fa-solid fa-comments"></i> ${runtime.showQuestionsDrawer ? 'Masquer questions OD' : 'Poser une question OD'}
+        </button>
+        <button type="button" data-od-action="toggle-recentrage" class="px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold flex items-center gap-1.5 touch-btn">
+          <i class="fa-solid fa-hand-holding-heart"></i> Recentrage poli (MG ↔ FR)
+        </button>
+        ${
+          proto
+            ? `<button type="button" data-od-action="toggle-aide" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center gap-1.5 touch-btn">
+                <i class="fa-solid fa-book-medical"></i> Aide-mémoire OD
+              </button>`
+            : ''
+        }
+      </div>
+
+      ${recentrageHtml}
+      ${aideMemoireHtml}
+
+      <!-- Brouillon libre central -->
+      <div class="p-3 rounded-xl bg-white border border-sky-200 space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <label for="bilingual-brouillon-libre" class="font-bold text-slate-800 flex items-center gap-1.5">
+            <i class="fa-solid fa-pen-to-square text-medical-600"></i> Brouillon libre de l'entretien (prioritaire, zéro champ obligatoire)
+          </label>
+          <button
+            type="button"
+            data-od-action="triage-brouillon"
+            ${runtime.aiBusy ? 'disabled' : ''}
+            class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] disabled:opacity-60 flex items-center gap-1 touch-btn"
+          >
+            <i class="fa-solid fa-wand-magic-sparkles"></i> ${runtime.aiBusy ? 'Tri en cours...' : 'Trier & détecter ATCD (IA)'}
+          </button>
+        </div>
+        <textarea
+          id="bilingual-brouillon-libre"
+          rows="4"
+          placeholder="Écrivez librement les propos du patient (FR ou MG), remarques, chronologie, remèdes fanafody... Aucun champ n'est obligatoire."
+          class="w-full p-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-xs leading-relaxed outline-none focus:ring-2 focus:ring-medical-500/20"
+        >${escapeHtml(runtime.data.brouillonLibre)}</textarea>
+      </div>
+
+      ${activeQuestionCardHtml}
+      ${questionsListDrawerHtml}
+      ${atcdSectionHtml}
+      ${notesSecondairesHtml}
+
+      <!-- Relecture, Correction & Structurer & Injecter -->
+      <div class="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <span class="font-bold text-indigo-900 flex items-center gap-1.5">
+            <i class="fa-solid fa-file-medical"></i> Relecture, Correction &amp; Injection propre dans l'observation
+          </span>
+          <button type="button" data-od-action="sync-review" class="text-[11px] font-bold text-indigo-700 hover:underline">
+            Importer brouillon &amp; réponses notées
+          </button>
+        </div>
+        <textarea
+          id="bilingual-hdm-corrige"
+          rows="3"
+          placeholder="Relisez et corrigez ici le récit final avant injection dans l'observation (mode partiel : seules les données présentes seront injectées)..."
+          class="w-full p-2.5 rounded-xl border border-indigo-200 bg-white text-xs leading-relaxed"
+        >${escapeHtml(runtime.data.hdm.texteCorrige)}</textarea>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-od-action="inject-ai"
+            ${runtime.aiBusy ? 'disabled' : ''}
+            class="flex-1 min-w-[180px] py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm disabled:opacity-60 touch-btn flex items-center justify-center gap-1.5"
+          >
+            <i class="fa-solid fa-robot"></i> ${runtime.aiBusy ? 'Injection...' : 'Structurer & Injecter (IA)'}
+          </button>
+          <button
+            type="button"
+            data-od-action="inject-local"
+            class="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm touch-btn flex items-center justify-center gap-1.5"
+          >
+            <i class="fa-solid fa-file-import"></i> Injecter directement (Hors-ligne)
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const voiceTabHtml = `
+    <div class="space-y-3 text-xs">
+      <!-- Contrôle explicite du micro -->
+      <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full ${
+            voiceBuffer.isRecording
+              ? 'bg-rose-500 animate-pulse'
+              : voiceBuffer.micEnabled
+              ? 'bg-emerald-500'
+              : 'bg-slate-400'
+          }"></span>
+          <span class="font-bold text-slate-800">
+            ${
+              voiceBuffer.isRecording
+                ? 'Enregistrement de proximité en cours...'
+                : voiceBuffer.micEnabled
+                ? 'Micro actif (prêt sur clic explicite)'
+                : 'Micro coupé (aucune écoute passive)'
+            }
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-od-action="toggle-mic"
+            class="px-3 py-1.5 rounded-xl font-bold text-xs touch-btn ${
+              voiceBuffer.micEnabled
+                ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                : 'bg-slate-800 text-white'
+            }"
+          >
+            ${voiceBuffer.micEnabled ? 'Micro actif — Couper' : 'Activer le micro'}
+          </button>
+          ${
+            hasPendingVoiceData()
+              ? `<button
+                  type="button"
+                  data-od-action="purge-voice-now"
+                  class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs touch-btn"
+                >
+                  Effacer saisies vocales (${captureCount})
+                </button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      ${
+        activeQ
+          ? `<div class="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-1">
+              <div class="text-[10px] font-bold uppercase text-sky-700">Question sélectionnée pour réponse vocale :</div>
+              <div class="font-bold text-slate-900">🇲🇬 ${escapeHtml(activeQ.texte_mg)}</div>
+              <div class="text-slate-600">🇫🇷 ${escapeHtml(activeQ.texte_fr)}</div>
+            </div>`
+          : `<div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-600">
+              Aucune question OD ciblée sélectionnée (utilisez la <strong>Dictée libre</strong> ou sélectionnez une question dans l'onglet Saisie texte).
+            </div>`
+      }
+
+      ${
+        voiceBuffer.isRecording
+          ? `<div class="p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 space-y-3 text-center">
+              <div class="text-sm font-extrabold text-rose-800 flex items-center justify-center gap-2">
+                <span class="w-3 h-3 rounded-full bg-rose-600 animate-ping"></span>
+                Capture audio courte (max ${MAX_RECORDING_SECONDS} s) —
+                <span id="bilingual-rec-timer">${String(voiceBuffer.secondsElapsed).padStart(2, '0')}s / ${MAX_RECORDING_SECONDS}s</span>
+              </div>
+              <div class="flex items-center justify-center gap-2">
+                <button type="button" data-od-action="stop-record" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold touch-btn flex items-center gap-1.5">
+                  <i class="fa-solid fa-stop"></i> Arrêter &amp; Transcrire
+                </button>
+                <button type="button" data-od-action="cancel-record" class="px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold touch-btn">
+                  Annuler
+                </button>
+              </div>
+            </div>`
+          : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                data-od-action="record-question"
+                ${!activeQ ? 'disabled title="Sélectionnez d’abord une question OD dans Saisie texte"' : ''}
+                class="py-3 px-4 rounded-xl font-bold flex items-center justify-center gap-2 shadow touch-btn ${
+                  activeQ
+                    ? 'bg-medical-600 hover:bg-medical-700 text-white'
+                    : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none border border-slate-300'
+                }"
+              >
+                <i class="fa-solid fa-microphone"></i> Enregistrer la réponse (20 s max)
+              </button>
+              <button
+                type="button"
+                data-od-action="record-libre"
+                class="py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+              >
+                <i class="fa-solid fa-microphone-lines"></i> Dictée libre (20 s max)
+              </button>
+            </div>`
+      }
+
+      ${
+        voiceBuffer.lastError
+          ? `<div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-medium">
+              ${escapeHtml(voiceBuffer.lastError)}
+            </div>`
+          : ''
+      }
+
+      <div class="space-y-2">
+        <div class="font-bold text-slate-700 flex items-center justify-between">
+          <span>Transcriptions &amp; traductions temporaires en mémoire vive (${captureCount})</span>
+          <span class="text-[10px] text-slate-500">Aucun audio envoyé dans Firebase</span>
+        </div>
+
+        ${
+          captureCount === 0
+            ? `<div class="p-4 rounded-xl border border-dashed border-slate-300 text-center text-slate-400">
+                Aucune capture vocale en mémoire. Cliquez sur un bouton d'enregistrement explicite pour démarrer.
+              </div>`
+            : voiceBuffer.captures
+                .map(
+                  (cap) => `<div class="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                      <span class="font-bold text-slate-800">
+                        Audio ${escapeHtml(cap.createdAtLabel)} · ${cap.durationSec}s
+                        ${
+                          cap.status === 'transcribing'
+                            ? '<span class="ml-1.5 text-sky-600">Transcription &amp; traduction...</span>'
+                            : cap.status === 'error'
+                            ? '<span class="ml-1.5 text-rose-600">Erreur réseau/IA</span>'
+                            : '<span class="ml-1.5 text-emerald-600">Prêt à relire</span>'
+                        }
+                      </span>
+                      <audio controls src="${escapeHtml(cap.url)}" class="h-7 max-w-[200px]"></audio>
+                    </div>
+                    ${
+                      cap.errorMsg
+                        ? `<div class="p-2 rounded-lg bg-rose-50 text-rose-800 text-[11px]">${escapeHtml(cap.errorMsg)} — Éditez librement ci-dessous pour ne rien perdre.</div>`
+                        : ''
+                    }
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      <div>
+                        <label class="text-[10px] font-bold uppercase text-slate-500">Transcription brute (MG/FR)</label>
+                        <textarea data-cap-raw="${escapeHtml(cap.id)}" rows="2" class="w-full p-2 border rounded-lg bg-slate-50 text-xs">${escapeHtml(cap.rawTranscript)}</textarea>
+                      </div>
+                      <div>
+                        <label class="text-[10px] font-bold uppercase text-slate-500">Traduction / Synthèse FR éditable</label>
+                        <textarea data-cap-fr="${escapeHtml(cap.id)}" rows="2" class="w-full p-2 border rounded-lg bg-white text-xs">${escapeHtml(cap.clinicalSummaryFr || cap.frenchTranslation)}</textarea>
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <button type="button" data-cap-accept="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">
+                        Noter dans le brouillon
+                      </button>
+                      <button type="button" data-cap-triage="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px]">
+                        Trier avec IA (HDM / ATCD)
+                      </button>
+                      <button type="button" data-cap-drop="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px]">
+                        Écarter cet audio
+                      </button>
+                    </div>
+                  </div>`
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `;
+
+  container.innerHTML = `
+    <div class="bg-white p-3.5 rounded-2xl shadow-sm border border-sky-200 space-y-3">
+      <div class="flex items-center justify-between gap-2 flex-wrap border-b border-slate-100 pb-2">
+        <div>
+          <h4 class="text-xs font-bold uppercase tracking-wider text-medical-700 flex items-center gap-1.5">
+            <i class="fa-solid fa-language"></i> Interrogatoire Bilingue (MG ↔ FR) &amp; Orientation Diagnostique
+          </h4>
+          <p class="text-[11px] text-slate-500">
+            Brouillon libre central + questions OD ponctuelles à la demande · Zéro champ obligatoire
+          </p>
+        </div>
+        <div class="flex items-center gap-1.5 flex-wrap text-[11px]">
+          ${
+            notedCount > 0
+              ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">${notedCount} Q notée(s)</span>`
+              : ''
+          }
+          ${
+            runtime.data.statut === 'validee'
+              ? `<span class="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold">Injecté</span>`
+              : `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">En cours</span>`
+          }
+        </div>
+      </div>
+
+      <!-- Deux onglets partageant la même observation -->
+      <div class="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100">
+        <button
+          type="button"
+          data-od-tab="texte"
+          class="py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+            runtime.activeTab === 'texte'
+              ? 'bg-white text-medical-700 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }"
+        >
+          <i class="fa-solid fa-keyboard"></i> Saisie texte
+        </button>
+        <button
+          type="button"
+          data-od-tab="vocale"
+          class="py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+            runtime.activeTab === 'vocale'
+              ? 'bg-white text-medical-700 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }"
+        >
+          <i class="fa-solid fa-microphone"></i> Saisie vocale
+          ${
+            hasPendingVoiceData()
+              ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px]">${captureCount || 'REC'}</span>`
+              : ''
+          }
+        </button>
+      </div>
+
+      ${
+        runtime.aiErrorMessage
+          ? `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-start justify-between gap-2">
+              <span><i class="fa-solid fa-circle-info mr-1"></i> ${escapeHtml(runtime.aiErrorMessage)}</span>
+              <button type="button" data-od-action="clear-ai-error" class="font-bold text-amber-800 shrink-0">OK</button>
+            </div>`
+          : ''
+      }
+
+      ${runtime.activeTab === 'texte' ? textTabHtml : voiceTabHtml}
+    </div>
+  `;
+
+  bindBilingualContainerEvents(container);
+}
+
+function bindBilingualContainerEvents(container: HTMLElement): void {
+  container.querySelectorAll<HTMLButtonElement>('[data-od-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      const tab = btn.dataset.odTab as 'texte' | 'vocale';
+      if (tab === 'texte' || tab === 'vocale') {
+        runtime.activeTab = tab;
+        renderBilingualInterrogatoire();
+      }
+    };
+  });
+
+  const motifInput = container.querySelector<HTMLInputElement>('#bilingual-motif-input');
+  if (motifInput) {
+    motifInput.oninput = () => {
+      runtime.data.motifEntree = motifInput.value;
+      runtime.data.updatedAt = new Date().toISOString();
+    };
+  }
+
+  const odSelect = container.querySelector<HTMLSelectElement>('#bilingual-od-select');
+  if (odSelect) {
+    odSelect.onchange = () => {
+      selectOdProtocol(odSelect.value);
+    };
+  }
+
+  const brouillonArea = container.querySelector<HTMLTextAreaElement>('#bilingual-brouillon-libre');
+  if (brouillonArea) {
+    brouillonArea.oninput = () => {
+      runtime.data.brouillonLibre = brouillonArea.value;
+      runtime.data.hdm.brouillonTexte = brouillonArea.value;
+      runtime.data.updatedAt = new Date().toISOString();
+    };
+  }
+
+  const hdmCorrigeArea = container.querySelector<HTMLTextAreaElement>('#bilingual-hdm-corrige');
+  if (hdmCorrigeArea) {
+    hdmCorrigeArea.oninput = () => {
+      runtime.data.hdm.texteCorrige = hdmCorrigeArea.value;
+      runtime.data.updatedAt = new Date().toISOString();
+    };
+  }
+
+  const kwInput = container.querySelector<HTMLInputElement>('#bilingual-q-keyword-input');
+  if (kwInput) {
+    kwInput.oninput = () => {
+      runtime.questionKeywordDraft = kwInput.value;
+    };
+  }
+
+  const atcdCatSelect = container.querySelector<HTMLSelectElement>('#bilingual-atcd-cat');
+  if (atcdCatSelect) {
+    atcdCatSelect.onchange = () => {
+      runtime.manualAtcdDraftCat = atcdCatSelect.value as AntecedentCategorie;
+    };
+  }
+
+  const atcdInput = container.querySelector<HTMLInputElement>('#bilingual-atcd-input');
+  if (atcdInput) {
+    atcdInput.oninput = () => {
+      runtime.manualAtcdDraftText = atcdInput.value;
+    };
+  }
+
+  container.querySelectorAll<HTMLButtonElement>('[data-od-select-q]').forEach((btn) => {
+    btn.onclick = () => {
+      const qid = btn.dataset.odSelectQ;
+      if (qid) selectQuestionSafely(qid);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-od-quick]').forEach((btn) => {
+    btn.onclick = () => {
+      const val = btn.dataset.odQuick;
+      if (val) noteActiveQuestionAnswer(val, true);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-atcd-keep]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.atcdKeep;
+      const item = runtime.data.antecedents.find((a) => a.id === id);
+      if (item) {
+        item.statut = 'valide';
+        runtime.data.updatedAt = new Date().toISOString();
+        renderBilingualInterrogatoire();
+        showToast('Antécédent confirmé');
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-atcd-drop]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.atcdDrop;
+      runtime.data.antecedents = runtime.data.antecedents.filter((a) => a.id !== id);
+      runtime.data.updatedAt = new Date().toISOString();
+      renderBilingualInterrogatoire();
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-note-drop]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.noteDrop;
+      runtime.data.notesHorsCadre = runtime.data.notesHorsCadre.filter((n) => n.id !== id);
+      runtime.data.updatedAt = new Date().toISOString();
+      renderBilingualInterrogatoire();
+    };
+  });
+
+  container.querySelectorAll<HTMLTextAreaElement>('[data-cap-raw]').forEach((ta) => {
+    ta.oninput = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === ta.dataset.capRaw);
+      if (cap) cap.rawTranscript = ta.value;
+    };
+  });
+
+  container.querySelectorAll<HTMLTextAreaElement>('[data-cap-fr]').forEach((ta) => {
+    ta.oninput = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === ta.dataset.capFr);
+      if (cap) {
+        cap.frenchTranslation = ta.value;
+        cap.clinicalSummaryFr = ta.value;
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-accept]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.capAccept) acceptVoiceCaptureToDraft(btn.dataset.capAccept);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-triage]').forEach((btn) => {
+    btn.onclick = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capTriage);
+      if (!cap) return;
+      const text = cap.clinicalSummaryFr || cap.frenchTranslation || cap.rawTranscript;
+      void triageTextWithAI(text);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-drop]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.capDrop) removeSingleVoiceCapture(btn.dataset.capDrop);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-od-action]').forEach((btn) => {
+    btn.onclick = () => {
+      const action = btn.dataset.odAction;
+      if (action === 'match-motif') {
+        const matched = matchMotifKeywordToProtocol(
+          runtime.data.motifEntree || getValue('field-motif')
+        );
+        if (matched) {
+          selectOdProtocol(matched.id);
+          showToast(`Fiche OD chargée : ${matched.motif}`);
+        } else {
+          showToast('Aucune fiche OD correspondante trouvée (utilisez le sélecteur ou le brouillon libre)');
+        }
+      } else if (action === 'toggle-questions') {
+        if (!runtime.data.odActiveId && REFERENTIAL.protocols.length) {
+          selectOdProtocol(REFERENTIAL.protocols[0].id);
+          runtime.showQuestionsDrawer = true;
+        } else {
+          runtime.showQuestionsDrawer = !runtime.showQuestionsDrawer;
+        }
+        renderBilingualInterrogatoire();
+      } else if (action === 'toggle-recentrage') {
+        runtime.showRecentrage = !runtime.showRecentrage;
+        renderBilingualInterrogatoire();
+      } else if (action === 'toggle-aide') {
+        runtime.showAideMemoire = !runtime.showAideMemoire;
+        renderBilingualInterrogatoire();
+      } else if (action === 'reformulate') {
+        triggerIncomprehensionReformulate();
+      } else if (action === 'skip-question') {
+        skipActiveQuestion();
+      } else if (action === 'note-question') {
+        noteActiveQuestionAnswer(runtime.questionKeywordDraft, true);
+      } else if (action === 'triage-brouillon') {
+        void triageTextWithAI(runtime.data.brouillonLibre);
+      } else if (action === 'add-manual-atcd') {
+        const label = runtime.manualAtcdDraftText.trim();
+        if (!label) {
+          showToast('Saisissez le libellé de l’antécédent');
+          return;
+        }
+        const newAtcd: StructuredAntecedentItem = {
+          id: 'atcd_' + Date.now(),
+          categorie: runtime.manualAtcdDraftCat,
+          libelleFr: label,
+          statut: 'valide',
+          source: 'manuel',
+        };
+        runtime.data.antecedents.push(newAtcd);
+        runtime.manualAtcdDraftText = '';
+        runtime.data.updatedAt = new Date().toISOString();
+        renderBilingualInterrogatoire();
+      } else if (action === 'sync-review') {
+        runtime.data.hdm.texteCorrige = buildLocalCorrectedDraft();
+        renderBilingualInterrogatoire();
+        showToast('Brouillon et réponses importés pour relecture');
+      } else if (action === 'inject-ai') {
+        void structureAndInject(true);
+      } else if (action === 'inject-local') {
+        void structureAndInject(false);
+      } else if (action === 'toggle-mic') {
+        if (voiceBuffer.isRecording) {
+          stopShortRecording(true);
+        }
+        voiceBuffer.micEnabled = !voiceBuffer.micEnabled;
+        renderBilingualInterrogatoire();
+      } else if (action === 'record-question') {
+        void startShortRecording('question');
+      } else if (action === 'record-libre') {
+        void startShortRecording('libre');
+      } else if (action === 'stop-record') {
+        stopShortRecording(false);
+      } else if (action === 'cancel-record') {
+        stopShortRecording(true);
+      } else if (action === 'purge-voice-now') {
+        purgeAllVoiceDataNow(false);
+      } else if (action === 'clear-ai-error') {
+        runtime.aiErrorMessage = '';
+        renderBilingualInterrogatoire();
+      }
+    };
+  });
+}

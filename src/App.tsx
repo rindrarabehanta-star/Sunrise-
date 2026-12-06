@@ -1,4 +1,6 @@
 import { useEffect } from 'react';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { confirmMandatoryVoicePurge } from './medobs/bilingualInterrogatoire';
 import {
   addEvolutionEntry,
   applyQuickManagerStatus,
@@ -279,6 +281,7 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
+              <PWAInstallButton />
               <div id="header-tools-wrap" className="relative">
                 <button
                   type="button"
@@ -1839,6 +1842,9 @@ export default function App() {
                 </div>
               </div>
 
+              {/* INTERROGATOIRE BILINGUE (MG ↔ FR) & ORIENTATION DIAGNOSTIQUE */}
+              <div id="bilingual-od-container" />
+
               {/* ATCD INTERACTIFS */}
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-medical-600 flex items-center gap-1.5">
@@ -3371,6 +3377,40 @@ export default function App() {
 
         <div id="messenger-window" className="hidden" />
       </div>
+
+      {/* MODALE OBLIGATOIRE DE PURGE DES SAISIES VOCALES */}
+      <div
+        id="voice-purge-modal"
+        className="hidden fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="voice-purge-modal-title"
+      >
+        <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-rose-200 p-5 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-lg shrink-0">
+              <i className="fa-solid fa-shield-halved" />
+            </div>
+            <div className="space-y-1">
+              <h3 id="voice-purge-modal-title" className="font-extrabold text-sm text-slate-900">
+                Observation enregistrée — Purge vocale obligatoire
+              </h3>
+              <p id="voice-purge-modal-detail" className="text-xs text-slate-600 leading-relaxed">
+                L&apos;observation écrite a bien été sauvegardée. Pour garantir la confidentialité médicale, les enregistrements audio et transcriptions temporaires en mémoire doivent être définitivement effacés maintenant.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => confirmMandatoryVoicePurge()}
+            className="w-full py-3 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm shadow-lg flex items-center justify-center gap-2 touch-btn"
+          >
+            <i className="fa-solid fa-trash-can" /> Effacer les saisies vocales maintenant
+          </button>
+        </div>
+      </div>
+
+      <OfflineIndicator />
     </div>
   );
 }

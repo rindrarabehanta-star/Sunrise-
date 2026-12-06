@@ -25,6 +25,7 @@ import {
   where,
   type Firestore,
 } from 'firebase/firestore';
+import { cleanupVoiceOnSessionExit } from './bilingualInterrogatoire';
 import type {
   AccountProfile,
   GroupRecord,
@@ -861,6 +862,7 @@ export async function handlePasswordReset(): Promise<void> {
 }
 
 export async function handleLogout(): Promise<void> {
+  cleanupVoiceOnSessionExit();
   const currentUser = auth?.currentUser || null;
   await markUserOffline(currentUser);
   detachListeners();
