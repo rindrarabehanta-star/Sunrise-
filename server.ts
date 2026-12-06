@@ -10,9 +10,21 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ALLOWED_FREE_GEMINI_MODELS = new Set([
-  'gemini-4-hydrogen',
+const ALLOWED_GEMINI_MODELS = new Set([
+  // Gamme Flash
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+  // Gamme Flash-Lite
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+  // Gamme Gemini 4 & Série Pro
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-3.1-pro-preview',
+  // Compatibilité modèles existants
   'gemini-2.5-flash',
   'gemini-2.5-pro',
 ]);
@@ -29,13 +41,13 @@ async function startServer() {
       if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
         res.status(500).json({
           error:
-            "Clé serveur GEMINI_API_KEY non configurée dans l'environnement AI Studio.",
+            'Clé serveur GEMINI_API_KEY non configurée dans Settings > Secrets.',
         });
         return;
       }
 
       const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
-      const model = ALLOWED_FREE_GEMINI_MODELS.has(rawModel)
+      const model = ALLOWED_GEMINI_MODELS.has(rawModel)
         ? rawModel
         : 'gemini-4-hydrogen';
       const promptSystem =
@@ -67,9 +79,20 @@ async function startServer() {
 
       res.json({ text, model });
     } catch (err: unknown) {
-      const msg =
+      const rawMsg =
         err instanceof Error ? err.message : 'Erreur lors de la génération Gemini.';
-      console.error('[/api/gemini/generate] Error:', msg);
+      const lower = rawMsg.toLowerCase();
+      let msg = rawMsg;
+      if (lower.includes('429') || lower.includes('resource_exhausted')) {
+        msg =
+          'Quota atteint ou modèle nécessitant une clé facturée (vérifiez Settings > Secrets ou utilisez un modèle Flash / Flash-Lite / Gemini 4 Hydrogen).';
+      } else if (lower.includes('403') || lower.includes('permission_denied') || lower.includes('api_key_invalid')) {
+        msg =
+          'Clé Gemini invalide ou autorisation insuffisante dans Settings > Secrets.';
+      } else if (lower.includes('404') || lower.includes('not_found')) {
+        msg = `Modèle indisponible sur cet endpoint (${rawMsg}).`;
+      }
+      console.error('[/api/gemini/generate] Error:', rawMsg);
       res.status(500).json({ error: msg });
     }
   });

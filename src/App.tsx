@@ -33,6 +33,7 @@ import {
   switchFormTab,
   switchView,
   syncActiveTemplateVisibilityBar,
+  toggleHeaderToolsMenu,
   toggleThemeMode,
 } from './medobs/app';
 import { ALL_CALCULATORS } from './medobs/calculatorsEngine';
@@ -278,16 +279,77 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
-              <button
-                type="button"
-                onClick={() => openCalculatorInFullView('adiva')}
-                id="header-calc-btn"
-                className="text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn"
-                title="Ouvrir les calculateurs cliniques & scores médicaux"
-              >
-                <i className="fa-solid fa-calculator text-amber-200" />
-                <span>Calcule</span>
-              </button>
+              <div id="header-tools-wrap" className="relative">
+                <button
+                  type="button"
+                  id="header-tools-btn"
+                  aria-expanded="false"
+                  aria-haspopup="true"
+                  onClick={() => toggleHeaderToolsMenu()}
+                  className="text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn"
+                  title="Outils cliniques (ScoreMed, normes biologiques, paramètres)"
+                >
+                  <i className="fa-solid fa-screwdriver-wrench text-amber-200" />
+                  <span>Outils</span>
+                  <i className="fa-solid fa-chevron-down text-[10px] opacity-80" />
+                </button>
+                <div
+                  id="header-tools-menu"
+                  className="hidden absolute right-0 mt-1.5 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200 py-1.5 z-50 overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    id="header-calc-btn"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openCalculatorInFullView('adiva');
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <i className="fa-solid fa-calculator text-medical-600 shrink-0" />
+                      <span className="truncate">ScoreMed</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-md bg-sky-50 text-medical-700 border border-sky-200 text-[10px] font-extrabold shrink-0">
+                      {ALL_CALCULATORS.length} scores
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openCalculatorInFullView('adiva');
+                    }}
+                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                  >
+                    <i className="fa-solid fa-syringe text-sky-600 w-3.5 text-center" />
+                    <span>Score A-DIVA (Accès veineux)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openCalculatorInFullView('valeurs_bio');
+                    }}
+                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                  >
+                    <i className="fa-solid fa-flask-vial text-emerald-600 w-3.5 text-center" />
+                    <span>Valeurs biologiques usuelles</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openSettingsView();
+                    }}
+                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                  >
+                    <i className="fa-solid fa-sliders text-slate-500 w-3.5 text-center" />
+                    <span>Paramètres d&apos;observation</span>
+                  </button>
+                </div>
+              </div>
 
               <button
                 type="button"
@@ -373,26 +435,36 @@ export default function App() {
             </div>
           </div>
 
-          {/* Barre configuration IA gratuite & API sélectionnables */}
-          <div className="bg-medical-800/90 border-t border-white/10 px-3 sm:px-4 py-1.5">
+          {/* Barre configuration gammes Gemini & éditeur de clé API externe */}
+          <div className="bg-medical-800/90 border-t border-white/10 px-3 sm:px-4 py-1.5 space-y-1.5">
             <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-2 flex-1 min-w-[230px]">
                 <span className="text-sky-200 font-semibold hidden sm:inline shrink-0">
                   <i className="fa-solid fa-robot mr-1 text-emerald-300" />
-                  IA Gratuite :
+                  Modèle IA :
                 </span>
                 <select
                   id="openrouter-model"
                   defaultValue="google|gemini-4-hydrogen"
                   className="flex-1 sm:max-w-sm bg-medical-900 text-white border border-white/25 rounded-lg px-2.5 py-1 text-xs font-semibold outline-none"
                 >
-                  <optgroup label="Google Gemini (Gratuit · Sans clé requise)">
-                    <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit (Recommandé)</option>
-                    <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash Lite — Gratuit (Ultra-rapide)</option>
-                    <option value="google|gemini-2.5-flash">Gemini 2.5 Flash — Gratuit (Équilibré)</option>
-                    <option value="google|gemini-2.5-pro">Gemini 2.5 Pro — Standard (Raisonnement avancé)</option>
+                  <optgroup label="Gamme Flash (Google Gemini)">
+                    <option value="google|gemini-3.8-flash">Gemini 3.8 Flash (gemini-3.8-flash)</option>
+                    <option value="google|gemini-3.6-flash">Gemini 3.6 Flash (gemini-3.6-flash)</option>
+                    <option value="google|gemini-3-flash-preview">Gemini 3 Flash Preview (gemini-3-flash-preview)</option>
                   </optgroup>
-                  <optgroup label="OpenRouter (API Gratuite :free · Clé OpenRouter)">
+                  <optgroup label="Gamme Flash-Lite (Google Gemini)">
+                    <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
+                    <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
+                    <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
+                  </optgroup>
+                  <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
+                    <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
+                    <option value="google|gemini-4-carbon">Gemini 4 Carbon — Clé payante (gemini-4-carbon)</option>
+                    <option value="google|gemini-4-neon">Gemini 4 Neon — Clé payante (gemini-4-neon)</option>
+                    <option value="google|gemini-3.1-pro-preview">Gemini 3.1 Pro (gemini-3.1-pro-preview)</option>
+                  </optgroup>
+                  <optgroup label="OpenRouter (API Gratuite :free · Clé externe)">
                     <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
                     <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
                     <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
@@ -406,18 +478,93 @@ export default function App() {
                   </optgroup>
                 </select>
               </div>
-              <div id="gemini-free-badge" className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-300/35 text-emerald-100 font-semibold">
-                <i className="fa-solid fa-circle-check text-emerald-300" />
-                <span>Gemini gratuit activé côté serveur (sans clé)</span>
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <div
+                  id="gemini-free-badge"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-300/35 text-emerald-100 font-semibold"
+                >
+                  <i className="fa-solid fa-circle-check text-emerald-300" />
+                  <span>Gemini via serveur (Settings &gt; Secrets)</span>
+                </div>
+                <button
+                  type="button"
+                  id="gemini-ranges-toggle-btn"
+                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-sky-100 border border-white/15 font-semibold flex items-center gap-1 transition"
+                  title="Voir les gammes et variantes spécialisées Gemini"
+                >
+                  <i className="fa-solid fa-layer-group text-sky-300" />
+                  <span>Gammes Gemini</span>
+                </button>
+                <button
+                  type="button"
+                  id="toggle-external-key-editor-btn"
+                  aria-expanded="false"
+                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 font-semibold flex items-center gap-1.5 transition"
+                  title="Éditer votre clé API externe (OpenRouter, Groq, Mistral)"
+                >
+                  <span id="external-key-status-dot" className="w-2 h-2 rounded-full bg-amber-300/80 shrink-0" />
+                  <i className="fa-solid fa-key text-amber-300" />
+                  <span>Éditeur clé API</span>
+                </button>
               </div>
-              <div id="openrouter-api-key-wrap" className="hidden flex items-center gap-1.5 flex-1 min-w-[200px]">
-                <i className="fa-solid fa-key text-amber-300" />
+            </div>
+
+            <div
+              id="openrouter-api-key-wrap"
+              className="hidden max-w-5xl mx-auto pt-1 flex flex-wrap items-center gap-1.5 text-[11px]"
+            >
+              <span className="text-amber-200 font-semibold shrink-0 flex items-center gap-1">
+                <i className="fa-solid fa-key" />
+                Clé API externe (OpenRouter / Groq / Mistral) :
+              </span>
+              <div className="flex items-center gap-1 flex-1 min-w-[210px]">
                 <input
                   type="password"
                   id="openrouter-api-key"
-                  placeholder="Clé API OpenRouter / Groq / Mistral..."
-                  className="w-full bg-white/10 text-white placeholder-sky-200/70 px-2.5 py-1 rounded-lg border border-white/15 focus:outline-none focus:bg-white/20 text-xs"
+                  placeholder="Coller votre clé API OpenRouter, Groq ou Mistral..."
+                  className="w-full bg-white/10 text-white placeholder-sky-200/70 px-2.5 py-1 rounded-lg border border-white/20 focus:outline-none focus:bg-white/20 text-xs font-mono"
                 />
+                <button
+                  type="button"
+                  id="toggle-external-key-vis-btn"
+                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-sky-100 border border-white/15"
+                  title="Afficher / masquer la clé"
+                >
+                  <i id="toggle-external-key-vis-icon" className="fa-solid fa-eye" />
+                </button>
+                <button
+                  type="button"
+                  id="save-external-key-btn"
+                  className="px-2.5 py-1 rounded-lg bg-emerald-500/30 hover:bg-emerald-500/45 text-emerald-100 border border-emerald-300/30 font-bold"
+                >
+                  Enregistrer
+                </button>
+                <button
+                  type="button"
+                  id="clear-external-key-btn"
+                  className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-100 border border-rose-300/30 font-semibold"
+                  title="Effacer la clé"
+                >
+                  Effacer
+                </button>
+              </div>
+            </div>
+
+            <div
+              id="gemini-ranges-drawer"
+              className="hidden max-w-5xl mx-auto p-2.5 rounded-xl bg-medical-900/90 border border-white/15 text-[11px] text-sky-100 space-y-1"
+            >
+              <div>
+                <strong className="text-white">Gamme Flash :</strong> gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview ·{' '}
+                <span className="text-sky-200">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
+              </div>
+              <div>
+                <strong className="text-white">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
+              </div>
+              <div>
+                <strong className="text-white">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}
+                <span className="text-sky-200">Ouverts &amp; spécialisés : Gemma 4, Gemini 3.5 Transcribe, Gemini 4 Live / Live Translate, Genie 4</span>
               </div>
             </div>
           </div>
@@ -427,7 +574,7 @@ export default function App() {
         <main className="flex-1 max-w-5xl w-full mx-auto p-3 sm:p-4 space-y-4">
           {/* VUE ACCUEIL : SÉLECTION DU STAGE & ÉTUDIANTS DANS LE SERVICE */}
           <section id="view-stages" className="space-y-4">
-            {/* BOUTON / ACCÈS CALCULE TOUT EN HAUT DE L'ACCUEIL */}
+            {/* BOUTON / ACCÈS SCOREMED TOUT EN HAUT DE L'ACCUEIL */}
             <button
               type="button"
               onClick={() => openCalculatorInFullView('adiva')}
@@ -438,7 +585,7 @@ export default function App() {
                   <i className="fa-solid fa-calculator" />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-base sm:text-lg font-extrabold tracking-tight">Calcule</div>
+                  <div className="text-base sm:text-lg font-extrabold tracking-tight">ScoreMed</div>
                   <div className="text-[11px] sm:text-xs text-sky-100 truncate">
                     Score A-DIVA &amp; {ALL_CALCULATORS.length} calculateurs cliniques, échelles et normes biologiques
                   </div>
@@ -631,14 +778,14 @@ export default function App() {
             </div>
           </section>
 
-          {/* VUE CALCULE : CALCULATEURS CLINIQUES & SCORES MÉDICAUX */}
+          {/* VUE SCOREMED : CALCULATEURS CLINIQUES & SCORES MÉDICAUX */}
           <section id="view-calculators" className="hidden space-y-4">
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
                     <i className="fa-solid fa-calculator text-medical-600" />
-                    <span>Calcule — Calculateurs Cliniques &amp; Scores Médicaux</span>
+                    <span>ScoreMed — Calculateurs Cliniques &amp; Scores Médicaux</span>
                   </h2>
                   <p className="text-xs text-slate-500">
                     Score A-DIVA et catalogue complet des scores, échelles, formules et référentiels (index alphabétique complet 0–9 &amp; A à W).
@@ -2092,7 +2239,7 @@ export default function App() {
                     onClick={() => openCalculatorInFullView('adiva')}
                     className="px-3 py-1.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl text-xs font-bold shadow-xs touch-btn shrink-0"
                   >
-                    <i className="fa-solid fa-up-right-from-square mr-1" /> Tout ouvrir (Calcule)
+                    <i className="fa-solid fa-up-right-from-square mr-1" /> Tout ouvrir (ScoreMed)
                   </button>
                 </div>
 

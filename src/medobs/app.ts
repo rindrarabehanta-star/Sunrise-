@@ -912,9 +912,21 @@ function collectPatientFromForm(): PatientRecord {
   };
 }
 
+export function toggleHeaderToolsMenu(forceOpen?: boolean): void {
+  const menu = $('header-tools-menu');
+  const btn = $('header-tools-btn');
+  if (!menu) return;
+  const shouldOpen = forceOpen !== undefined ? forceOpen : menu.classList.contains('hidden');
+  setHidden('header-tools-menu', !shouldOpen);
+  if (btn) {
+    btn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
+  }
+}
+
 export function switchView(
   view: 'stages' | 'calculators' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'
 ): void {
+  toggleHeaderToolsMenu(false);
   setHidden('view-stages', view !== 'stages');
   setHidden('view-calculators', view !== 'calculators');
   setHidden('view-rooms', view !== 'rooms');
@@ -947,12 +959,20 @@ export function switchView(
       : 'py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0';
   });
 
+  const toolsBtn = $('header-tools-btn');
+  if (toolsBtn) {
+    toolsBtn.className =
+      view === 'calculators'
+        ? 'text-xs bg-white text-medical-800 border border-white px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-extrabold transition touch-btn shadow-xs'
+        : 'text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn';
+  }
+
   const calcHeaderBtn = $('header-calc-btn');
   if (calcHeaderBtn) {
     calcHeaderBtn.className =
       view === 'calculators'
-        ? 'text-xs bg-white text-medical-800 border border-white px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-extrabold transition touch-btn shadow-xs'
-        : 'text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn';
+        ? 'w-full text-left px-3 py-2 bg-sky-50 text-medical-800 font-extrabold text-xs flex items-center justify-between gap-2 transition'
+        : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition';
   }
 
   updateHeaderStagePill();
@@ -2467,10 +2487,24 @@ export function renderAll(): void {
   }
 }
 
+let externalKeyEditorOpen = false;
+
 function syncAIKeyBarUI(): void {
   const isGemini = isServerSideGeminiSelected();
-  setHidden('openrouter-api-key-wrap', isGemini);
+  setHidden('openrouter-api-key-wrap', isGemini && !externalKeyEditorOpen);
   setHidden('gemini-free-badge', !isGemini);
+
+  const hasSavedKey = Boolean((getValue('openrouter-api-key') || '').trim());
+  const dot = $('external-key-status-dot');
+  if (dot) {
+    dot.className = hasSavedKey
+      ? 'w-2 h-2 rounded-full bg-emerald-400 shrink-0'
+      : 'w-2 h-2 rounded-full bg-amber-300/80 shrink-0';
+  }
+  const toggleBtn = $('toggle-external-key-editor-btn');
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', !isGemini || externalKeyEditorOpen ? 'true' : 'false');
+  }
 }
 
 export function initMedObsApp(): void {
@@ -2493,10 +2527,60 @@ export function initMedObsApp(): void {
 
   $input('openrouter-api-key')?.addEventListener('input', (e) => {
     localStorage.setItem(STORAGE_KEYS.apiKey, (e.target as HTMLInputElement).value);
+    syncAIKeyBarUI();
   });
   $input('openrouter-model')?.addEventListener('change', (e) => {
     localStorage.setItem(STORAGE_KEYS.apiModel, (e.target as HTMLSelectElement).value);
     syncAIKeyBarUI();
+  });
+
+  $('toggle-external-key-editor-btn')?.addEventListener('click', () => {
+    externalKeyEditorOpen = !externalKeyEditorOpen;
+    syncAIKeyBarUI();
+  });
+
+  $('toggle-external-key-vis-btn')?.addEventListener('click', () => {
+    const inp = $input('openrouter-api-key');
+    const icon = $('toggle-external-key-vis-icon');
+    if (!(inp instanceof HTMLInputElement)) return;
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    if (icon) {
+      icon.className = show ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye';
+    }
+  });
+
+  $('save-external-key-btn')?.addEventListener('click', () => {
+    const val = (getValue('openrouter-api-key') || '').trim();
+    if (val) {
+      localStorage.setItem(STORAGE_KEYS.apiKey, val);
+      showToast('Clé API externe enregistrée');
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.apiKey);
+      showToast('Clé API externe vide');
+    }
+    syncAIKeyBarUI();
+  });
+
+  $('clear-external-key-btn')?.addEventListener('click', () => {
+    setValue('openrouter-api-key', '');
+    localStorage.removeItem(STORAGE_KEYS.apiKey);
+    syncAIKeyBarUI();
+    showToast('Clé API externe effacée');
+  });
+
+  $('gemini-ranges-toggle-btn')?.addEventListener('click', () => {
+    const drawer = $('gemini-ranges-drawer');
+    if (!drawer) return;
+    setHidden('gemini-ranges-drawer', !drawer.classList.contains('hidden'));
+  });
+
+  document.addEventListener('click', (e) => {
+    const wrap = $('header-tools-wrap');
+    const menu = $('header-tools-menu');
+    if (wrap && menu && !menu.classList.contains('hidden') && !wrap.contains(e.target as Node)) {
+      toggleHeaderToolsMenu(false);
+    }
   });
 
   [

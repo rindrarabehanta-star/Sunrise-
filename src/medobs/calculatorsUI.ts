@@ -665,7 +665,7 @@ function bindCardEvents(container: HTMLElement, scope: 'full' | 'obs'): void {
 }
 
 // ============================================================================
-// 1. VUE COMPLÈTE "CALCULE" (#view-calculators)
+// 1. VUE COMPLÈTE "SCOREMED" (#view-calculators)
 // ============================================================================
 export function renderFullCalculatorsView(): void {
   const catBox = $('calc-categories-bar');
@@ -839,7 +839,7 @@ export function renderVitalSignScoresLive(): void {
               : ''
           }
           <button type="button" id="vital-scores-open-all-btn" class="px-2.5 py-1 bg-white hover:bg-slate-50 text-medical-700 border border-medical-200 rounded-lg font-bold text-[11px] touch-btn">
-            Calcule (${ALL_CALCULATORS.length}) →
+            ScoreMed (${ALL_CALCULATORS.length}) →
           </button>
         </div>
       </div>
