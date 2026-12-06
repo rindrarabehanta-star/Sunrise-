@@ -43,12 +43,20 @@ import {
   buildObservationFromFormOrPatient,
   formatVitalSignsSummary,
   generateEvolutionText,
+  isServerSideGeminiSelected,
   toggleAutoPhyEvo,
   toggleAutoPsyEvo,
   toggleAutoPsyOM,
   toggleGynecoBlock,
   toggleToxDetails,
 } from './observation';
+import {
+  initCalculatorsModule,
+  openCalculatorInFullView,
+  renderFullCalculatorsView,
+  renderObsInlineCalculator,
+  renderVitalSignScoresLive,
+} from './calculatorsUI';
 import {
   initRoomsModule,
   renderRoomsView,
@@ -836,6 +844,8 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setText('evo-count', String((patient.evolutions || []).length));
   setText('form-save-status-badge', 'Enregistré');
   renderEvoHistoryList(patient);
+  renderVitalSignScoresLive();
+  renderObsInlineCalculator();
 }
 
 export function handleFormPatientStatusChange(): void {
@@ -902,8 +912,11 @@ function collectPatientFromForm(): PatientRecord {
   };
 }
 
-export function switchView(view: 'stages' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'): void {
+export function switchView(
+  view: 'stages' | 'calculators' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'
+): void {
   setHidden('view-stages', view !== 'stages');
+  setHidden('view-calculators', view !== 'calculators');
   setHidden('view-rooms', view !== 'rooms');
   setHidden('view-list', view !== 'list');
   setHidden('view-form', view !== 'form');
@@ -934,8 +947,20 @@ export function switchView(view: 'stages' | 'rooms' | 'list' | 'form' | 'friends
       : 'py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0';
   });
 
+  const calcHeaderBtn = $('header-calc-btn');
+  if (calcHeaderBtn) {
+    calcHeaderBtn.className =
+      view === 'calculators'
+        ? 'text-xs bg-white text-medical-800 border border-white px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-extrabold transition touch-btn shadow-xs'
+        : 'text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn';
+  }
+
   updateHeaderStagePill();
   if (view === 'stages') renderStagesView();
+  if (view === 'calculators') {
+    setHidden('calc-return-obs-btn', !state.currentPatientId);
+    renderFullCalculatorsView();
+  }
   if (view === 'rooms') renderRoomsView();
   if (view === 'list') renderPatientsList();
   if (view === 'friends') renderFriendsViewContent();
@@ -944,6 +969,15 @@ export function switchView(view: 'stages' | 'rooms' | 'list' | 'form' | 'friends
     renderSettingsView();
     renderSettingsStageSection();
   }
+}
+
+export function returnFromCalculatorsView(): void {
+  if (state.currentPatientId) {
+    switchView('form');
+    switchFormTab('obs');
+    return;
+  }
+  switchView('stages');
 }
 
 export function openSettingsView(fromForm = false): void {
@@ -984,6 +1018,8 @@ export function switchFormTab(tab: 'obs' | 'evo' | 'presentation' | 'settings'):
 
   if (tab === 'obs') {
     renderFormCustomizations();
+    renderVitalSignScoresLive();
+    renderObsInlineCalculator();
   }
   if (tab === 'evo') {
     updateEvoDateDisplay();
@@ -2431,6 +2467,12 @@ export function renderAll(): void {
   }
 }
 
+function syncAIKeyBarUI(): void {
+  const isGemini = isServerSideGeminiSelected();
+  setHidden('openrouter-api-key-wrap', isGemini);
+  setHidden('gemini-free-badge', !isGemini);
+}
+
 export function initMedObsApp(): void {
   if (appInitialized) return;
   appInitialized = true;
@@ -2441,14 +2483,54 @@ export function initMedObsApp(): void {
   const savedKey = localStorage.getItem(STORAGE_KEYS.apiKey);
   if (savedKey) setValue('openrouter-api-key', savedKey);
   const savedModel = localStorage.getItem(STORAGE_KEYS.apiModel);
-  if (savedModel) setValue('openrouter-model', savedModel);
+  const modelEl = $input('openrouter-model') as HTMLSelectElement | null;
+  if (savedModel && modelEl && Array.from(modelEl.options).some((o) => o.value === savedModel)) {
+    modelEl.value = savedModel;
+  } else if (modelEl) {
+    modelEl.value = 'google|gemini-4-hydrogen';
+  }
+  syncAIKeyBarUI();
 
   $input('openrouter-api-key')?.addEventListener('input', (e) => {
     localStorage.setItem(STORAGE_KEYS.apiKey, (e.target as HTMLInputElement).value);
   });
   $input('openrouter-model')?.addEventListener('change', (e) => {
     localStorage.setItem(STORAGE_KEYS.apiModel, (e.target as HTMLSelectElement).value);
+    syncAIKeyBarUI();
   });
+
+  [
+    'om-vital-ta',
+    'om-vital-fc',
+    'om-vital-fr',
+    'om-vital-temp',
+    'om-vital-spo2',
+    'om-vital-poids',
+    'om-vital-imc',
+    'om-vital-ips',
+    'field-age',
+    'field-sexe',
+  ].forEach((vid) => {
+    const el = $input(vid);
+    if (!el) return;
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+      renderVitalSignScoresLive();
+    });
+  });
+
+  initCalculatorsModule({
+    onOpenFullCalculatorsView: () => switchView('calculators'),
+    onReturnToObservation: () => {
+      if (state.currentPatientId) {
+        switchView('form');
+        switchFormTab('obs');
+      } else {
+        switchView('stages');
+      }
+    },
+    hasActivePatientForm: () => Boolean(state.currentPatientId),
+  });
+  void openCalculatorInFullView;
 
   state.patients = loadLocalPatients();
   state.rooms = loadLocalRooms();

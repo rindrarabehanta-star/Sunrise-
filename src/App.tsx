@@ -21,6 +21,7 @@ import {
   refreshPresentationTab,
   renderPatientsList,
   resetAccountTemplates,
+  returnFromCalculatorsView,
   returnFromSettingsView,
   saveCurrentPatient,
   saveEditedEvolution,
@@ -34,6 +35,14 @@ import {
   syncActiveTemplateVisibilityBar,
   toggleThemeMode,
 } from './medobs/app';
+import { ALL_CALCULATORS } from './medobs/calculatorsEngine';
+import {
+  handleFullCalcSearchInput,
+  handleObsCalcSearchInput,
+  handleObsCalcSelectChange,
+  openCalculatorInFullView,
+  toggleFullCalcAlphaSort,
+} from './medobs/calculatorsUI';
 import {
   addCustomBlueButtonFromUI,
   addCustomTextZoneFromUI,
@@ -271,6 +280,17 @@ export default function App() {
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
               <button
                 type="button"
+                onClick={() => openCalculatorInFullView('adiva')}
+                id="header-calc-btn"
+                className="text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn"
+                title="Ouvrir les calculateurs cliniques & scores médicaux"
+              >
+                <i className="fa-solid fa-calculator text-amber-200" />
+                <span>Calcule</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => switchView('stages')}
                 id="header-stage-btn"
                 className="text-xs bg-sky-500/30 hover:bg-sky-400/40 border border-sky-200/35 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
@@ -353,35 +373,51 @@ export default function App() {
             </div>
           </div>
 
-          {/* Barre configuration IA */}
+          {/* Barre configuration IA gratuite & API sélectionnables */}
           <div className="bg-medical-800/90 border-t border-white/10 px-3 sm:px-4 py-1.5">
             <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+              <div className="flex items-center gap-2 flex-1 min-w-[230px]">
+                <span className="text-sky-200 font-semibold hidden sm:inline shrink-0">
+                  <i className="fa-solid fa-robot mr-1 text-emerald-300" />
+                  IA Gratuite :
+                </span>
+                <select
+                  id="openrouter-model"
+                  defaultValue="google|gemini-4-hydrogen"
+                  className="flex-1 sm:max-w-sm bg-medical-900 text-white border border-white/25 rounded-lg px-2.5 py-1 text-xs font-semibold outline-none"
+                >
+                  <optgroup label="Google Gemini (Gratuit · Sans clé requise)">
+                    <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit (Recommandé)</option>
+                    <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash Lite — Gratuit (Ultra-rapide)</option>
+                    <option value="google|gemini-2.5-flash">Gemini 2.5 Flash — Gratuit (Équilibré)</option>
+                    <option value="google|gemini-2.5-pro">Gemini 2.5 Pro — Standard (Raisonnement avancé)</option>
+                  </optgroup>
+                  <optgroup label="OpenRouter (API Gratuite :free · Clé OpenRouter)">
+                    <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
+                    <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
+                    <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
+                    <option value="openrouter|qwen/qwen-2.5-72b-instruct:free">OpenRouter · Qwen 2.5 72B (:free)</option>
+                    <option value="openrouter|mistralai/mistral-small-3.1-24b-instruct:free">OpenRouter · Mistral Small 3.1 (:free)</option>
+                  </optgroup>
+                  <optgroup label="Groq &amp; Mistral (API Gratuite · Clé externe)">
+                    <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B Versatile</option>
+                    <option value="groq|llama-3.1-8b-instant">Groq · Llama 3.1 8B Instant</option>
+                    <option value="mistral|open-mistral-nemo">Mistral · Open Mistral Nemo</option>
+                  </optgroup>
+                </select>
+              </div>
+              <div id="gemini-free-badge" className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-300/35 text-emerald-100 font-semibold">
+                <i className="fa-solid fa-circle-check text-emerald-300" />
+                <span>Gemini gratuit activé côté serveur (sans clé)</span>
+              </div>
+              <div id="openrouter-api-key-wrap" className="hidden flex items-center gap-1.5 flex-1 min-w-[200px]">
                 <i className="fa-solid fa-key text-amber-300" />
                 <input
                   type="password"
                   id="openrouter-api-key"
-                  placeholder="Clé API Gemini / OpenRouter / Groq / Mistral..."
+                  placeholder="Clé API OpenRouter / Groq / Mistral..."
                   className="w-full bg-white/10 text-white placeholder-sky-200/70 px-2.5 py-1 rounded-lg border border-white/15 focus:outline-none focus:bg-white/20 text-xs"
                 />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-sky-200 hidden sm:inline">Modèle :</span>
-                <select
-                  id="openrouter-model"
-                  defaultValue="google|gemini-2.5-flash"
-                  className="bg-medical-900 text-white border border-white/20 rounded-lg px-2 py-1 text-xs outline-none"
-                >
-                  <option value="google|gemini-2.5-flash">Gemini 2.5 Flash (Google AI Studio)</option>
-                  <option value="google|gemini-2.5-pro">Gemini 2.5 Pro (Google AI Studio)</option>
-                  <option value="openrouter|openai/gpt-4o-mini">OpenRouter · GPT-4o Mini</option>
-                  <option value="openrouter|deepseek/deepseek-chat">OpenRouter · DeepSeek Chat</option>
-                  <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">
-                    OpenRouter · Llama 3.3 70B (Gratuit)
-                  </option>
-                  <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B</option>
-                  <option value="mistral|mistral-small-latest">Mistral · Small Latest</option>
-                </select>
               </div>
             </div>
           </div>
@@ -391,6 +427,28 @@ export default function App() {
         <main className="flex-1 max-w-5xl w-full mx-auto p-3 sm:p-4 space-y-4">
           {/* VUE ACCUEIL : SÉLECTION DU STAGE & ÉTUDIANTS DANS LE SERVICE */}
           <section id="view-stages" className="space-y-4">
+            {/* BOUTON / ACCÈS CALCULE TOUT EN HAUT DE L'ACCUEIL */}
+            <button
+              type="button"
+              onClick={() => openCalculatorInFullView('adiva')}
+              className="w-full bg-gradient-to-r from-medical-700 via-medical-600 to-sky-600 hover:from-medical-800 hover:to-sky-700 text-white p-3.5 sm:p-4 rounded-2xl shadow-md flex items-center justify-between gap-3 transition touch-btn text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center text-lg shrink-0">
+                  <i className="fa-solid fa-calculator" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-base sm:text-lg font-extrabold tracking-tight">Calcule</div>
+                  <div className="text-[11px] sm:text-xs text-sky-100 truncate">
+                    Score A-DIVA &amp; {ALL_CALCULATORS.length} calculateurs cliniques, échelles et normes biologiques
+                  </div>
+                </div>
+              </div>
+              <span className="px-3 py-1.5 rounded-xl bg-white text-medical-800 font-extrabold text-xs shrink-0 shadow-xs">
+                Ouvrir <i className="fa-solid fa-arrow-right ml-1" />
+              </span>
+            </button>
+
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
@@ -570,6 +628,84 @@ export default function App() {
                 </span>
               </div>
               <div id="stages-history-list" className="space-y-2" />
+            </div>
+          </section>
+
+          {/* VUE CALCULE : CALCULATEURS CLINIQUES & SCORES MÉDICAUX */}
+          <section id="view-calculators" className="hidden space-y-4">
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                    <i className="fa-solid fa-calculator text-medical-600" />
+                    <span>Calcule — Calculateurs Cliniques &amp; Scores Médicaux</span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Score A-DIVA et catalogue complet des scores, échelles, formules et référentiels (index alphabétique complet 0–9 &amp; A à W).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    id="calc-catalog-count"
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-50 text-medical-700 border border-sky-200"
+                  >
+                    {ALL_CALCULATORS.length} indices
+                  </span>
+                  <button
+                    type="button"
+                    id="calc-return-obs-btn"
+                    onClick={() => returnFromCalculatorsView()}
+                    className="hidden px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-arrow-left mr-1" /> Retour à l&apos;observation
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchView('stages')}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-house mr-1" /> Accueil
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
+                <i className="fa-solid fa-circle-info text-amber-600 mt-0.5 shrink-0" />
+                <span>
+                  <strong>Avertissement médical :</strong> Outil d&apos;aide au calcul clinique et à la révision. Ne remplace pas le jugement clinique ni la vérification des recommandations officielles en vigueur.
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <div className="relative flex-1 min-w-[220px]">
+                  <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs" />
+                  <input
+                    type="text"
+                    id="calc-search-input"
+                    onInput={(e) => handleFullCalcSearchInput(e.currentTarget.value)}
+                    placeholder="Rechercher un score, sigle ou mot-clé (ex: A-DIVA, sepsis, embolie, pédiatrie, QTc)..."
+                    className="w-full pl-8 pr-3 py-2 border border-slate-200 rounded-xl bg-slate-50 focus:bg-white text-xs outline-none focus:ring-2 focus:ring-medical-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  id="calc-sort-alpha-btn"
+                  onClick={() => toggleFullCalcAlphaSort()}
+                  className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold shrink-0 touch-btn"
+                >
+                  <i className="fa-solid fa-arrow-down-a-z mr-1" /> A → Z
+                </button>
+              </div>
+
+              <div id="calc-categories-bar" className="flex flex-wrap gap-1.5" />
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              <div
+                id="calc-catalog-list"
+                className="lg:col-span-5 space-y-2 max-h-[65vh] overflow-y-auto pr-1"
+              />
+              <div id="calc-active-detail" className="lg:col-span-7" />
             </div>
           </section>
 
@@ -1882,6 +2018,8 @@ export default function App() {
                       </datalist>
                     </div>
                   </div>
+                  {/* SCORES AUTOMATIQUES CALCULÉS SUR LES SIGNES GÉNÉRAUX & CONSTANTES */}
+                  <div id="vital-scores-live-panel" className="pt-1" />
                 </div>
 
                 <div className="p-3 bg-slate-50 rounded-xl border space-y-2 text-xs">
@@ -1933,6 +2071,51 @@ export default function App() {
                   <textarea id="om-gang-free" rows={2} placeholder="✎ Précisions aires ganglionnaires..." className="w-full p-2 border rounded-lg bg-white mt-1" />
                 </div>
                 <div id="custom-zones-examen_phy" className="hidden space-y-2.5" />
+              </div>
+
+              {/* INTERFACE CALCULATEURS CLINIQUES VISIBLE DIRECTEMENT DANS LA SAISIE D'OBSERVATION */}
+              <div
+                id="obs-calculators-panel"
+                className="bg-gradient-to-br from-sky-50/80 to-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-sky-200 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-100 pb-2.5">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-medical-700 flex items-center gap-1.5">
+                      <i className="fa-solid fa-calculator text-medical-600" /> Calculateurs Cliniques &amp; Scores Médicaux
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Calculez directement ici (A-DIVA, qSOFA, SOFA, Shock Index, QTc, Wells, STOP-BANG...) et insérez le résultat dans l&apos;observation.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openCalculatorInFullView('adiva')}
+                    className="px-3 py-1.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl text-xs font-bold shadow-xs touch-btn shrink-0"
+                  >
+                    <i className="fa-solid fa-up-right-from-square mr-1" /> Tout ouvrir (Calcule)
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs">
+                  <div className="sm:col-span-5 relative">
+                    <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs" />
+                    <input
+                      type="text"
+                      id="obs-calc-search"
+                      onInput={(e) => handleObsCalcSearchInput(e.currentTarget.value)}
+                      placeholder="Rechercher un score (ex: A-DIVA, Wells, RASS)..."
+                      className="w-full pl-8 pr-3 py-2 border border-slate-200 rounded-xl bg-white outline-none focus:ring-2 focus:ring-medical-500"
+                    />
+                  </div>
+                  <select
+                    id="obs-calc-select"
+                    onChange={(e) => handleObsCalcSelectChange(e.currentTarget.value)}
+                    className="sm:col-span-7 p-2 border border-slate-200 rounded-xl bg-white font-bold text-slate-800 outline-none focus:ring-2 focus:ring-medical-500"
+                  />
+                </div>
+
+                <div id="obs-calc-quick-bar" className="flex flex-wrap gap-1.5" />
+                <div id="obs-calc-inline-body" />
               </div>
 
               {/* EXAMEN PSYCHIATRIQUE INITIAL */}

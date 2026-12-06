@@ -679,53 +679,73 @@ export function generateDiagnosticHypothesesSection(): void {
   showToast('Hypothèses diagnostiques générées');
 }
 
+export function isServerSideGeminiSelected(): boolean {
+  const selection = $input('openrouter-model')?.value || 'google|gemini-4-hydrogen';
+  const [provider] = selection.includes('|') ? selection.split('|') : ['openrouter', selection];
+  return provider === 'google';
+}
+
 export async function callSelectedAIProvider(promptSystem: string, promptUser: string): Promise<string> {
   const apiKey = getValue('openrouter-api-key');
-  const selection = $input('openrouter-model')?.value || 'google|gemini-2.5-flash';
+  const selection = $input('openrouter-model')?.value || 'google|gemini-4-hydrogen';
   const [provider, model] = selection.includes('|') ? selection.split('|') : ['openrouter', selection];
 
-  if (!apiKey) {
-    throw new Error('Veuillez saisir votre clé API dans la barre en haut de la page.');
-  }
-
   try {
-    localStorage.setItem(STORAGE_KEYS.apiKey, apiKey);
     localStorage.setItem(STORAGE_KEYS.apiModel, selection);
+    if (apiKey) {
+      localStorage.setItem(STORAGE_KEYS.apiKey, apiKey);
+    }
   } catch {
     // ignore storage errors
   }
 
-  let url = '';
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  let body: Record<string, unknown> = {};
-
   if (provider === 'google') {
-    url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    body = {
-      systemInstruction: { parts: [{ text: promptSystem }] },
-      contents: [{ parts: [{ text: promptUser }] }],
-      generationConfig: { temperature: 0.2 },
-    };
-  } else {
-    headers['Authorization'] = `Bearer ${apiKey}`;
-    body = {
-      model,
-      messages: [
-        { role: 'system', content: promptSystem },
-        { role: 'user', content: promptUser },
-      ],
-      temperature: 0.2,
-    };
-
-    if (provider === 'openrouter') {
-      url = 'https://openrouter.ai/api/v1/chat/completions';
-      headers['HTTP-Referer'] = window.location.origin;
-      headers['X-Title'] = 'MedObs Hospital';
-    } else if (provider === 'groq') {
-      url = 'https://api.groq.com/openai/v1/chat/completions';
-    } else if (provider === 'mistral') {
-      url = 'https://api.mistral.ai/v1/chat/completions';
+    const response = await fetch('/api/gemini/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        systemPrompt: promptSystem,
+        userPrompt: promptUser,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error || `Erreur serveur Gemini HTTP ${response.status}`);
     }
+    const aiText = typeof data?.text === 'string' ? data.text : '';
+    if (!aiText) {
+      throw new Error("Réponse vide ou format inattendu de Gemini.");
+    }
+    return sanitizeGeneratedObservation(aiText);
+  }
+
+  if (!apiKey) {
+    throw new Error(`Veuillez saisir votre clé API (${provider.toUpperCase()}) dans la barre en haut.`);
+  }
+
+  let url = '';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+  const body: Record<string, unknown> = {
+    model,
+    messages: [
+      { role: 'system', content: promptSystem },
+      { role: 'user', content: promptUser },
+    ],
+    temperature: 0.2,
+  };
+
+  if (provider === 'openrouter') {
+    url = 'https://openrouter.ai/api/v1/chat/completions';
+    headers['HTTP-Referer'] = window.location.origin;
+    headers['X-Title'] = 'MedObs Hospital';
+  } else if (provider === 'groq') {
+    url = 'https://api.groq.com/openai/v1/chat/completions';
+  } else if (provider === 'mistral') {
+    url = 'https://api.mistral.ai/v1/chat/completions';
   }
 
   const response = await fetch(url, {
@@ -739,11 +759,7 @@ export async function callSelectedAIProvider(promptSystem: string, promptUser: s
     throw new Error(data?.error?.message || `Erreur API HTTP ${response.status}`);
   }
 
-  const aiText =
-    provider === 'google'
-      ? data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
-      : data?.choices?.[0]?.message?.content || '';
-
+  const aiText = data?.choices?.[0]?.message?.content || '';
   if (!aiText) {
     throw new Error("Réponse vide ou format inattendu de l'API.");
   }
@@ -753,13 +769,14 @@ export async function callSelectedAIProvider(promptSystem: string, promptUser: s
 
 export async function generateObservationWithAI(): Promise<void> {
   const apiKey = getValue('openrouter-api-key');
+  const useServerGemini = isServerSideGeminiSelected();
   const formData = collectFormDataForSkeleton();
   const filledSkeleton = buildStrictObservationDraft(formData);
   const cfg = getUserObservationSettings();
 
-  if (!apiKey) {
+  if (!useServerGemini && !apiKey) {
     setValue('field-obs-medicale', filledSkeleton);
-    showToast('Clé API absente : rédaction locale appliquée');
+    showToast('Clé API externe absente : rédaction locale appliquée');
     return;
   }
 
@@ -829,14 +846,15 @@ export function generateEvolutionText(): void {
 
 export async function generateEvolutionWithAI(): Promise<void> {
   const apiKey = getValue('openrouter-api-key');
+  const useServerGemini = isServerSideGeminiSelected();
   const jour = getValue('evo-jour-tag');
   const resume = getValue('evo-resume-text');
   const cat = getValue('evo-cat-text');
   const currentPres = getValue('evo-presentation-text');
 
-  if (!apiKey) {
+  if (!useServerGemini && !apiKey) {
     generateEvolutionText();
-    showToast('Clé API absente : rédaction locale appliquée');
+    showToast('Clé API externe absente : rédaction locale appliquée');
     return;
   }
 
