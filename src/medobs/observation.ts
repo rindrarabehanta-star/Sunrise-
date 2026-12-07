@@ -9,6 +9,7 @@ import {
   escapeHtml,
   getCheckedValues,
   getValue,
+  parseApiJsonResponse,
   setValue,
   showToast,
 } from './utils';
@@ -709,10 +710,7 @@ export async function callSelectedAIProvider(promptSystem: string, promptUser: s
         userPrompt: promptUser,
       }),
     });
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data?.error || `Erreur serveur Gemini HTTP ${response.status}`);
-    }
+    const data = await parseApiJsonResponse<{ text?: string }>(response, 'serveur Gemini');
     const aiText = typeof data?.text === 'string' ? data.text : '';
     if (!aiText) {
       throw new Error("Réponse vide ou format inattendu de Gemini.");
@@ -754,10 +752,9 @@ export async function callSelectedAIProvider(promptSystem: string, promptUser: s
     body: JSON.stringify(body),
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `Erreur API HTTP ${response.status}`);
-  }
+  const data = await parseApiJsonResponse<{
+    choices?: Array<{ message?: { content?: string } }>;
+  }>(response, provider.toUpperCase());
 
   const aiText = data?.choices?.[0]?.message?.content || '';
   if (!aiText) {

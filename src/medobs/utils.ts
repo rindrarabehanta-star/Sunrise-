@@ -57,6 +57,56 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
   }
 }
 
+export async function parseApiJsonResponse<T extends Record<string, unknown>>(
+  response: Response,
+  contextLabel = 'API'
+): Promise<T> {
+  const rawText = await response.text();
+  let parsed: unknown = null;
+
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as T & { error?: unknown };
+    if (!response.ok) {
+      const nestedMsg =
+        obj.error && typeof obj.error === 'object' && 'message' in obj.error
+          ? String((obj.error as { message?: unknown }).message ?? '')
+          : '';
+      const errMsg =
+        typeof obj.error === 'string' && obj.error.trim()
+          ? obj.error.trim()
+          : nestedMsg.trim() || `Erreur ${contextLabel} HTTP ${response.status}`;
+      throw new Error(errMsg);
+    }
+    return obj;
+  }
+
+  if (response.status === 404) {
+    throw new Error(
+      `Route ${contextLabel} introuvable (HTTP 404). Vérifiez que les fonctions /api/gemini/* sont déployées et que GEMINI_API_KEY est configurée.`
+    );
+  }
+  if (response.status === 413) {
+    throw new Error(
+      `Audio ou requête trop volumineuse (${contextLabel} HTTP 413). Réduisez la durée d'enregistrement.`
+    );
+  }
+
+  const cleanSnippet = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+  throw new Error(
+    cleanSnippet
+      ? `Réponse non-JSON (${contextLabel} HTTP ${response.status}) : ${cleanSnippet}`
+      : `Réponse vide (${contextLabel} HTTP ${response.status})`
+  );
+}
+
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 export function showToast(message: string): void {

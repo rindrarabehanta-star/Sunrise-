@@ -10,7 +10,7 @@ import type {
   QuestionPonctuelleEntry,
   StructuredAntecedentItem,
 } from './types';
-import { $, $input, escapeHtml, getValue, setValue, showToast } from './utils';
+import { $, $input, escapeHtml, getValue, parseApiJsonResponse, setValue, showToast } from './utils';
 
 interface RecentragePhrase {
   id: string;
@@ -622,10 +622,11 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       }),
     });
 
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data?.error || `Erreur transcription HTTP ${response.status}`);
-    }
+    const data = await parseApiJsonResponse<{
+      rawTranscript?: string;
+      frenchTranslation?: string;
+      clinicalSummaryFr?: string;
+    }>(response, 'transcription');
 
     capture.rawTranscript = normalizeText(data.rawTranscript);
     capture.frenchTranslation = normalizeText(data.frenchTranslation) || capture.rawTranscript;
@@ -714,11 +715,12 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
           model: getSelectedGeminiModel(),
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || `Erreur tri IA HTTP ${response.status}`);
-      }
-      result = data;
+      result = await parseApiJsonResponse<{
+        hdmPertinent?: string;
+        antecedentsSuggeres?: Array<{ categorie?: string; libelleFr?: string }>;
+        notesSecondaires?: string[];
+        bruitEcarteCount?: number;
+      }>(response, 'tri IA');
     } else {
       throw new Error(
         'Sélectionnez un modèle Google Gemini (ex. Gemini 4 Hydrogen) dans Paramètres > Modèles IA pour le tri IA automatique, ou utilisez la confirmation manuelle hors-ligne.'
@@ -932,10 +934,14 @@ async function structureAndInject(useAI: boolean): Promise<void> {
         model: getSelectedGeminiModel(),
       }),
     });
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data?.error || `Erreur injection IA HTTP ${response.status}`);
-    }
+    const data = await parseApiJsonResponse<{
+      motifClean?: string;
+      hdmClean?: string;
+      atcdMed?: string;
+      atcdPsy?: string;
+      atcdTox?: string;
+      notesSecondairesClean?: string;
+    }>(response, 'injection IA');
 
     applyInjectedFieldsToObservationForm(data);
     showToast('Observation structurée et injectée proprement (sans données inventées)');
