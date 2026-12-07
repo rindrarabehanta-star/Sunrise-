@@ -1,6 +1,9 @@
 import { useEffect } from 'react';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
-import { confirmMandatoryVoicePurge } from './medobs/bilingualInterrogatoire';
+import {
+  confirmMandatoryVoicePurge,
+  injectQuickDraftDirectly,
+} from './medobs/bilingualInterrogatoire';
 import {
   addEvolutionEntry,
   applyQuickManagerStatus,
@@ -19,10 +22,12 @@ import {
   initMedObsApp,
   jumpToTodayEvolution,
   loadCurrentFormAsNewTemplate,
+  openBilingualOdView,
   openSettingsView,
   refreshPresentationTab,
   renderPatientsList,
   resetAccountTemplates,
+  returnFromBilingualOdView,
   returnFromCalculatorsView,
   returnFromSettingsView,
   saveCurrentPatient,
@@ -280,26 +285,27 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
-              <PWAInstallButton />
+            <div className="flex items-center justify-end shrink-0">
               <div id="header-tools-wrap" className="relative">
                 <button
                   type="button"
                   id="header-tools-btn"
                   aria-expanded="false"
                   aria-haspopup="true"
+                  aria-label="Menu principal"
                   onClick={() => toggleHeaderToolsMenu()}
-                  className="text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn"
-                  title="Outils cliniques (ScoreMed, normes biologiques, paramètres)"
+                  className="w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center font-bold transition touch-btn"
+                  title="Menu principal (Outils, Stage, Réseau, Paramètres, Compte)"
                 >
-                  <i className="fa-solid fa-screwdriver-wrench text-amber-200" />
-                  <span>Outils</span>
-                  <i className="fa-solid fa-chevron-down text-[10px] opacity-80" />
+                  <i className="fa-solid fa-bars text-base" />
                 </button>
                 <div
                   id="header-tools-menu"
-                  className="hidden absolute right-0 mt-1.5 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200 py-1.5 z-50 overflow-hidden"
+                  className="hidden absolute right-0 mt-2 w-72 max-h-[82vh] overflow-y-auto bg-white text-slate-800 rounded-2xl shadow-2xl border border-slate-200 py-2 z-50"
                 >
+                  <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Outils cliniques
+                  </div>
                   <button
                     type="button"
                     id="header-calc-btn"
@@ -309,8 +315,8 @@ export default function App() {
                     }}
                     className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition"
                   >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <i className="fa-solid fa-calculator text-medical-600 shrink-0" />
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-calculator text-medical-600 w-4 text-center shrink-0" />
                       <span className="truncate">ScoreMed</span>
                     </span>
                     <span className="px-1.5 py-0.5 rounded-md bg-sky-50 text-medical-700 border border-sky-200 text-[10px] font-extrabold shrink-0">
@@ -323,9 +329,9 @@ export default function App() {
                       toggleHeaderToolsMenu(false);
                       openCalculatorInFullView('adiva');
                     }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-xs flex items-center gap-2.5 transition"
                   >
-                    <i className="fa-solid fa-syringe text-sky-600 w-3.5 text-center" />
+                    <i className="fa-solid fa-syringe text-sky-600 w-4 text-center shrink-0" />
                     <span>Score A-DIVA (Accès veineux)</span>
                   </button>
                   <button
@@ -334,240 +340,147 @@ export default function App() {
                       toggleHeaderToolsMenu(false);
                       openCalculatorInFullView('valeurs_bio');
                     }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-xs flex items-center gap-2.5 transition"
                   >
-                    <i className="fa-solid fa-flask-vial text-emerald-600 w-3.5 text-center" />
+                    <i className="fa-solid fa-flask-vial text-emerald-600 w-4 text-center shrink-0" />
                     <span>Valeurs biologiques usuelles</span>
                   </button>
-                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    id="header-bilingual-btn"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openBilingualOdView('vocale');
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-microphone-lines text-rose-600 w-4 text-center shrink-0" />
+                      <span className="truncate">Interrogatoire Bilingue &amp; Micro</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-extrabold shrink-0">
+                      MG ↔ FR
+                    </span>
+                  </button>
+
+                  <div className="my-1.5 border-t border-slate-100" />
+                  <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Service &amp; Réseau
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      switchView('stages');
+                    }}
+                    id="header-stage-btn"
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center justify-between gap-2 transition"
+                    title="Changer de stage ou voir les collègues dans le même service"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-stethoscope text-medical-600 w-4 text-center shrink-0" />
+                      <span className="truncate">
+                        Stage : <strong id="header-stage-label">Psychiatrie</strong>
+                      </span>
+                    </span>
+                    <i className="fa-solid fa-chevron-right text-[10px] text-slate-400 shrink-0" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openFriendsView();
+                    }}
+                    id="header-friends-btn"
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center justify-between gap-2 transition"
+                    title="Ouvrir l'interface Amis, En ligne & Annuaire Firebase"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-user-group text-emerald-600 w-4 text-center shrink-0" />
+                      <span>Amis &amp; Annuaire en ligne</span>
+                    </span>
+                    <span
+                      id="header-friends-online-count"
+                      className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600"
+                    >
+                      0
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openGroupsModal();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center justify-between gap-2 transition"
+                    title="Groupes & Messagerie"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-users text-teal-600 w-4 text-center shrink-0" />
+                      <span>Groupes &amp; Messagerie</span>
+                    </span>
+                    <span
+                      id="header-messenger-badge"
+                      className="hidden bg-rose-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full"
+                    >
+                      0
+                    </span>
+                  </button>
+
+                  <div className="my-1.5 border-t border-slate-100" />
+                  <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Préférences &amp; Compte
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
                       toggleHeaderToolsMenu(false);
                       openSettingsView();
                     }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] flex items-center gap-2 transition"
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center gap-2.5 transition"
                   >
-                    <i className="fa-solid fa-sliders text-slate-500 w-3.5 text-center" />
-                    <span>Paramètres d&apos;observation</span>
+                    <i className="fa-solid fa-sliders text-blue-600 w-4 text-center shrink-0" />
+                    <span>Paramètres &amp; Modèles IA</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleThemeMode()}
+                    id="header-theme-btn"
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center gap-2.5 transition"
+                    title="Basculer thème clair / sombre"
+                  >
+                    <i id="header-theme-icon" className="fa-solid fa-moon text-indigo-600 w-4 text-center" />
+                    <span id="header-theme-label">Passer en thème sombre</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openAccountModal();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center gap-2.5 transition"
+                    title="Gérer le compte, mot de passe et e-mail de secours"
+                  >
+                    <i className="fa-solid fa-user-gear text-slate-600 w-4 text-center shrink-0" />
+                    <span id="header-account-label" className="truncate">
+                      Compte
+                    </span>
+                  </button>
+                  <PWAInstallButton variant="menu" />
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      void handleLogout();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-rose-50 text-rose-700 font-bold text-xs flex items-center gap-2.5 transition"
+                    title="Déconnexion"
+                  >
+                    <i className="fa-solid fa-right-from-bracket w-4 text-center shrink-0" />
+                    <span>Déconnexion / Quitter</span>
                   </button>
                 </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => switchView('stages')}
-                id="header-stage-btn"
-                className="text-xs bg-sky-500/30 hover:bg-sky-400/40 border border-sky-200/35 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
-                title="Changer de stage ou voir les collègues dans le même service"
-              >
-                <i className="fa-solid fa-stethoscope text-sky-100" />
-                <span id="header-stage-label" className="font-bold max-w-[130px] truncate">
-                  Psychiatrie
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => toggleThemeMode()}
-                id="header-theme-btn"
-                className="text-xs bg-white/10 hover:bg-white/20 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
-                title="Basculer thème clair / sombre"
-              >
-                <i id="header-theme-icon" className="fa-solid fa-moon text-sky-200" />
-                <span id="header-theme-label" className="hidden sm:inline">
-                  Sombre
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openFriendsView()}
-                id="header-friends-btn"
-                className="text-xs bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/35 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
-                title="Ouvrir l'interface Amis, En ligne & Annuaire Firebase"
-              >
-                <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                <i className="fa-solid fa-user-group text-emerald-100" />
-                <span className="hidden sm:inline font-semibold">Amis</span>
-                <span
-                  id="header-friends-online-count"
-                  className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-white/20 text-sky-100"
-                >
-                  0
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openGroupsModal()}
-                className="text-xs bg-teal-500/25 hover:bg-teal-500/35 border border-teal-300/30 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn relative"
-                title="Groupes & Messagerie"
-              >
-                <i className="fa-solid fa-users text-teal-100" />
-                <span className="hidden sm:inline">Groupes</span>
-                <span
-                  id="header-messenger-badge"
-                  className="hidden bg-rose-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full"
-                >
-                  0
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openAccountModal()}
-                className="text-xs bg-white/10 hover:bg-white/20 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
-                title="Gérer le compte, mot de passe et e-mail de secours"
-              >
-                <i className="fa-solid fa-user-gear text-sky-200" />
-                <span id="header-account-label" className="hidden md:inline max-w-[130px] truncate">
-                  Compte
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="text-xs bg-white/10 hover:bg-white/20 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition touch-btn"
-                title="Déconnexion"
-              >
-                <i className="fa-solid fa-right-from-bracket" />
-                <span className="hidden sm:inline">Quitter</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Barre configuration gammes Gemini & éditeur de clé API externe */}
-          <div className="bg-medical-800/90 border-t border-white/10 px-3 sm:px-4 py-1.5 space-y-1.5">
-            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="flex items-center gap-2 flex-1 min-w-[230px]">
-                <span className="text-sky-200 font-semibold hidden sm:inline shrink-0">
-                  <i className="fa-solid fa-robot mr-1 text-emerald-300" />
-                  Modèle IA :
-                </span>
-                <select
-                  id="openrouter-model"
-                  defaultValue="google|gemini-4-hydrogen"
-                  className="flex-1 sm:max-w-sm bg-medical-900 text-white border border-white/25 rounded-lg px-2.5 py-1 text-xs font-semibold outline-none"
-                >
-                  <optgroup label="Gamme Flash (Google Gemini)">
-                    <option value="google|gemini-3.8-flash">Gemini 3.8 Flash (gemini-3.8-flash)</option>
-                    <option value="google|gemini-3.6-flash">Gemini 3.6 Flash (gemini-3.6-flash)</option>
-                    <option value="google|gemini-3-flash-preview">Gemini 3 Flash Preview (gemini-3-flash-preview)</option>
-                  </optgroup>
-                  <optgroup label="Gamme Flash-Lite (Google Gemini)">
-                    <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
-                    <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
-                    <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
-                  </optgroup>
-                  <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
-                    <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
-                    <option value="google|gemini-4-carbon">Gemini 4 Carbon — Clé payante (gemini-4-carbon)</option>
-                    <option value="google|gemini-4-neon">Gemini 4 Neon — Clé payante (gemini-4-neon)</option>
-                    <option value="google|gemini-3.1-pro-preview">Gemini 3.1 Pro (gemini-3.1-pro-preview)</option>
-                  </optgroup>
-                  <optgroup label="OpenRouter (API Gratuite :free · Clé externe)">
-                    <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
-                    <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
-                    <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
-                    <option value="openrouter|qwen/qwen-2.5-72b-instruct:free">OpenRouter · Qwen 2.5 72B (:free)</option>
-                    <option value="openrouter|mistralai/mistral-small-3.1-24b-instruct:free">OpenRouter · Mistral Small 3.1 (:free)</option>
-                  </optgroup>
-                  <optgroup label="Groq &amp; Mistral (API Gratuite · Clé externe)">
-                    <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B Versatile</option>
-                    <option value="groq|llama-3.1-8b-instant">Groq · Llama 3.1 8B Instant</option>
-                    <option value="mistral|open-mistral-nemo">Mistral · Open Mistral Nemo</option>
-                  </optgroup>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <div
-                  id="gemini-free-badge"
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-300/35 text-emerald-100 font-semibold"
-                >
-                  <i className="fa-solid fa-circle-check text-emerald-300" />
-                  <span>Gemini via serveur (Settings &gt; Secrets)</span>
-                </div>
-                <button
-                  type="button"
-                  id="gemini-ranges-toggle-btn"
-                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-sky-100 border border-white/15 font-semibold flex items-center gap-1 transition"
-                  title="Voir les gammes et variantes spécialisées Gemini"
-                >
-                  <i className="fa-solid fa-layer-group text-sky-300" />
-                  <span>Gammes Gemini</span>
-                </button>
-                <button
-                  type="button"
-                  id="toggle-external-key-editor-btn"
-                  aria-expanded="false"
-                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 font-semibold flex items-center gap-1.5 transition"
-                  title="Éditer votre clé API externe (OpenRouter, Groq, Mistral)"
-                >
-                  <span id="external-key-status-dot" className="w-2 h-2 rounded-full bg-amber-300/80 shrink-0" />
-                  <i className="fa-solid fa-key text-amber-300" />
-                  <span>Éditeur clé API</span>
-                </button>
-              </div>
-            </div>
-
-            <div
-              id="openrouter-api-key-wrap"
-              className="hidden max-w-5xl mx-auto pt-1 flex flex-wrap items-center gap-1.5 text-[11px]"
-            >
-              <span className="text-amber-200 font-semibold shrink-0 flex items-center gap-1">
-                <i className="fa-solid fa-key" />
-                Clé API externe (OpenRouter / Groq / Mistral) :
-              </span>
-              <div className="flex items-center gap-1 flex-1 min-w-[210px]">
-                <input
-                  type="password"
-                  id="openrouter-api-key"
-                  placeholder="Coller votre clé API OpenRouter, Groq ou Mistral..."
-                  className="w-full bg-white/10 text-white placeholder-sky-200/70 px-2.5 py-1 rounded-lg border border-white/20 focus:outline-none focus:bg-white/20 text-xs font-mono"
-                />
-                <button
-                  type="button"
-                  id="toggle-external-key-vis-btn"
-                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-sky-100 border border-white/15"
-                  title="Afficher / masquer la clé"
-                >
-                  <i id="toggle-external-key-vis-icon" className="fa-solid fa-eye" />
-                </button>
-                <button
-                  type="button"
-                  id="save-external-key-btn"
-                  className="px-2.5 py-1 rounded-lg bg-emerald-500/30 hover:bg-emerald-500/45 text-emerald-100 border border-emerald-300/30 font-bold"
-                >
-                  Enregistrer
-                </button>
-                <button
-                  type="button"
-                  id="clear-external-key-btn"
-                  className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-100 border border-rose-300/30 font-semibold"
-                  title="Effacer la clé"
-                >
-                  Effacer
-                </button>
-              </div>
-            </div>
-
-            <div
-              id="gemini-ranges-drawer"
-              className="hidden max-w-5xl mx-auto p-2.5 rounded-xl bg-medical-900/90 border border-white/15 text-[11px] text-sky-100 space-y-1"
-            >
-              <div>
-                <strong className="text-white">Gamme Flash :</strong> gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview ·{' '}
-                <span className="text-sky-200">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
-              </div>
-              <div>
-                <strong className="text-white">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
-              </div>
-              <div>
-                <strong className="text-white">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}
-                <span className="text-sky-200">Ouverts &amp; spécialisés : Gemma 4, Gemini 3.5 Transcribe, Gemini 4 Live / Live Translate, Genie 4</span>
               </div>
             </div>
           </div>
@@ -857,6 +770,42 @@ export default function App() {
               />
               <div id="calc-active-detail" className="lg:col-span-7" />
             </div>
+          </section>
+
+          {/* VUE OUTIL : INTERROGATOIRE BILINGUE (MG ↔ FR) & STUDIO VOCAL */}
+          <section id="view-bilingual-od" className="hidden space-y-4">
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                    <i className="fa-solid fa-microphone-lines text-rose-600" />
+                    <span>Rédaction par Micro, Traductions &amp; Interrogatoire OD (MG ↔ FR)</span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Enregistrement vocal éphémère avec transcription malgache ↔ français, questions d&apos;orientation diagnostique, reformulation polie et injection structurée dans l&apos;observation.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    id="bilingual-od-return-obs-btn"
+                    onClick={() => returnFromBilingualOdView()}
+                    className="hidden px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-arrow-left mr-1" /> Retour à l&apos;observation
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchView('stages')}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-house mr-1" /> Accueil
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="bilingual-od-container" />
           </section>
 
           {/* VUE 0 : SALLES & LITS */}
@@ -1842,9 +1791,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* INTERROGATOIRE BILINGUE (MG ↔ FR) & ORIENTATION DIAGNOSTIQUE */}
-              <div id="bilingual-od-container" />
-
               {/* ATCD INTERACTIFS */}
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-medical-600 flex items-center gap-1.5">
@@ -2398,6 +2344,57 @@ export default function App() {
                 </div>
               </div>
 
+              {/* CHAMP TEXTE RAPIDE & BOUTON MICRO AU-DESSUS DE L'OBSERVATION MÉDICALE */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-sky-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label
+                    htmlFor="obs-quick-bilingual-draft"
+                    className="text-xs font-extrabold uppercase tracking-wider text-medical-700 flex items-center gap-1.5"
+                  >
+                    <i className="fa-solid fa-pen-to-square text-medical-600" /> Notes libres / Brouillon d&apos;entretien (MG ou FR)
+                  </label>
+                  <span className="text-[11px] text-slate-500">
+                    Synchronisé avec l&apos;outil vocal &amp; OD
+                  </span>
+                </div>
+                <textarea
+                  id="obs-quick-bilingual-draft"
+                  rows={3}
+                  placeholder="Saisissez librement vos notes rapides ou réponses du patient (malgache ou français) avant de rédiger ou générer l'observation..."
+                  className="w-full p-2.5 border border-slate-200 rounded-xl bg-slate-50 focus:bg-white text-xs leading-relaxed outline-none focus:ring-2 focus:ring-medical-500/20"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    id="obs-open-voice-studio-btn"
+                    onClick={() => openBilingualOdView('vocale')}
+                    className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-sm touch-btn flex items-center gap-2"
+                    title="Ouvrir l'interface de rédaction par micro avec transcription et traductions MG ↔ FR"
+                  >
+                    <i className="fa-solid fa-microphone" />
+                    <span>Micro &amp; Traductions (MG ↔ FR)</span>
+                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => openBilingualOdView('texte')}
+                      className="px-3 py-2 bg-sky-50 hover:bg-sky-100 text-medical-700 border border-sky-200 rounded-xl text-xs font-bold touch-btn flex items-center gap-1.5"
+                    >
+                      <i className="fa-solid fa-language" />
+                      <span>Questions OD &amp; ATCD</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => injectQuickDraftDirectly()}
+                      className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs touch-btn flex items-center gap-1.5"
+                    >
+                      <i className="fa-solid fa-file-import" />
+                      <span>Injecter dans l&apos;obs.</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               {/* OBSERVATION MÉDICALE GÉNÉRÉE ET EXPORT WORD */}
               <div className="bg-indigo-50/60 p-4 rounded-2xl shadow-sm border border-indigo-200 space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
@@ -2896,6 +2893,145 @@ export default function App() {
                   >
                     <i className="fa-solid fa-arrow-left" /> Retour à l&apos;observation
                   </button>
+                </div>
+              </div>
+            </div>
+
+            {/* CONFIGURATION MODÈLES IA (GEMINI GRATUIT, GAMMES & CLÉ API EXTERNE) */}
+            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <i className="fa-solid fa-robot text-medical-600" /> Modèles IA (Gemini gratuit, Gammes &amp; Clé API externe)
+                </h3>
+                <div
+                  id="gemini-free-badge"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]"
+                >
+                  <i className="fa-solid fa-circle-check text-emerald-600" />
+                  <span>Gemini via serveur (Settings &gt; Secrets)</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-1 min-w-[230px]">
+                  <label htmlFor="openrouter-model" className="text-slate-700 font-bold shrink-0">
+                    Modèle actif :
+                  </label>
+                  <select
+                    id="openrouter-model"
+                    defaultValue="google|gemini-4-hydrogen"
+                    className="flex-1 sm:max-w-md bg-slate-50 text-slate-800 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold outline-none focus:ring-2 focus:ring-medical-500"
+                  >
+                    <optgroup label="Gamme Flash (Google Gemini)">
+                      <option value="google|gemini-3.8-flash">Gemini 3.8 Flash (gemini-3.8-flash)</option>
+                      <option value="google|gemini-3.6-flash">Gemini 3.6 Flash (gemini-3.6-flash)</option>
+                      <option value="google|gemini-3-flash-preview">Gemini 3 Flash Preview (gemini-3-flash-preview)</option>
+                    </optgroup>
+                    <optgroup label="Gamme Flash-Lite (Google Gemini)">
+                      <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
+                      <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
+                      <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
+                    </optgroup>
+                    <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
+                      <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
+                      <option value="google|gemini-4-carbon">Gemini 4 Carbon — Clé payante (gemini-4-carbon)</option>
+                      <option value="google|gemini-4-neon">Gemini 4 Neon — Clé payante (gemini-4-neon)</option>
+                      <option value="google|gemini-3.1-pro-preview">Gemini 3.1 Pro (gemini-3.1-pro-preview)</option>
+                    </optgroup>
+                    <optgroup label="OpenRouter (API Gratuite :free · Clé externe)">
+                      <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
+                      <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
+                      <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
+                      <option value="openrouter|qwen/qwen-2.5-72b-instruct:free">OpenRouter · Qwen 2.5 72B (:free)</option>
+                      <option value="openrouter|mistralai/mistral-small-3.1-24b-instruct:free">OpenRouter · Mistral Small 3.1 (:free)</option>
+                    </optgroup>
+                    <optgroup label="Groq &amp; Mistral (API Gratuite · Clé externe)">
+                      <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B Versatile</option>
+                      <option value="groq|llama-3.1-8b-instant">Groq · Llama 3.1 8B Instant</option>
+                      <option value="mistral|open-mistral-nemo">Mistral · Open Mistral Nemo</option>
+                    </optgroup>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    id="gemini-ranges-toggle-btn"
+                    className="px-3 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-medical-700 border border-sky-200 font-bold flex items-center gap-1.5 transition"
+                    title="Voir les gammes et variantes spécialisées Gemini"
+                  >
+                    <i className="fa-solid fa-layer-group text-medical-600" />
+                    <span>Gammes Gemini</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="toggle-external-key-editor-btn"
+                    aria-expanded="false"
+                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1.5 transition"
+                    title="Éditer votre clé API externe (OpenRouter, Groq, Mistral)"
+                  >
+                    <span id="external-key-status-dot" className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                    <i className="fa-solid fa-key text-amber-600" />
+                    <span>Éditeur clé API externe</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                id="openrouter-api-key-wrap"
+                className="hidden p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex flex-wrap items-center gap-2 text-xs"
+              >
+                <span className="text-amber-900 font-bold shrink-0 flex items-center gap-1.5">
+                  <i className="fa-solid fa-key text-amber-600" />
+                  Clé API externe (OpenRouter / Groq / Mistral) :
+                </span>
+                <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+                  <input
+                    type="password"
+                    id="openrouter-api-key"
+                    placeholder="Coller votre clé API OpenRouter, Groq ou Mistral..."
+                    className="w-full bg-white text-slate-800 placeholder-slate-400 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-medical-500 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    id="toggle-external-key-vis-btn"
+                    className="px-2.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
+                    title="Afficher / masquer la clé"
+                  >
+                    <i id="toggle-external-key-vis-icon" className="fa-solid fa-eye" />
+                  </button>
+                  <button
+                    type="button"
+                    id="save-external-key-btn"
+                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                  >
+                    Enregistrer
+                  </button>
+                  <button
+                    type="button"
+                    id="clear-external-key-btn"
+                    className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold"
+                    title="Effacer la clé"
+                  >
+                    Effacer
+                  </button>
+                </div>
+              </div>
+
+              <div
+                id="gemini-ranges-drawer"
+                className="hidden p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5"
+              >
+                <div>
+                  <strong className="text-slate-900">Gamme Flash :</strong> gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview ·{' '}
+                  <span className="text-slate-600">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
+                </div>
+                <div>
+                  <strong className="text-slate-900">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
+                </div>
+                <div>
+                  <strong className="text-slate-900">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}
+                  <span className="text-slate-600">Ouverts &amp; spécialisés : Gemma 4, Gemini 3.5 Transcribe, Gemini 4 Live / Live Translate, Genie 4</span>
                 </div>
               </div>
             </div>

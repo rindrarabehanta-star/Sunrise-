@@ -172,6 +172,22 @@ function getOrCreateQuestionEntry(q: OdQuestionItem, odId: string): QuestionPonc
   return entry;
 }
 
+export function syncQuickDraftField(): void {
+  const quickEl = $input('obs-quick-bilingual-draft');
+  if (quickEl && quickEl.value !== runtime.data.brouillonLibre) {
+    quickEl.value = runtime.data.brouillonLibre;
+  }
+}
+
+export function setBilingualActiveTab(tab: 'texte' | 'vocale'): void {
+  runtime.activeTab = tab;
+  renderBilingualInterrogatoire();
+}
+
+export function injectQuickDraftDirectly(): void {
+  void structureAndInject(false);
+}
+
 function appendToBrouillon(snippet: string): void {
   const clean = snippet.trim();
   if (!clean) return;
@@ -182,6 +198,7 @@ function appendToBrouillon(snippet: string): void {
     runtime.data.hdm.texteCorrige = runtime.data.brouillonLibre;
   }
   runtime.data.updatedAt = new Date().toISOString();
+  syncQuickDraftField();
 }
 
 export function hasPendingVoiceData(): boolean {
@@ -325,6 +342,7 @@ export function hydrateInterrogatoireFromPatient(patient: PatientRecord | null |
   runtime.showReformulatePanel = false;
   runtime.aiErrorMessage = '';
   runtime.questionKeywordDraft = '';
+  syncQuickDraftField();
   renderBilingualInterrogatoire();
 }
 
@@ -703,7 +721,7 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
       result = data;
     } else {
       throw new Error(
-        'Sélectionnez un modèle Google Gemini (ex. Gemini 4 Hydrogen) en haut pour le tri IA automatique, ou utilisez la confirmation manuelle hors-ligne.'
+        'Sélectionnez un modèle Google Gemini (ex. Gemini 4 Hydrogen) dans Paramètres > Modèles IA pour le tri IA automatique, ou utilisez la confirmation manuelle hors-ligne.'
       );
     }
 
@@ -897,7 +915,7 @@ async function structureAndInject(useAI: boolean): Promise<void> {
   try {
     if (!isServerSideGeminiSelected()) {
       throw new Error(
-        'Sélectionnez un modèle Google Gemini en haut pour la structuration IA, ou cliquez sur « Injecter directement (Hors-ligne) ».'
+        'Sélectionnez un modèle Google Gemini dans Paramètres > Modèles IA pour la structuration IA, ou cliquez sur « Injecter directement (Hors-ligne) ».'
       );
     }
 
@@ -945,11 +963,26 @@ export function initBilingualInterrogatoireModule(opts?: {
     };
     window.addEventListener('beforeunload', autoClean);
     window.addEventListener('pagehide', autoClean);
+
+    const quickDraft = $input('obs-quick-bilingual-draft');
+    if (quickDraft) {
+      quickDraft.addEventListener('input', () => {
+        runtime.data.brouillonLibre = quickDraft.value;
+        runtime.data.hdm.brouillonTexte = quickDraft.value;
+        runtime.data.updatedAt = new Date().toISOString();
+        const innerBrouillon = $input('bilingual-brouillon-libre');
+        if (innerBrouillon && innerBrouillon.value !== quickDraft.value) {
+          innerBrouillon.value = quickDraft.value;
+        }
+      });
+    }
   }
+  syncQuickDraftField();
   renderBilingualInterrogatoire();
 }
 
 export function renderBilingualInterrogatoire(): void {
+  syncQuickDraftField();
   const container = $('bilingual-od-container');
   if (!container) return;
 
@@ -1599,6 +1632,27 @@ export function renderBilingualInterrogatoire(): void {
                 .join('')
         }
       </div>
+
+      ${
+        runtime.data.brouillonLibre.trim()
+          ? `<div class="p-3 rounded-xl bg-sky-50/70 border border-sky-200 space-y-2">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <span class="font-bold text-medical-800 flex items-center gap-1.5">
+                  <i class="fa-solid fa-file-lines"></i> Aperçu du brouillon libre (synchronisé avec l&apos;observation)
+                </span>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button type="button" data-od-tab="texte" class="px-2.5 py-1 rounded-lg bg-white hover:bg-sky-100 text-medical-700 border border-sky-200 font-bold text-[11px]">
+                    <i class="fa-solid fa-pen-to-square mr-1"></i> Éditer &amp; OD
+                  </button>
+                  <button type="button" data-od-action="inject-local" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">
+                    <i class="fa-solid fa-file-import mr-1"></i> Injecter dans l&apos;obs.
+                  </button>
+                </div>
+              </div>
+              <div class="p-2 rounded-lg bg-white border border-sky-100 text-slate-700 whitespace-pre-line max-h-32 overflow-y-auto">${escapeHtml(runtime.data.brouillonLibre)}</div>
+            </div>`
+          : ''
+      }
     </div>
   `;
 
@@ -1706,6 +1760,7 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       runtime.data.brouillonLibre = brouillonArea.value;
       runtime.data.hdm.brouillonTexte = brouillonArea.value;
       runtime.data.updatedAt = new Date().toISOString();
+      syncQuickDraftField();
     };
   }
 

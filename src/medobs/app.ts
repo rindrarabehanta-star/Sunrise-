@@ -55,6 +55,9 @@ import {
   hydrateInterrogatoireFromPatient,
   initBilingualInterrogatoireModule,
   maybePromptMandatoryVoicePurge,
+  renderBilingualInterrogatoire,
+  setBilingualActiveTab,
+  syncQuickDraftField,
 } from './bilingualInterrogatoire';
 import {
   initCalculatorsModule,
@@ -932,11 +935,12 @@ export function toggleHeaderToolsMenu(forceOpen?: boolean): void {
 }
 
 export function switchView(
-  view: 'stages' | 'calculators' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'
+  view: 'stages' | 'calculators' | 'bilingual-od' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'
 ): void {
   toggleHeaderToolsMenu(false);
   setHidden('view-stages', view !== 'stages');
   setHidden('view-calculators', view !== 'calculators');
+  setHidden('view-bilingual-od', view !== 'bilingual-od');
   setHidden('view-rooms', view !== 'rooms');
   setHidden('view-list', view !== 'list');
   setHidden('view-form', view !== 'form');
@@ -970,9 +974,9 @@ export function switchView(
   const toolsBtn = $('header-tools-btn');
   if (toolsBtn) {
     toolsBtn.className =
-      view === 'calculators'
-        ? 'text-xs bg-white text-medical-800 border border-white px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-extrabold transition touch-btn shadow-xs'
-        : 'text-xs bg-amber-400/25 hover:bg-amber-400/40 border border-amber-200/40 px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 font-bold transition touch-btn';
+      view === 'calculators' || view === 'bilingual-od'
+        ? 'w-10 h-10 rounded-xl bg-white text-medical-800 border border-white flex items-center justify-center font-bold transition touch-btn shadow-xs'
+        : 'w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center font-bold transition touch-btn';
   }
 
   const calcHeaderBtn = $('header-calc-btn');
@@ -983,11 +987,26 @@ export function switchView(
         : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition';
   }
 
+  const bilingualHeaderBtn = $('header-bilingual-btn');
+  if (bilingualHeaderBtn) {
+    bilingualHeaderBtn.className =
+      view === 'bilingual-od'
+        ? 'w-full text-left px-3 py-2 bg-rose-50 text-rose-800 font-extrabold text-xs flex items-center justify-between gap-2 transition'
+        : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition';
+  }
+
   updateHeaderStagePill();
   if (view === 'stages') renderStagesView();
   if (view === 'calculators') {
     setHidden('calc-return-obs-btn', !state.currentPatientId);
     renderFullCalculatorsView();
+  }
+  if (view === 'bilingual-od') {
+    setHidden('bilingual-od-return-obs-btn', !state.currentPatientId);
+    renderBilingualInterrogatoire();
+  }
+  if (view === 'form') {
+    syncQuickDraftField();
   }
   if (view === 'rooms') renderRoomsView();
   if (view === 'list') renderPatientsList();
@@ -1000,6 +1019,22 @@ export function switchView(
 }
 
 export function returnFromCalculatorsView(): void {
+  if (state.currentPatientId) {
+    switchView('form');
+    switchFormTab('obs');
+    return;
+  }
+  switchView('stages');
+}
+
+export function openBilingualOdView(initialTab: 'texte' | 'vocale' = 'vocale'): void {
+  setBilingualActiveTab(initialTab);
+  switchView('bilingual-od');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+export function returnFromBilingualOdView(): void {
+  syncQuickDraftField();
   if (state.currentPatientId) {
     switchView('form');
     switchFormTab('obs');
@@ -2476,9 +2511,11 @@ function applyTheme(dark: boolean): void {
 
   const icon = $('header-theme-icon');
   if (icon) {
-    icon.className = dark ? 'fa-solid fa-sun text-amber-300' : 'fa-solid fa-moon text-sky-200';
+    icon.className = dark
+      ? 'fa-solid fa-sun text-amber-500 w-4 text-center'
+      : 'fa-solid fa-moon text-indigo-600 w-4 text-center';
   }
-  setText('header-theme-label', dark ? 'Clair' : 'Sombre');
+  setText('header-theme-label', dark ? 'Passer en thème clair' : 'Passer en thème sombre');
 }
 
 export function toggleThemeMode(): void {

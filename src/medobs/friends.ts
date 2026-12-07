@@ -291,8 +291,8 @@ export function updateOnlineHeaderBadge(): void {
   if (badge) {
     badge.className =
       onlineCount > 0
-        ? 'text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-emerald-500 text-white'
-        : 'text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-white/20 text-sky-100';
+        ? 'text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500 text-white'
+        : 'text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600';
   }
 
   const navBadge = $('nav-friends-badge');

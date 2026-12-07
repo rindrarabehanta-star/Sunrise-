@@ -6,7 +6,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
-export function PWAInstallButton() {
+export function PWAInstallButton({ variant = 'header' }: { variant?: 'header' | 'menu' }) {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
 
@@ -46,6 +46,20 @@ export function PWAInstallButton() {
       setDeferredPrompt(null);
     }
   };
+
+  if (variant === 'menu') {
+    return (
+      <button
+        type="button"
+        onClick={() => void handleInstall()}
+        className="w-full text-left px-3 py-2 hover:bg-emerald-50 text-emerald-700 font-bold text-xs flex items-center gap-2.5 transition"
+        title="Installer MedObs en mode application autonome (PWA)"
+      >
+        <i className="fa-solid fa-mobile-screen-button text-emerald-600 w-4 text-center shrink-0" />
+        <span>Installer l&apos;application (PWA)</span>
+      </button>
+    );
+  }
 
   return (
     <button

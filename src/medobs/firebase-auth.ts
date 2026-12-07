@@ -1,4 +1,4 @@
-import { initializeApp, type FirebaseApp } from 'firebase/app';
+import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   EmailAuthProvider,
   createUserWithEmailAndPassword,
@@ -15,10 +15,13 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  disableNetwork,
   doc,
+  enableNetwork,
   getDoc,
   getDocs,
   getFirestore,
+  initializeFirestore,
   onSnapshot,
   query,
   setDoc,
@@ -59,10 +62,23 @@ let app: FirebaseApp | null = null;
 let auth: Auth | null = null;
 let db: Firestore | null = null;
 
+function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
 try {
-  app = initializeApp(firebaseConfig);
+  app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
   auth = getAuth(app);
-  db = getFirestore(app);
+  try {
+    db = initializeFirestore(app, {
+      experimentalForceLongPolling: true,
+    });
+  } catch {
+    db = getFirestore(app);
+  }
+  if (db && !isBrowserOnline()) {
+    void disableNetwork(db).catch(() => {});
+  }
 } catch (e) {
   console.warn('Mode local de secours activé :', e);
 }
@@ -138,7 +154,7 @@ export function getAccountProfile(): AccountProfile {
 }
 
 export function isOfflineMode(): boolean {
-  return offlineMode || !db || !auth?.currentUser;
+  return offlineMode || !db || !auth?.currentUser || !isBrowserOnline();
 }
 
 export function getOrCreateDeviceId(): string {
@@ -180,7 +196,7 @@ export function updateAccountHeaderUI(user: User | null = null): void {
 
   if (activeUser && !offlineMode) {
     setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Compte'));
-    setText('sync-status', 'Cloud actif');
+    setText('sync-status', isBrowserOnline() ? 'Cloud actif' : 'Hors-ligne');
   } else {
     setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Mode Local'));
     setText('sync-status', 'Mode Local');
@@ -358,7 +374,7 @@ export function exportLocalBackupJSON(): void {
 }
 
 async function checkMatriculeUniqueness(matricule: string): Promise<boolean> {
-  if (!db || !matricule) return true;
+  if (!db || !matricule || !isBrowserOnline()) return true;
   try {
     const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matricule)));
     return snap.empty;
@@ -375,7 +391,7 @@ async function validateOrClaimSingleDevice(
   const localLockKey = `medobs_active_device_${user.uid}`;
   const localLockedDev = localStorage.getItem(localLockKey);
 
-  if (!db) {
+  if (!db || !isBrowserOnline()) {
     if (localLockedDev && localLockedDev !== devId && !forceDevice) {
       return {
         ok: false,
@@ -435,8 +451,8 @@ export async function syncUserProfile(
   user: User,
   opts: { forceDevice?: boolean } = {}
 ): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> {
-  if (!db || !user) {
-    return { ok: false, errorCode: 'no-db', errorMessage: 'Firestore indisponible' };
+  if (!db || !user || !isBrowserOnline()) {
+    return { ok: false, errorCode: 'no-db', errorMessage: 'Firestore indisponible ou hors-ligne' };
   }
   try {
     const devId = getOrCreateDeviceId();
@@ -509,7 +525,7 @@ function startPresenceHeartbeat(user: User): void {
   stopPresenceHeartbeat();
   if (!db || !user) return;
   presenceTimer = setInterval(() => {
-    if (auth?.currentUser && !offlineMode && !document.hidden) {
+    if (auth?.currentUser && !offlineMode && isBrowserOnline() && !document.hidden) {
       void syncUserProfile(auth.currentUser);
     }
   }, 35000);
@@ -517,7 +533,7 @@ function startPresenceHeartbeat(user: User): void {
 
 async function markUserOffline(user: User | null): Promise<void> {
   stopPresenceHeartbeat();
-  if (!db || !user) return;
+  if (!db || !user || !isBrowserOnline()) return;
   try {
     await setDoc(
       doc(db, 'users', user.uid),
@@ -598,9 +614,33 @@ function startCloudListeners(user: User): void {
   );
 }
 
+let networkListenersBound = false;
+
 export function initFirebaseAuth(cb: AuthCallbacks): void {
   callbacks = cb;
   updateAccountHeaderUI(auth?.currentUser || null);
+
+  if (!networkListenersBound && typeof window !== 'undefined') {
+    networkListenersBound = true;
+    window.addEventListener('offline', () => {
+      updateAccountHeaderUI(auth?.currentUser || null);
+      if (db) void disableNetwork(db).catch(() => {});
+    });
+    window.addEventListener('online', () => {
+      updateAccountHeaderUI(auth?.currentUser || null);
+      if (db && !offlineMode && auth?.currentUser) {
+        void enableNetwork(db)
+          .then(() => {
+            if (auth?.currentUser && !offlineMode) {
+              void syncUserProfile(auth.currentUser);
+              startCloudListeners(auth.currentUser);
+              callbacks?.onAuthReady(auth.currentUser);
+            }
+          })
+          .catch(() => {});
+      }
+    });
+  }
 
   if (!auth) return;
 
@@ -614,8 +654,16 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
         setHidden('app-container', false);
         callbacks?.onSwitchView('stages');
       }
+      if (db) {
+        if (isBrowserOnline()) {
+          await enableNetwork(db).catch(() => {});
+        } else {
+          await disableNetwork(db).catch(() => {});
+        }
+      }
       if (
         db &&
+        isBrowserOnline() &&
         (accountProfile.validatedStageId === undefined ||
           !accountProfile.pseudo ||
           !accountProfile.matricule)
@@ -660,9 +708,13 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
           // non-blocking
         }
       }
-      await syncUserProfile(user);
-      startPresenceHeartbeat(user);
-      startCloudListeners(user);
+      if (isBrowserOnline()) {
+        await syncUserProfile(user);
+        startPresenceHeartbeat(user);
+        startCloudListeners(user);
+      } else {
+        startPresenceHeartbeat(user);
+      }
       callbacks?.onAuthReady(user);
     } else {
       detachListeners();
@@ -703,6 +755,10 @@ function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: strin
 export function bypassAuth(): void {
   captureAuthInputs();
   offlineMode = true;
+  detachListeners();
+  if (db) {
+    void disableNetwork(db).catch(() => {});
+  }
   saveProfileLocal({ mode: 'local' });
   getOrCreateDeviceId();
   updateAccountHeaderUI(null);
@@ -714,7 +770,7 @@ export function bypassAuth(): void {
 }
 
 async function resolveLoginEmail(matVal: string, emailVal: string): Promise<string> {
-  if (matVal && db) {
+  if (matVal && db && isBrowserOnline()) {
     try {
       const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matVal)));
       let foundEmail = '';
@@ -748,6 +804,9 @@ export async function handleLogin(): Promise<void> {
 
   try {
     if (!auth) throw new Error('Firebase Auth indisponible');
+    if (db && isBrowserOnline()) {
+      await enableNetwork(db).catch(() => {});
+    }
     const loginEmail = await resolveLoginEmail(matVal, emailVal);
     const cred = await signInWithEmailAndPassword(auth, loginEmail, password);
     const devCheck = await validateOrClaimSingleDevice(cred.user, forceDevice);
@@ -794,6 +853,9 @@ export async function handleSignUp(): Promise<void> {
 
   try {
     if (!auth) throw new Error('Firebase Auth indisponible');
+    if (db && isBrowserOnline()) {
+      await enableNetwork(db).catch(() => {});
+    }
     if (matVal) {
       const isUnique = await checkMatriculeUniqueness(matVal);
       if (!isUnique) {
@@ -831,7 +893,7 @@ export async function handlePasswordReset(): Promise<void> {
   setAuthFeedback('', '');
   let targetEmail = emailVal;
 
-  if (!targetEmail && matVal && db) {
+  if (!targetEmail && matVal && db && isBrowserOnline()) {
     try {
       const snap = await getDocs(query(collection(db, 'users'), where('matricule', '==', matVal)));
       snap.forEach((d) => {
