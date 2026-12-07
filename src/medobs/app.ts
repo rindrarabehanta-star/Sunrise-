@@ -18,10 +18,12 @@ import {
   getAccountProfile,
   getActiveUserId,
   getCurrentAuthorLabel,
+  getCurrentStudentOrigin,
   initFirebaseAuth,
   isCurrentUserApprovedAdmin,
   isCurrentUserApprovedClinical,
   isOfflineMode,
+  isUserCurrentlyOnline,
   saveStageProfileToLocalAndCloud,
   syncUserProfile,
 } from './firebase-auth';
@@ -29,6 +31,7 @@ import {
   addFriendUser,
   bindFriendsSession,
   getDirectoryDiagnostic,
+  getDirectoryInterpreters,
   getDirectoryUsersSnapshot,
   getKnownDirectoryUsers,
   initFriendsModule,
@@ -63,6 +66,7 @@ import {
   hydrateInterrogatoireFromPatient,
   initBilingualInterrogatoireModule,
   maybePromptMandatoryVoicePurge,
+  refreshLiveInterpretersBanner,
   renderBilingualInterrogatoire,
   setBilingualActiveTab,
   syncQuickDraftField,
@@ -2684,6 +2688,10 @@ export function initMedObsApp(): void {
     getDb: () => db,
     getActiveUid: getActiveUserId,
     isOffline: isOfflineMode,
+    getStudentOrigin: getCurrentStudentOrigin,
+    isAdmin: isCurrentUserApprovedAdmin,
+    getInterpreters: getDirectoryInterpreters,
+    isInterpreterOnline: (u) => isUserCurrentlyOnline(u.isOnline, u.lastSeenMs),
   });
 
   initCalculatorsModule({
@@ -2823,6 +2831,7 @@ export function initMedObsApp(): void {
       renderStagesView();
       refreshMessengerDirectoryUI();
       renderPatientsList();
+      refreshLiveInterpretersBanner();
     },
   });
 
@@ -2861,6 +2870,7 @@ export function initMedObsApp(): void {
       renderFriendsViewContent();
       refreshMessengerDirectoryUI();
       renderUserTemplatesUI();
+      renderBilingualInterrogatoire();
     },
     onAccessGateChanged: () => {
       bindAdminSession();

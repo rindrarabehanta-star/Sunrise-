@@ -66,6 +66,8 @@ service cloud.firestore {
         && d.role is string && isValidRole(d.role)
         && d.status is string && isValidStatus(d.status)
         && d.createdAt is string && d.createdAt.size() <= 64
+        && (!('studentOrigin' in d) || d.studentOrigin in ['malagasy', 'etranger'])
+        && (!('requestedRole' in d) || d.requestedRole in ['praticien', 'interprete'])
         && (
           (d.role == 'praticien' && d.status == 'pending')
           || (isVerifiedBootstrapAdmin() && d.role == 'admin' && d.status == 'approved')
@@ -74,13 +76,14 @@ service cloud.firestore {
 
     function isValidUserSelfUpdate(uid) {
       let d = request.resource.data;
-      return d.uid == uid
+      return (!('uid' in d) || d.uid == uid)
         && d.role == resource.data.role
         && d.status == resource.data.status
         && (!('email' in d) || (d.email is string && d.email.size() <= 200))
         && (!('matricule' in d) || (d.matricule is string && d.matricule.size() <= 40))
         && (!('pseudo' in d) || (d.pseudo is string && d.pseudo.size() <= 80))
-        && (!('nom' in d) || (d.nom is string && d.nom.size() <= 120));
+        && (!('nom' in d) || (d.nom is string && d.nom.size() <= 120))
+        && (!('studentOrigin' in d) || d.studentOrigin in ['malagasy', 'etranger']);
     }
 
     function isValidAdminUserUpdate() {

@@ -27,6 +27,8 @@ type UserRole = 'praticien' | 'interprete' | 'admin';
 type AccountStatus = 'pending' | 'approved' | 'rejected';
 type TaskStatus = 'pending' | 'in_progress' | 'completed';
 
+const BOOTSTRAP_ADMIN_EMAIL = 'rindrarabehanta@gmail.com';
+
 interface AnonymizedTask {
   id: string;
   audioDataUrl?: string;
@@ -109,6 +111,7 @@ const state: InterpreterAppState = {
 
 let unsubUserDoc: Unsubscribe | null = null;
 let unsubTasks: Unsubscribe | null = null;
+let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 function escapeHtml(val: string): string {
@@ -151,7 +154,41 @@ function normalizeAuthEmail(identifier: string): string {
   return `${mat.toLowerCase()}@medobs.local`;
 }
 
+function stopPresenceHeartbeat(): void {
+  if (presenceTimer) {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
+}
+
+async function publishInterpreterPresence(online: boolean): Promise<void> {
+  if (!db || !state.user) return;
+  if (state.status !== 'approved' || (state.role !== 'interprete' && state.role !== 'admin')) return;
+  try {
+    await updateDoc(doc(db, 'users', state.user.uid), {
+      isOnline: online,
+      lastSeenMs: Date.now(),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {
+    // Non-blocking if user document doesn't exist yet
+  }
+}
+
+function startPresenceHeartbeat(): void {
+  stopPresenceHeartbeat();
+  if (!db || !state.user) return;
+  if (state.status !== 'approved' || (state.role !== 'interprete' && state.role !== 'admin')) return;
+  void publishInterpreterPresence(true);
+  presenceTimer = setInterval(() => {
+    if (!document.hidden) {
+      void publishInterpreterPresence(true);
+    }
+  }, 35000);
+}
+
 function detachDataListeners(): void {
+  stopPresenceHeartbeat();
   if (unsubUserDoc) {
     unsubUserDoc();
     unsubUserDoc = null;
@@ -236,25 +273,37 @@ function attachUserAccessWatcher(user: User): void {
   if (!db) return;
 
   const userRef = doc(db, 'users', user.uid);
+  const isVerifiedBootstrapAdmin =
+    (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL && Boolean(user.emailVerified);
+
   unsubUserDoc = onSnapshot(
     userRef,
     (snap) => {
       if (!snap.exists()) {
-        state.role = 'praticien';
-        state.status = 'pending';
+        state.role = isVerifiedBootstrapAdmin ? 'admin' : 'praticien';
+        state.status = isVerifiedBootstrapAdmin ? 'approved' : 'pending';
         state.displayName = user.email || 'Compte';
       } else {
         const d = snap.data() as Record<string, unknown>;
         const rawRole = String(d.role || 'praticien');
-        state.role =
-          rawRole === 'interprete' || rawRole === 'admin' ? rawRole : 'praticien';
+        state.role = isVerifiedBootstrapAdmin
+          ? 'admin'
+          : rawRole === 'interprete' || rawRole === 'admin'
+          ? rawRole
+          : 'praticien';
         const rawStatus = String(d.status || 'pending');
-        state.status =
-          rawStatus === 'approved' || rawStatus === 'rejected' ? rawStatus : 'pending';
-        state.displayName = String(d.nom || d.displayName || d.email || user.email || 'Interprète');
+        state.status = isVerifiedBootstrapAdmin
+          ? 'approved'
+          : rawStatus === 'approved' || rawStatus === 'rejected'
+          ? rawStatus
+          : 'pending';
+        state.displayName = String(
+          d.nom || d.pseudo || d.displayName || d.email || user.email || 'Interprète'
+        );
       }
       state.authReady = true;
       subscribeToTasks();
+      startPresenceHeartbeat();
       render();
     },
     (err) => {
@@ -319,6 +368,7 @@ async function refreshAccessStatus(): Promise<void> {
 }
 
 async function handleSignOut(): Promise<void> {
+  await publishInterpreterPresence(false);
   detachDataListeners();
   if (auth) {
     await signOut(auth).catch(() => {});
@@ -328,6 +378,12 @@ async function handleSignOut(): Promise<void> {
   state.status = 'pending';
   state.drafts = {};
   render();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    void publishInterpreterPresence(false);
+  });
 }
 
 async function claimTask(taskId: string): Promise<void> {

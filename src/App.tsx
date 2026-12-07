@@ -70,6 +70,7 @@ import {
   handleSignUp,
   handleUpdateDisplayName,
   handleUpdateRecoveryEmail,
+  handleUpdateStudentOrigin,
   openAccountModal,
   refreshCurrentUserAccessStatus,
   sendAdminVerificationEmail,
@@ -202,6 +203,35 @@ export default function App() {
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-medical-500 outline-none"
               />
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Profil linguistique (inscription)
+                </label>
+                <select
+                  id="auth-student-origin"
+                  defaultValue="malagasy"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-semibold focus:ring-2 focus:ring-medical-500 outline-none"
+                >
+                  <option value="malagasy">Étudiant / Praticien Malagasy (sans interprète)</option>
+                  <option value="etranger">Étudiant / Praticien Étranger (aide MG ↔ FR)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Rôle demandé (inscription)
+                </label>
+                <select
+                  id="auth-requested-role"
+                  defaultValue="praticien"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-semibold focus:ring-2 focus:ring-medical-500 outline-none"
+                >
+                  <option value="praticien">Étudiant / Praticien</option>
+                  <option value="interprete">Interprète MG ↔ FR (espace dédié)</option>
+                </select>
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Mot de passe
@@ -267,6 +297,14 @@ export default function App() {
             <i className="fa-solid fa-laptop-medical" />
             <span>Accès hors-ligne / Sans compte (Mode Local)</span>
           </button>
+
+          <a
+            href="/interprete.html"
+            className="w-full py-2 px-4 bg-slate-50 hover:bg-amber-50 text-amber-900 border border-slate-200 hover:border-amber-300 font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition"
+          >
+            <i className="fa-solid fa-headset text-amber-600" />
+            <span>Portail dédié Interprète MG ↔ FR (/interprete.html)</span>
+          </a>
         </div>
       </div>
 
@@ -551,6 +589,19 @@ export default function App() {
                       0
                     </span>
                   </button>
+                  <a
+                    id="header-interpreter-portal-btn"
+                    href="/interprete.html"
+                    onClick={() => toggleHeaderToolsMenu(false)}
+                    className="hidden w-full text-left px-3 py-2 hover:bg-amber-50 text-amber-900 font-bold text-xs flex items-center justify-between gap-2 transition"
+                    title="Accès direct Admin à l'interface dédiée des interprètes"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-headset text-amber-600 w-4 text-center shrink-0" />
+                      <span>Espace Interprète (Accès Admin)</span>
+                    </span>
+                    <i className="fa-solid fa-arrow-up-right-from-square text-[10px] text-amber-600 shrink-0" />
+                  </a>
 
                   <div className="my-1.5 border-t border-slate-100" />
                   <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
@@ -3477,6 +3528,29 @@ export default function App() {
                 className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-bold touch-btn"
               >
                 Enregistrer
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t pt-3">
+            <label className="font-bold text-slate-700 block">
+              Profil linguistique (besoin d&apos;interprète MG ↔ FR)
+            </label>
+            <div className="flex gap-2">
+              <select
+                id="account-student-origin"
+                defaultValue="malagasy"
+                className="flex-1 p-2 border rounded-lg bg-slate-50 font-semibold"
+              >
+                <option value="malagasy">Étudiant / Praticien Malagasy (pas besoin d&apos;interprète)</option>
+                <option value="etranger">Étudiant / Praticien Étranger (aide bilingue &amp; interprètes)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleUpdateStudentOrigin()}
+                className="px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-lg font-bold touch-btn"
+              >
+                Appliquer
               </button>
             </div>
           </div>

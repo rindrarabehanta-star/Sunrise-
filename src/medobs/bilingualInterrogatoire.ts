@@ -19,6 +19,7 @@ import {
 import odProtocolsJson from './od_protocols.json';
 import type {
   AntecedentCategorie,
+  FriendUser,
   InterpretationTask,
   InterrogatoireBilingueData,
   NoteHorsCadreItem,
@@ -27,6 +28,7 @@ import type {
   PatientRecord,
   QuestionPonctuelleEntry,
   StructuredAntecedentItem,
+  StudentOrigin,
 } from './types';
 import { $, $input, escapeHtml, getValue, parseApiJsonResponse, setValue, showToast } from './utils';
 
@@ -126,6 +128,10 @@ interface BilingualCloudBridge {
   getDb: () => Firestore | null;
   getActiveUid: () => string;
   isOffline: () => boolean;
+  getStudentOrigin: () => StudentOrigin;
+  isAdmin: () => boolean;
+  getInterpreters: () => FriendUser[];
+  isInterpreterOnline: (u: FriendUser) => boolean;
 }
 
 interface BilingualModuleRuntimeState {
@@ -136,6 +142,7 @@ interface BilingualModuleRuntimeState {
   showReformulatePanel: boolean;
   showRecentrage: boolean;
   showAideMemoire: boolean;
+  forceShowInterpreterTools: boolean;
   bruitEcarteCount: number;
   aiBusy: boolean;
   aiErrorMessage: string;
@@ -174,6 +181,7 @@ const runtime: BilingualModuleRuntimeState = {
   showReformulatePanel: false,
   showRecentrage: false,
   showAideMemoire: false,
+  forceShowInterpreterTools: false,
   bruitEcarteCount: 0,
   aiBusy: false,
   aiErrorMessage: '',
@@ -189,6 +197,10 @@ let cloudBridge: BilingualCloudBridge = {
   getDb: () => null,
   getActiveUid: () => 'local_user',
   isOffline: () => true,
+  getStudentOrigin: () => 'malagasy',
+  isAdmin: () => false,
+  getInterpreters: () => [],
+  isInterpreterOnline: () => false,
 };
 let unsubscribeInterpreterTasks: Unsubscribe | null = null;
 
@@ -1784,15 +1796,31 @@ export function initBilingualInterrogatoireModule(opts?: {
   getDb?: () => Firestore | null;
   getActiveUid?: () => string;
   isOffline?: () => boolean;
+  getStudentOrigin?: () => StudentOrigin;
+  isAdmin?: () => boolean;
+  getInterpreters?: () => FriendUser[];
+  isInterpreterOnline?: (u: FriendUser) => boolean;
 }): void {
   if (opts?.onSaveRequested) {
     runtime.onPatientSavedCallback = opts.onSaveRequested;
   }
-  if (opts?.getDb || opts?.getActiveUid || opts?.isOffline) {
+  if (
+    opts?.getDb ||
+    opts?.getActiveUid ||
+    opts?.isOffline ||
+    opts?.getStudentOrigin ||
+    opts?.isAdmin ||
+    opts?.getInterpreters ||
+    opts?.isInterpreterOnline
+  ) {
     cloudBridge = {
       getDb: opts.getDb || cloudBridge.getDb,
       getActiveUid: opts.getActiveUid || cloudBridge.getActiveUid,
       isOffline: opts.isOffline || cloudBridge.isOffline,
+      getStudentOrigin: opts.getStudentOrigin || cloudBridge.getStudentOrigin,
+      isAdmin: opts.isAdmin || cloudBridge.isAdmin,
+      getInterpreters: opts.getInterpreters || cloudBridge.getInterpreters,
+      isInterpreterOnline: opts.isInterpreterOnline || cloudBridge.isInterpreterOnline,
     };
   }
   if (!lifecycleBound) {
@@ -1823,6 +1851,92 @@ export function initBilingualInterrogatoireModule(opts?: {
   void restoreCapturesFromIndexedDB();
   syncQuickDraftField();
   renderBilingualInterrogatoire();
+}
+
+function shouldShowInterpreterTools(): boolean {
+  if (cloudBridge.isAdmin()) return true;
+  if (cloudBridge.getStudentOrigin() === 'etranger') return true;
+  return runtime.forceShowInterpreterTools;
+}
+
+function buildLiveInterpretersBarHtml(): string {
+  const isAdmin = cloudBridge.isAdmin();
+  const origin = cloudBridge.getStudentOrigin();
+  const showTools = shouldShowInterpreterTools();
+
+  if (!showTools) {
+    return `
+      <div class="p-2.5 rounded-xl bg-teal-50/70 border border-teal-200 flex items-center justify-between gap-2 flex-wrap text-xs">
+        <span class="text-teal-900">
+          <i class="fa-solid fa-user-check mr-1 text-teal-600"></i>
+          <strong>Profil Malagasy :</strong> l&apos;interprète humain est masqué par défaut (vous pouvez utiliser la dictée directe/IA sans interprète).
+        </span>
+        <button type="button" data-od-action="toggle-interpreter-tools" class="px-2.5 py-1 rounded-lg bg-white hover:bg-teal-100 text-teal-800 border border-teal-300 font-bold text-[11px] shrink-0">
+          Afficher l&apos;aide interprète
+        </button>
+      </div>
+    `;
+  }
+
+  const interpreters = cloudBridge.getInterpreters();
+  const onlineList = interpreters.filter((u) => cloudBridge.isInterpreterOnline(u));
+  const chipsHtml =
+    interpreters.length === 0
+      ? '<span class="text-[11px] text-amber-800">Aucun interprète approuvé listé (file différée disponible).</span>'
+      : interpreters
+          .map((it) => {
+            const online = cloudBridge.isInterpreterOnline(it);
+            const label = it.pseudo || it.matricule || it.displayName || 'Interprète';
+            return `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-bold ${
+              online
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-white border-slate-200 text-slate-600'
+            }">
+              <span class="w-2 h-2 rounded-full ${online ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}"></span>
+              ${escapeHtml(label)} · ${online ? 'En ligne' : 'Hors-ligne'}
+            </span>`;
+          })
+          .join('');
+
+  return `
+    <div class="p-2.5 rounded-xl bg-amber-50/80 border border-amber-200 space-y-1.5 text-xs">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <span class="font-bold text-amber-950 flex items-center gap-1.5">
+          <i class="fa-solid fa-headset text-amber-700"></i>
+          Interprètes MG ↔ FR : ${onlineList.length} en ligne / ${interpreters.length} agréé${interpreters.length > 1 ? 's' : ''}
+        </span>
+        <div class="flex items-center gap-1.5 flex-wrap">
+          ${
+            isAdmin
+              ? `<a href="/interprete.html" class="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-bold text-[11px]">
+                  <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i> Espace Interprète
+                </a>`
+              : ''
+          }
+          ${
+            origin === 'malagasy' && !isAdmin
+              ? `<button type="button" data-od-action="toggle-interpreter-tools" class="px-2 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold text-[11px]">
+                  Masquer l&apos;aide interprète
+                </button>`
+              : ''
+          }
+        </div>
+      </div>
+      <div class="flex flex-wrap gap-1.5">${chipsHtml}</div>
+    </div>
+  `;
+}
+
+export function refreshLiveInterpretersBanner(): void {
+  const el = $('bilingual-interpreters-live-bar');
+  if (!el) return;
+  el.innerHTML = buildLiveInterpretersBarHtml();
+  el.querySelectorAll<HTMLButtonElement>('[data-od-action="toggle-interpreter-tools"]').forEach((btn) => {
+    btn.onclick = () => {
+      runtime.forceShowInterpreterTools = !runtime.forceShowInterpreterTools;
+      renderBilingualInterrogatoire();
+    };
+  });
 }
 
 export function renderBilingualInterrogatoire(): void {
@@ -2520,21 +2634,25 @@ export function renderBilingualInterrogatoire(): void {
                       <button type="button" data-cap-local-triage="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px]">
                         Tri local (Sans IA)
                       </button>
-                      <button
-                        type="button"
-                        data-cap-send-interpreter="${escapeHtml(cap.id)}"
-                        ${cap.interpreterStatus ? 'disabled' : ''}
-                        class="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold text-[11px]"
-                        title="Envoie uniquement cet audio et le contexte clinique sans aucune identité patient vers la file différée de l’interprète"
-                      >
-                        <i class="fa-solid fa-user-clock mr-1"></i> ${
-                          cap.interpreterStatus === 'sending'
-                            ? 'Envoi...'
-                            : cap.interpreterStatus
-                            ? 'Envoyé à l’interprète'
-                            : 'Envoyer à l’interprète (différé)'
-                        }
-                      </button>
+                      ${
+                        shouldShowInterpreterTools()
+                          ? `<button
+                              type="button"
+                              data-cap-send-interpreter="${escapeHtml(cap.id)}"
+                              ${cap.interpreterStatus ? 'disabled' : ''}
+                              class="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold text-[11px]"
+                              title="Envoie uniquement cet audio et le contexte clinique sans aucune identité patient vers la file différée de l’interprète"
+                            >
+                              <i class="fa-solid fa-user-clock mr-1"></i> ${
+                                cap.interpreterStatus === 'sending'
+                                  ? 'Envoi...'
+                                  : cap.interpreterStatus
+                                  ? 'Envoyé à l’interprète'
+                                  : 'Envoyer à l’interprète (différé)'
+                              }
+                            </button>`
+                          : ''
+                      }
                       <button type="button" data-cap-drop="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px]">
                         Écarter cet audio
                       </button>
@@ -2546,7 +2664,7 @@ export function renderBilingualInterrogatoire(): void {
       </div>
 
       ${
-        runtime.interpreterTasks.length > 0
+        shouldShowInterpreterTools() && runtime.interpreterTasks.length > 0
           ? `<div class="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
               <div class="flex items-center justify-between gap-2 flex-wrap">
                 <span class="font-bold text-amber-900 flex items-center gap-1.5">
@@ -2683,6 +2801,10 @@ export function renderBilingualInterrogatoire(): void {
             </div>`
           : ''
       }
+
+      <div id="bilingual-interpreters-live-bar">
+        ${buildLiveInterpretersBarHtml()}
+      </div>
 
       ${runtime.activeTab === 'texte' ? textTabHtml : voiceTabHtml}
     </div>
@@ -2961,6 +3083,9 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
         purgeAllVoiceDataNow(false);
       } else if (action === 'clear-ai-error') {
         runtime.aiErrorMessage = '';
+        renderBilingualInterrogatoire();
+      } else if (action === 'toggle-interpreter-tools') {
+        runtime.forceShowInterpreterTools = !runtime.forceShowInterpreterTools;
         renderBilingualInterrogatoire();
       }
     };

@@ -8,7 +8,13 @@ import {
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { AccountStatus, InterpretationTask, UserRole } from './types';
+import type {
+  AccountStatus,
+  InterpretationTask,
+  RequestedAccessRole,
+  StudentOrigin,
+  UserRole,
+} from './types';
 import { $, escapeHtml, setHidden, showToast } from './utils';
 
 export interface AdminUserRecord {
@@ -21,6 +27,8 @@ export interface AdminUserRecord {
   nom: string;
   role: UserRole;
   status: AccountStatus;
+  studentOrigin?: StudentOrigin;
+  requestedRole?: RequestedAccessRole;
   createdAt: string;
   updatedAt: string;
   reviewedBy?: string;
@@ -65,6 +73,13 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
   const status: AccountStatus =
     statusRaw === 'pending' || statusRaw === 'rejected' ? statusRaw : 'approved';
 
+  const rawOrigin = String(raw.studentOrigin || '');
+  const studentOrigin: StudentOrigin | undefined =
+    rawOrigin === 'etranger' ? 'etranger' : rawOrigin === 'malagasy' ? 'malagasy' : undefined;
+  const rawReqRole = String(raw.requestedRole || '');
+  const requestedRole: RequestedAccessRole | undefined =
+    rawReqRole === 'interprete' ? 'interprete' : rawReqRole === 'praticien' ? 'praticien' : undefined;
+
   return {
     uid: String(raw.uid || docId),
     email: String(raw.email || ''),
@@ -75,6 +90,8 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
     nom: String(raw.nom || raw.pseudo || raw.displayName || raw.matricule || 'Utilisateur'),
     role,
     status,
+    studentOrigin,
+    requestedRole,
     createdAt: String(raw.createdAt || raw.updatedAt || ''),
     updatedAt: String(raw.updatedAt || ''),
     reviewedBy: typeof raw.reviewedBy === 'string' ? raw.reviewedBy : '',
@@ -312,6 +329,18 @@ export function renderAdminView(): void {
         ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">Interprète</span>'
         : '<span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold text-[10px]">Praticien</span>';
 
+    const originBadge =
+      u.studentOrigin === 'etranger'
+        ? '<span class="px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200 font-bold text-[10px]">Étudiant Étranger (besoin interprète)</span>'
+        : u.studentOrigin === 'malagasy'
+        ? '<span class="px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200 font-bold text-[10px]">Étudiant Malagasy</span>'
+        : '';
+
+    const requestedBadge =
+      u.requestedRole === 'interprete' && u.role !== 'interprete'
+        ? '<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[10px]">Demande rôle : Interprète</span>'
+        : '';
+
     const isSelf = u.uid === adminState.getCurrentUid();
 
     return `
@@ -324,6 +353,8 @@ export function renderAdminView(): void {
               <span class="font-extrabold text-slate-900 text-sm">${escapeHtml(u.nom)}</span>
               ${statusBadge}
               ${roleBadge}
+              ${originBadge}
+              ${requestedBadge}
               ${isSelf ? '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-bold">Vous</span>' : ''}
             </div>
             <div class="text-[11px] text-slate-600 break-all">
@@ -430,6 +461,12 @@ export function renderAdminView(): void {
             </p>
           </div>
           <div class="flex items-center gap-2 flex-wrap">
+            <a
+              href="/interprete.html"
+              class="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm"
+            >
+              <i class="fa-solid fa-headset"></i> Ouvrir l&apos;espace Interprète
+            </a>
             ${
               notifPermission === 'default'
                 ? `<button type="button" id="admin-enable-notif-btn" class="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold text-xs">

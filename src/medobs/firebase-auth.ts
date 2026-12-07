@@ -36,8 +36,10 @@ import type {
   GroupRecord,
   PatientRecord,
   PediatrieSubPole,
+  RequestedAccessRole,
   StageHistoryEntry,
   StageId,
+  StudentOrigin,
   UserRole,
 } from './types';
 import {
@@ -171,6 +173,10 @@ export function getAccountProfile(): AccountProfile {
   return accountProfile;
 }
 
+export function getCurrentStudentOrigin(): StudentOrigin {
+  return accountProfile?.studentOrigin === 'etranger' ? 'etranger' : 'malagasy';
+}
+
 export function isCurrentUserApprovedAdmin(): boolean {
   if (offlineMode || !auth?.currentUser) return false;
   return currentAuthGate.allowed && currentAuthGate.isAdmin;
@@ -256,6 +262,7 @@ export function openAccountModal(): void {
 
   setValue('account-display-name', savedPseudo);
   setValue('account-recovery-email', savedBackupEmail);
+  setValue('account-student-origin', getCurrentStudentOrigin());
   setValue('account-current-password', '');
   setValue('account-new-password', '');
 
@@ -327,6 +334,22 @@ export async function handleUpdateRecoveryEmail(): Promise<void> {
     await syncUserProfile(auth.currentUser, { forceDevice: true });
   }
   showToast('E-mail de secours enregistré');
+}
+
+export async function handleUpdateStudentOrigin(): Promise<void> {
+  const selectEl = $('account-student-origin') as HTMLSelectElement | null;
+  const nextOrigin: StudentOrigin = selectEl?.value === 'etranger' ? 'etranger' : 'malagasy';
+  saveProfileLocal({ studentOrigin: nextOrigin });
+  openAccountModal();
+  if (auth?.currentUser && !offlineMode) {
+    await syncUserProfile(auth.currentUser, { forceDevice: true });
+  }
+  callbacks?.onProfileSynced?.(getProfileSyncDiagnostic());
+  showToast(
+    nextOrigin === 'etranger'
+      ? 'Profil Étranger activé : aide bilingue MG ↔ FR et interprètes visibles.'
+      : 'Profil Malagasy activé : l’aide interprète reste facultative.'
+  );
 }
 
 export async function handleSendResetForCurrentUser(): Promise<void> {
@@ -504,6 +527,10 @@ async function ensureInitialUserDocument(user: User): Promise<{
       const savedPseudo = (accountProfile?.pseudo || '').trim();
       const safePseudo = savedPseudo && !savedPseudo.includes('@') ? savedPseudo : '';
       const displayName = safePseudo || savedMat || user.email?.split('@')[0] || 'Utilisateur';
+      const studentOrigin: StudentOrigin =
+        accountProfile?.studentOrigin === 'etranger' ? 'etranger' : 'malagasy';
+      const requestedRole: RequestedAccessRole =
+        accountProfile?.requestedRole === 'interprete' ? 'interprete' : 'praticien';
       const nowMs = Date.now();
       await setDoc(ref, {
         uid: user.uid,
@@ -517,6 +544,8 @@ async function ensureInitialUserDocument(user: User): Promise<{
         nom: displayName,
         role: defaultRole,
         status: defaultStatus,
+        studentOrigin,
+        requestedRole,
         createdAt: nowIso,
         updatedAt: nowIso,
         isOnline: false,
@@ -577,6 +606,7 @@ export async function syncUserProfile(
       pseudo: safePseudo,
       displayName,
       nom: displayName,
+      studentOrigin: getCurrentStudentOrigin(),
       currentStageId: accountProfile?.currentStageId ?? '',
       currentStageName: accountProfile?.currentStageName ?? '',
       currentStageSubPole: accountProfile?.currentStageSubPole || '',
@@ -788,6 +818,7 @@ function applyAccessGateScreen(user: User, role: UserRole, status: AccountStatus
   setHidden('interpreter-redirect-screen', true);
   setHidden('app-container', false);
   setHidden('header-admin-btn', !isAdmin);
+  setHidden('header-interpreter-portal-btn', !isAdmin);
   callbacks?.onAccessGateChanged?.(currentAuthGate);
 }
 
@@ -891,11 +922,18 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
             const remotePseudo = typeof d.pseudo === 'string' ? d.pseudo : '';
             const remoteMat = typeof d.matricule === 'string' ? normalizeMatricule(d.matricule) : '';
             const remoteBackup = typeof d.backupEmail === 'string' ? d.backupEmail : '';
+            const remoteOrigin: StudentOrigin | undefined =
+              d.studentOrigin === 'etranger'
+                ? 'etranger'
+                : d.studentOrigin === 'malagasy'
+                ? 'malagasy'
+                : undefined;
             saveProfileLocal({
               pseudo: accountProfile.pseudo || remotePseudo,
               displayName: accountProfile.pseudo || remotePseudo || accountProfile.displayName || '',
               matricule: accountProfile.matricule || remoteMat,
               backupEmail: accountProfile.backupEmail || remoteBackup,
+              studentOrigin: accountProfile.studentOrigin || remoteOrigin || 'malagasy',
               validatedStageId:
                 accountProfile.validatedStageId !== undefined ? accountProfile.validatedStageId : remoteValidated,
               currentStageId: accountProfile.currentStageId || remoteCurrent,
@@ -1015,12 +1053,26 @@ function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: strin
   const pseudoVal = ($input('auth-display-name')?.value || '').trim();
   const matVal = normalizeMatricule($input('auth-matricule')?.value || '');
   const emailVal = ($input('auth-email')?.value || '').trim().toLowerCase();
+  const originSelect = $('auth-student-origin') as HTMLSelectElement | null;
+  const roleSelect = $('auth-requested-role') as HTMLSelectElement | null;
+  const nextOrigin: StudentOrigin | undefined = originSelect
+    ? originSelect.value === 'etranger'
+      ? 'etranger'
+      : 'malagasy'
+    : undefined;
+  const nextRequestedRole: RequestedAccessRole | undefined = roleSelect
+    ? roleSelect.value === 'interprete'
+      ? 'interprete'
+      : 'praticien'
+    : undefined;
 
   saveProfileLocal({
     pseudo: pseudoVal || accountProfile.pseudo || '',
     displayName: pseudoVal || accountProfile.pseudo || accountProfile.displayName || '',
     matricule: matVal || accountProfile.matricule || '',
     backupEmail: emailVal || accountProfile.backupEmail || '',
+    ...(nextOrigin ? { studentOrigin: nextOrigin } : {}),
+    ...(nextRequestedRole ? { requestedRole: nextRequestedRole } : {}),
   });
   return { nameVal: pseudoVal, matVal, emailVal };
 }
@@ -1042,6 +1094,7 @@ export function bypassAuth(): void {
   setHidden('interpreter-redirect-screen', true);
   setHidden('app-container', false);
   setHidden('header-admin-btn', true);
+  setHidden('header-interpreter-portal-btn', true);
   callbacks?.onAccessGateChanged?.(currentAuthGate);
   callbacks?.onSwitchView('stages');
   callbacks?.onAuthReady(null);

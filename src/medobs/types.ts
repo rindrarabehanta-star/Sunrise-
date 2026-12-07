@@ -346,6 +346,10 @@ export type UserRole = 'praticien' | 'interprete' | 'admin';
 
 export type AccountStatus = 'pending' | 'approved' | 'rejected';
 
+export type StudentOrigin = 'malagasy' | 'etranger';
+
+export type RequestedAccessRole = 'praticien' | 'interprete';
+
 export type InterpretationTaskStatus = 'pending' | 'in_progress' | 'completed';
 
 export interface InterpretationTask {
@@ -373,6 +377,8 @@ export interface AccountProfile {
   mode: string;
   role?: UserRole;
   status?: AccountStatus;
+  studentOrigin?: StudentOrigin;
+  requestedRole?: RequestedAccessRole;
   currentStageId?: StageId | '';
   currentStageName?: string;
   currentStageSubPole?: PediatrieSubPole | '';
@@ -450,6 +456,9 @@ export interface FriendUser {
   matricule: string;
   email: string;
   backupEmail?: string;
+  role?: UserRole;
+  status?: AccountStatus;
+  studentOrigin?: StudentOrigin;
   isOnline?: boolean;
   lastSeenMs?: number;
   isFriend?: boolean;

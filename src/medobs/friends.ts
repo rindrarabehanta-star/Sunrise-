@@ -20,7 +20,15 @@ import {
   openAccountModal,
 } from './firebase-auth';
 import { refreshMessengerPresence, startDirectMessageWithMember } from './messenger';
-import type { FriendUser, MessengerConversation, PediatrieSubPole, StageId } from './types';
+import type {
+  AccountStatus,
+  FriendUser,
+  MessengerConversation,
+  PediatrieSubPole,
+  StageId,
+  StudentOrigin,
+  UserRole,
+} from './types';
 import { $, $input, escapeHtml, safeJsonParse, setText, showToast } from './utils';
 
 export const RECOMMENDED_FIRESTORE_RULES = `rules_version = '2';
@@ -124,6 +132,22 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
   const pseudo = rawPseudo && !rawPseudo.includes('@') ? rawPseudo : '';
   const displayName = pseudo || matricule || 'Clinicien';
 
+  const rawRole = String(data.role || '').trim();
+  const role: UserRole | undefined =
+    rawRole === 'admin' || rawRole === 'interprete' || rawRole === 'praticien'
+      ? (rawRole as UserRole)
+      : undefined;
+  const rawStatus = String(data.status || '').trim();
+  const status: AccountStatus | undefined =
+    rawStatus === 'approved' || rawStatus === 'pending' || rawStatus === 'rejected'
+      ? (rawStatus as AccountStatus)
+      : undefined;
+  const rawOrigin = String(data.studentOrigin || '').trim();
+  const studentOrigin: StudentOrigin | undefined =
+    rawOrigin === 'etranger' || rawOrigin === 'malagasy'
+      ? (rawOrigin as StudentOrigin)
+      : undefined;
+
   return {
     uid,
     displayName,
@@ -131,6 +155,9 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
     matricule,
     email: email && !email.endsWith('@medobs.local') ? email : backupEmail || email,
     backupEmail,
+    role,
+    status,
+    studentOrigin,
     isOnline: Boolean(data.isOnline),
     lastSeenMs: typeof data.lastSeenMs === 'number' ? data.lastSeenMs : Number(data.lastSeenMs || 0),
     currentStageId: String(data.currentStageId || '') as StageId | '',
@@ -172,6 +199,17 @@ export function getKnownDirectoryUsers(): FriendUser[] {
 
 export function getDirectoryUsersSnapshot(): FriendUser[] {
   return getKnownDirectoryUsers();
+}
+
+export function getDirectoryInterpreters(): FriendUser[] {
+  return getAllKnownUsers()
+    .filter((u) => u.role === 'interprete' && u.status === 'approved')
+    .sort((a, b) => {
+      const aOn = isUserCurrentlyOnline(a.isOnline, a.lastSeenMs) ? 1 : 0;
+      const bOn = isUserCurrentlyOnline(b.isOnline, b.lastSeenMs) ? 1 : 0;
+      if (aOn !== bOn) return bOn - aOn;
+      return a.displayName.localeCompare(b.displayName, 'fr');
+    });
 }
 
 export function syncPeersFromConversations(convs: MessengerConversation[]): void {
@@ -767,6 +805,20 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
               online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
             }">${escapeHtml(statusLabel)}</span>
             ${
+              u.role === 'interprete'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300"><i class="fa-solid fa-headset mr-1"></i>Interprète MG↔FR</span>`
+                : u.role === 'admin'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">Admin</span>`
+                : ''
+            }
+            ${
+              u.studentOrigin === 'etranger' && u.role !== 'interprete'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200">Étranger</span>`
+                : u.studentOrigin === 'malagasy' && u.role !== 'interprete'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">Malagasy</span>`
+                : ''
+            }
+            ${
               u.currentStageName
                 ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
                      ${escapeHtml(
@@ -978,6 +1030,40 @@ export function renderFriendsViewContent(): void {
     (friendsState.directoryStatus === 'permission-denied' || profileSync.status === 'permission-denied');
   const diagnosticHtml = hasPermissionBlock ? buildPermissionDeniedCard() : '';
 
+  const interpreters = getDirectoryInterpreters();
+  const onlineInterpreters = interpreters.filter((u) => isUserCurrentlyOnline(u.isOnline, u.lastSeenMs));
+  const interpretersStripHtml = cloudOk
+    ? `<div class="p-3 rounded-2xl bg-amber-50/80 border border-amber-200 space-y-2 text-xs mb-3">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <span class="font-bold text-amber-950 flex items-center gap-1.5">
+            <i class="fa-solid fa-headset text-amber-700"></i>
+            Interprètes MG ↔ FR (${onlineInterpreters.length} connecté${onlineInterpreters.length > 1 ? 's' : ''} / ${interpreters.length} agréé${interpreters.length > 1 ? 's' : ''})
+          </span>
+          <span class="text-[10px] text-amber-800">Visibles en temps réel quand connectés à l&apos;espace interprète</span>
+        </div>
+        ${
+          interpreters.length === 0
+            ? `<div class="text-[11px] text-amber-800">Aucun compte interprète approuvé pour le moment.</div>`
+            : `<div class="flex flex-wrap gap-1.5">
+                ${interpreters
+                  .map((it) => {
+                    const isOn = isUserCurrentlyOnline(it.isOnline, it.lastSeenMs);
+                    const label = it.pseudo || it.matricule || it.displayName || 'Interprète';
+                    return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold ${
+                      isOn
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : 'bg-white border-slate-200 text-slate-600'
+                    }">
+                      <span class="w-2 h-2 rounded-full ${isOn ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}"></span>
+                      ${escapeHtml(label)} · ${isOn ? 'En ligne' : 'Hors-ligne'}
+                    </span>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>`
+    : '';
+
   if (!itemsToRender.length) {
     const emptyMsg = q
       ? `Aucun compte trouvé pour "${escapeHtml(q)}".`
@@ -993,6 +1079,7 @@ export function renderFriendsViewContent(): void {
 
     container.innerHTML = `
       ${diagnosticHtml}
+      ${interpretersStripHtml}
       <div class="bg-white p-6 rounded-2xl border border-slate-200 text-center text-xs text-slate-500">${emptyMsg}</div>
     `;
     const copyBtn = $('friends-copy-rules-btn');
@@ -1005,7 +1092,10 @@ export function renderFriendsViewContent(): void {
     return;
   }
 
-  container.innerHTML = diagnosticHtml + itemsToRender.map((u) => renderUserRowHtml(u, friendIds)).join('');
+  container.innerHTML =
+    diagnosticHtml +
+    interpretersStripHtml +
+    itemsToRender.map((u) => renderUserRowHtml(u, friendIds)).join('');
 
   const copyRulesBtn = $('friends-copy-rules-btn');
   if (copyRulesBtn) {
