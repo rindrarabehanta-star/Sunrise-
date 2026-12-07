@@ -1,4 +1,9 @@
-import { buildObservationFromFormOrPatient, isServerSideGeminiSelected } from './observation';
+import {
+  buildObservationFromFormOrPatient,
+  callSelectedAIProvider,
+  getSelectedAIProviderInfo,
+  isServerSideGeminiSelected,
+} from './observation';
 import odProtocolsJson from './od_protocols.json';
 import type {
   AntecedentCategorie,
@@ -11,6 +16,37 @@ import type {
   StructuredAntecedentItem,
 } from './types';
 import { $, $input, escapeHtml, getValue, parseApiJsonResponse, setValue, showToast } from './utils';
+
+interface SpeechRecognitionResultAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionResultAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
 interface RecentragePhrase {
   id: string;
@@ -47,6 +83,8 @@ interface EphemeralVoiceCapture {
   rawTranscript: string;
   frenchTranslation: string;
   clinicalSummaryFr: string;
+  browserTranscript?: string;
+  usedBrowserFallback?: boolean;
   createdAtLabel: string;
   status: 'transcribing' | 'ready' | 'error';
   errorMsg?: string;
@@ -63,6 +101,9 @@ interface VoiceBufferState {
   chunks: Blob[];
   captures: EphemeralVoiceCapture[];
   lastError: string;
+  speechRecognition: SpeechRecognitionLike | null;
+  liveBrowserTranscript: string;
+  directDictationActive: boolean;
 }
 
 interface BilingualModuleRuntimeState {
@@ -128,6 +169,9 @@ const voiceBuffer: VoiceBufferState = {
   chunks: [],
   captures: [],
   lastError: '',
+  speechRecognition: null,
+  liveBrowserTranscript: '',
+  directDictationActive: false,
 };
 
 let lifecycleBound = false;
@@ -210,7 +254,27 @@ export function hasPendingVoiceData(): boolean {
   );
 }
 
+function stopParallelSpeechRecognition(): string {
+  const rec = voiceBuffer.speechRecognition;
+  voiceBuffer.speechRecognition = null;
+  voiceBuffer.directDictationActive = false;
+  if (rec) {
+    try {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      rec.stop();
+    } catch {
+      // ignore
+    }
+  }
+  const captured = voiceBuffer.liveBrowserTranscript.trim();
+  voiceBuffer.liveBrowserTranscript = '';
+  return captured;
+}
+
 function stopMediaStreamTracks(): void {
+  stopParallelSpeechRecognition();
   if (voiceBuffer.timerInterval) {
     clearInterval(voiceBuffer.timerInterval);
     voiceBuffer.timerInterval = undefined;
@@ -470,8 +534,156 @@ async function ensureMicEnabled(): Promise<boolean> {
   return true;
 }
 
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function startParallelSpeechRecognition(): void {
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) return;
+  try {
+    voiceBuffer.liveBrowserTranscript = '';
+    const rec = new Ctor();
+    rec.lang = 'fr-FR';
+    rec.continuous = true;
+    rec.interimResults = true;
+    let finalSegments = '';
+    rec.onresult = (ev: SpeechRecognitionEventLike) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+        const res = ev.results[i];
+        const txt = res?.[0]?.transcript || '';
+        if (res?.isFinal) {
+          finalSegments = `${finalSegments} ${txt}`.trim();
+        } else {
+          interim = `${interim} ${txt}`.trim();
+        }
+      }
+      voiceBuffer.liveBrowserTranscript = `${finalSegments} ${interim}`.trim();
+    };
+    rec.onerror = () => {
+      // Silent fallback: MediaRecorder continues independently
+    };
+    rec.start();
+    voiceBuffer.speechRecognition = rec;
+  } catch {
+    voiceBuffer.speechRecognition = null;
+  }
+}
+
+function toggleDirectBrowserDictation(): void {
+  if (voiceBuffer.directDictationActive) {
+    const captured = stopParallelSpeechRecognition();
+    if (captured) {
+      const proto = getActiveProtocol();
+      const activeQ = getSelectedQuestion();
+      if (proto && activeQ) {
+        const entry = getOrCreateQuestionEntry(activeQ, proto.id);
+        entry.statut = 'notee';
+        entry.valeurFr = entry.valeurFr ? `${entry.valeurFr} ; ${captured}` : captured;
+        entry.notesBrutes = captured;
+        entry.injecteeDansBrouillon = true;
+        appendToBrouillon(`• [${activeQ.axe_clinique}] ${captured}`);
+      } else {
+        appendToBrouillon(captured);
+      }
+      showToast('Dictée navigateur ajoutée au brouillon libre');
+    } else {
+      showToast('Dictée navigateur arrêtée');
+    }
+    renderBilingualInterrogatoire();
+    return;
+  }
+
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) {
+    voiceBuffer.lastError =
+      'La reconnaissance vocale native du navigateur n’est pas prise en charge sur ce navigateur (utilisez Chrome / Edge ou la saisie texte).';
+    renderBilingualInterrogatoire();
+    return;
+  }
+
+  if (voiceBuffer.isRecording) {
+    stopShortRecording(true);
+  }
+
+  voiceBuffer.lastError = '';
+  voiceBuffer.liveBrowserTranscript = '';
+  voiceBuffer.micEnabled = true;
+
+  try {
+    const rec = new Ctor();
+    rec.lang = 'fr-FR';
+    rec.continuous = true;
+    rec.interimResults = true;
+    let finalSegments = '';
+
+    rec.onresult = (ev: SpeechRecognitionEventLike) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+        const res = ev.results[i];
+        const txt = res?.[0]?.transcript || '';
+        if (res?.isFinal) {
+          finalSegments = `${finalSegments} ${txt}`.trim();
+        } else {
+          interim = `${interim} ${txt}`.trim();
+        }
+      }
+      voiceBuffer.liveBrowserTranscript = `${finalSegments} ${interim}`.trim();
+      const liveEl = $('bilingual-direct-live-preview');
+      if (liveEl) {
+        liveEl.textContent =
+          voiceBuffer.liveBrowserTranscript || 'Parlez maintenant (dictée locale navigateur)...';
+      }
+    };
+
+    rec.onerror = (ev: SpeechRecognitionErrorEventLike) => {
+      if (ev?.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
+        voiceBuffer.lastError = `Reconnaissance vocale navigateur : ${ev.error}. Vous pouvez utiliser la saisie texte libre.`;
+      }
+      voiceBuffer.directDictationActive = false;
+      voiceBuffer.speechRecognition = null;
+      renderBilingualInterrogatoire();
+    };
+
+    rec.onend = () => {
+      if (voiceBuffer.directDictationActive) {
+        const captured = voiceBuffer.liveBrowserTranscript.trim();
+        voiceBuffer.directDictationActive = false;
+        voiceBuffer.speechRecognition = null;
+        voiceBuffer.liveBrowserTranscript = '';
+        if (captured) {
+          appendToBrouillon(captured);
+          showToast('Dictée navigateur ajoutée au brouillon libre');
+        }
+        renderBilingualInterrogatoire();
+      }
+    };
+
+    rec.start();
+    voiceBuffer.speechRecognition = rec;
+    voiceBuffer.directDictationActive = true;
+    renderBilingualInterrogatoire();
+  } catch (err: unknown) {
+    voiceBuffer.directDictationActive = false;
+    voiceBuffer.speechRecognition = null;
+    voiceBuffer.lastError =
+      err instanceof Error
+        ? `Impossible de démarrer la dictée navigateur (${err.message}).`
+        : 'Dictée navigateur indisponible.';
+    renderBilingualInterrogatoire();
+  }
+}
+
 async function startShortRecording(target: 'question' | 'libre'): Promise<void> {
   if (voiceBuffer.isRecording) return;
+  if (voiceBuffer.directDictationActive) {
+    stopParallelSpeechRecognition();
+  }
   const ok = await ensureMicEnabled();
   if (!ok) return;
 
@@ -514,7 +726,7 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
       const elapsed = voiceBuffer.secondsElapsed;
       const recordedChunks = [...voiceBuffer.chunks];
       const finalMime = recorder.mimeType || mimeType || 'audio/webm';
-      stopMediaStreamTracks();
+      const browserTranscript = stopMediaStreamTracksAndGetSpeech();
 
       if (canceled || !recordedChunks.length) {
         renderBilingualInterrogatoire();
@@ -533,6 +745,8 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         rawTranscript: '',
         frenchTranslation: '',
         clinicalSummaryFr: '',
+        browserTranscript,
+        usedBrowserFallback: false,
         createdAtLabel: new Date().toLocaleTimeString('fr-FR', {
           hour: '2-digit',
           minute: '2-digit',
@@ -549,6 +763,7 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
       canceled = true;
     };
 
+    startParallelSpeechRecognition();
     recorder.start(250);
     voiceBuffer.timerInterval = setInterval(() => {
       voiceBuffer.secondsElapsed += 1;
@@ -571,6 +786,12 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         : 'Accès micro impossible. Utilisez la saisie texte libre.';
     renderBilingualInterrogatoire();
   }
+}
+
+function stopMediaStreamTracksAndGetSpeech(): string {
+  const capturedSpeech = stopParallelSpeechRecognition();
+  stopMediaStreamTracks();
+  return capturedSpeech;
 }
 
 function stopShortRecording(cancel = false): void {
@@ -601,8 +822,69 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
+async function transcribeCaptureViaGroq(
+  capture: EphemeralVoiceCapture,
+  apiKey: string
+): Promise<{ rawTranscript: string; frenchTranslation: string; clinicalSummaryFr: string }> {
+  const ext = capture.mimeType.includes('mp4')
+    ? 'mp4'
+    : capture.mimeType.includes('ogg')
+    ? 'ogg'
+    : 'webm';
+  const fd = new FormData();
+  fd.append('file', capture.blob, `audio.${ext}`);
+  fd.append('model', 'whisper-large-v3-turbo');
+
+  const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}` },
+    body: fd,
+  });
+  const data = await parseApiJsonResponse<{ text?: string }>(resp, 'Groq Whisper');
+  const rawTranscript = normalizeText(data.text);
+  if (!rawTranscript) {
+    throw new Error('Aucune parole détectée par Groq Whisper.');
+  }
+
+  let frenchTranslation = rawTranscript;
+  let clinicalSummaryFr = rawTranscript;
   try {
+    const translated = await callSelectedAIProvider(
+      'Tu es un traducteur médical bilingue malgache ↔ français. Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"..."} sans rien inventer.',
+      `Transcription brute : ${rawTranscript}`
+    );
+    const parsed = extractJsonObjectFromText<{
+      frenchTranslation?: string;
+      clinicalSummaryFr?: string;
+    }>(translated);
+    if (parsed?.frenchTranslation) frenchTranslation = normalizeText(parsed.frenchTranslation);
+    if (parsed?.clinicalSummaryFr) clinicalSummaryFr = normalizeText(parsed.clinicalSummaryFr);
+  } catch {
+    // Keep rawTranscript if summary formatting fails
+  }
+
+  return { rawTranscript, frenchTranslation, clinicalSummaryFr };
+}
+
+async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
+  capture.status = 'transcribing';
+  capture.errorMsg = undefined;
+  renderBilingualInterrogatoire();
+
+  try {
+    const providerInfo = getSelectedAIProviderInfo();
+    if (providerInfo.provider === 'groq' && providerInfo.externalApiKey) {
+      const groqRes = await transcribeCaptureViaGroq(capture, providerInfo.externalApiKey);
+      capture.rawTranscript = groqRes.rawTranscript;
+      capture.frenchTranslation = groqRes.frenchTranslation;
+      capture.clinicalSummaryFr = groqRes.clinicalSummaryFr;
+      capture.usedBrowserFallback = false;
+      capture.status = 'ready';
+      capture.errorMsg = undefined;
+      renderBilingualInterrogatoire();
+      return;
+    }
+
     const audioBase64 = await blobToBase64(capture.blob);
     const proto = getActiveProtocol();
     const q = capture.questionId
@@ -632,6 +914,7 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
     capture.frenchTranslation = normalizeText(data.frenchTranslation) || capture.rawTranscript;
     capture.clinicalSummaryFr =
       normalizeText(data.clinicalSummaryFr) || capture.frenchTranslation;
+    capture.usedBrowserFallback = false;
     capture.status = 'ready';
     capture.errorMsg = undefined;
   } catch (err: unknown) {
@@ -640,6 +923,17 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       err instanceof Error
         ? err.message
         : 'Réseau ou transcription indisponible. Vous pouvez noter manuellement ci-dessous sans perte.';
+
+    if (capture.browserTranscript && !capture.rawTranscript.trim()) {
+      capture.rawTranscript = capture.browserTranscript;
+      if (!capture.frenchTranslation.trim()) {
+        capture.frenchTranslation = capture.browserTranscript;
+      }
+      if (!capture.clinicalSummaryFr.trim()) {
+        capture.clinicalSummaryFr = capture.browserTranscript;
+      }
+      capture.usedBrowserFallback = true;
+    }
   }
   renderBilingualInterrogatoire();
 }
@@ -684,6 +978,95 @@ function removeSingleVoiceCapture(captureId: string): void {
   renderBilingualInterrogatoire();
 }
 
+function extractJsonObjectFromText<T>(raw: string): T | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function runLocalTriageWithoutAI(sourceText: string): void {
+  const clean = sourceText.trim();
+  if (!clean) {
+    showToast('Saisissez ou dictez d’abord du contenu à trier');
+    return;
+  }
+
+  if (!runtime.data.hdm.texteCorrige.includes(clean)) {
+    runtime.data.hdm.texteCorrige = runtime.data.hdm.texteCorrige.trim()
+      ? `${runtime.data.hdm.texteCorrige.trim()}\n${clean}`
+      : clean;
+  }
+
+  const clauses = clean
+    .split(/[\n.;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+
+  const rules: Array<{ cat: AntecedentCategorie; re: RegExp }> = [
+    {
+      cat: 'allergies_intolerances',
+      re: /\b(allergi|intol[eé]r|urticaire|oed[eè]me de quincke)/i,
+    },
+    {
+      cat: 'traitements_recents',
+      re: /\b(fanafody|tisane|d[eé]coction|plante|traitement|m[eé]dicament|comprim[eé]|halop[eé]ridol|risp[eé]ridone|diaz[eé]pam|chlorpromazine|amoxicilline|parac[eé]tamol|insuline|autom[eé]dication)/i,
+    },
+    {
+      cat: 'chirurgicaux_hospitalisations',
+      re: /\b(op[eé]r[eé]|chirurgi|hospitalis|c[eé]sarienne|appendic|fracture)/i,
+    },
+    {
+      cat: 'terrain_mode_de_vie',
+      re: /\b(tabac|fume|cigarette|alcool|toaka|rongony|cannabis|drogue|toxique|br[eè]de)/i,
+    },
+    {
+      cat: 'medicaux',
+      re: /\b(hta|hypertension|diab[eè]t|asthme|[eé]pileps|convulsion|tuberculose|cardiopath|avc|paludisme|vih|dr[eé]panocyt|psychiatri|d[eé]pression|schizophr)/i,
+    },
+  ];
+
+  let addedAtcd = 0;
+  clauses.forEach((clause) => {
+    const matched = rules.find((r) => r.re.test(clause));
+    if (!matched) return;
+    const exists = runtime.data.antecedents.some(
+      (a) => a.libelleFr.toLowerCase() === clause.toLowerCase()
+    );
+    if (!exists) {
+      runtime.data.antecedents.push({
+        id: 'atcd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        categorie: matched.cat,
+        libelleFr: clause,
+        statut: 'a_verifier',
+        source: 'hors_propos',
+      });
+      addedAtcd += 1;
+    }
+  });
+
+  runtime.aiErrorMessage = '';
+  runtime.data.updatedAt = new Date().toISOString();
+  renderBilingualInterrogatoire();
+  showToast(
+    addedAtcd > 0
+      ? `Tri local appliqué (${addedAtcd} antécédent(s) détecté(s) à confirmer)`
+      : 'Contenu transféré vers Relecture HDM (mode local sans IA)'
+  );
+}
+
 async function triageTextWithAI(sourceText: string): Promise<void> {
   const clean = sourceText.trim();
   if (!clean) {
@@ -704,6 +1087,7 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
       bruitEcarteCount?: number;
     };
 
+    const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
       const response = await fetch('/api/gemini/od-triage', {
         method: 'POST',
@@ -721,9 +1105,23 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
         notesSecondaires?: string[];
         bruitEcarteCount?: number;
       }>(response, 'tri IA');
+    } else if (providerInfo.externalApiKey) {
+      const rawOut = await callSelectedAIProvider(
+        `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
+Réponds UNIQUEMENT par un objet JSON valide avec ces clés exactes sans rien inventer :
+{"hdmPertinent":"...","antecedentsSuggeres":[{"categorie":"medicaux|chirurgicaux_hospitalisations|traitements_recents|allergies_intolerances|terrain_mode_de_vie","libelleFr":"..."}],"notesSecondaires":["..."],"bruitEcarteCount":0}`,
+        `Motif / OD active : ${runtime.data.motifEntree || proto?.motif || 'Brouillon libre général'}\n${
+          activeQ?.texte_fr ? `Question active : ${activeQ.texte_fr}\n` : ''
+        }Propos à trier :\n${clean}`
+      );
+      const parsed = extractJsonObjectFromText<typeof result>(rawOut);
+      if (!parsed) {
+        throw new Error('Réponse JSON invalide du fournisseur IA externe.');
+      }
+      result = parsed;
     } else {
       throw new Error(
-        'Sélectionnez un modèle Google Gemini (ex. Gemini 4 Hydrogen) dans Paramètres > Modèles IA pour le tri IA automatique, ou utilisez la confirmation manuelle hors-ligne.'
+        `Aucune clé ${providerInfo.provider.toUpperCase()} saisie dans Paramètres > Modèles IA. Utilisez « Tri local (Sans IA) » ou renseignez votre clé.`
       );
     }
 
@@ -915,33 +1313,55 @@ async function structureAndInject(useAI: boolean): Promise<void> {
   renderBilingualInterrogatoire();
 
   try {
-    if (!isServerSideGeminiSelected()) {
-      throw new Error(
-        'Sélectionnez un modèle Google Gemini dans Paramètres > Modèles IA pour la structuration IA, ou cliquez sur « Injecter directement (Hors-ligne) ».'
-      );
-    }
-
-    const response = await fetch('/api/gemini/od-inject', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        motifEntree: runtime.data.motifEntree,
-        brouillonLibre: runtime.data.brouillonLibre,
-        hdmCorrigee: correctedHdm,
-        questionsNoted: notedQs,
-        validatedAntecedents: validatedAtcds,
-        notesSecondaires: validNotes,
-        model: getSelectedGeminiModel(),
-      }),
-    });
-    const data = await parseApiJsonResponse<{
+    let data: {
       motifClean?: string;
       hdmClean?: string;
       atcdMed?: string;
       atcdPsy?: string;
       atcdTox?: string;
       notesSecondairesClean?: string;
-    }>(response, 'injection IA');
+    };
+
+    const providerInfo = getSelectedAIProviderInfo();
+    if (isServerSideGeminiSelected()) {
+      const response = await fetch('/api/gemini/od-inject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          motifEntree: runtime.data.motifEntree,
+          brouillonLibre: runtime.data.brouillonLibre,
+          hdmCorrigee: correctedHdm,
+          questionsNoted: notedQs,
+          validatedAntecedents: validatedAtcds,
+          notesSecondaires: validNotes,
+          model: getSelectedGeminiModel(),
+        }),
+      });
+      data = await parseApiJsonResponse<typeof data>(response, 'injection IA');
+    } else if (providerInfo.externalApiKey) {
+      const rawOut = await callSelectedAIProvider(
+        `Tu es un assistant médical MedObs. Retourne UNIQUEMENT un JSON valide :
+{"motifClean":"","hdmClean":"","atcdMed":"","atcdPsy":"","atcdTox":"","notesSecondairesClean":""}
+ZÉRO INVENTION : laisse "" si une rubrique n'a pas de donnée fournie.`,
+        JSON.stringify({
+          motifEntree: runtime.data.motifEntree,
+          brouillonLibre: runtime.data.brouillonLibre,
+          hdmCorrigee: correctedHdm,
+          questionsNoted: notedQs,
+          validatedAntecedents: validatedAtcds,
+          notesSecondaires: validNotes,
+        })
+      );
+      const parsed = extractJsonObjectFromText<typeof data>(rawOut);
+      if (!parsed) {
+        throw new Error('Réponse JSON invalide du fournisseur IA externe.');
+      }
+      data = parsed;
+    } else {
+      throw new Error(
+        `Aucune clé ${providerInfo.provider.toUpperCase()} configurée dans Paramètres > Modèles IA. Utilisez « Injecter directement (Hors-ligne) ».`
+      );
+    }
 
     applyInjectedFieldsToObservationForm(data);
     showToast('Observation structurée et injectée proprement (sans données inventées)');
@@ -1413,14 +1833,24 @@ export function renderBilingualInterrogatoire(): void {
           <label for="bilingual-brouillon-libre" class="font-bold text-slate-800 flex items-center gap-1.5">
             <i class="fa-solid fa-pen-to-square text-medical-600"></i> Brouillon libre de l'entretien (prioritaire, zéro champ obligatoire)
           </label>
-          <button
-            type="button"
-            data-od-action="triage-brouillon"
-            ${runtime.aiBusy ? 'disabled' : ''}
-            class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] disabled:opacity-60 flex items-center gap-1 touch-btn"
-          >
-            <i class="fa-solid fa-wand-magic-sparkles"></i> ${runtime.aiBusy ? 'Tri en cours...' : 'Trier & détecter ATCD (IA)'}
-          </button>
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              data-od-action="triage-brouillon"
+              ${runtime.aiBusy ? 'disabled' : ''}
+              class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] disabled:opacity-60 flex items-center gap-1 touch-btn"
+            >
+              <i class="fa-solid fa-wand-magic-sparkles"></i> ${runtime.aiBusy ? 'Tri en cours...' : 'Trier & détecter ATCD (IA)'}
+            </button>
+            <button
+              type="button"
+              data-od-action="triage-local-brouillon"
+              class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 touch-btn"
+              title="Trie localement vers Relecture HDM et détecte les mots-clés ATCD sans aucun appel serveur"
+            >
+              <i class="fa-solid fa-bolt"></i> Tri local (Sans IA)
+            </button>
+          </div>
         </div>
         <textarea
           id="bilingual-brouillon-libre"
@@ -1549,25 +1979,46 @@ export function renderBilingualInterrogatoire(): void {
                 </button>
               </div>
             </div>`
-          : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          : voiceBuffer.directDictationActive
+          ? `<div class="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-300 space-y-2.5 text-center">
+              <div class="text-sm font-extrabold text-emerald-900 flex items-center justify-center gap-2">
+                <span class="w-3 h-3 rounded-full bg-emerald-600 animate-ping"></span>
+                Dictée navigateur directe en cours (sans serveur IA)
+              </div>
+              <div id="bilingual-direct-live-preview" class="p-2.5 rounded-xl bg-white border border-emerald-200 text-slate-700 text-xs min-h-[44px] text-left">
+                ${escapeHtml(voiceBuffer.liveBrowserTranscript || 'Parlez maintenant (dictée locale navigateur)...')}
+              </div>
+              <button type="button" data-od-action="toggle-browser-dictation" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold touch-btn inline-flex items-center gap-1.5">
+                <i class="fa-solid fa-check"></i> Terminer &amp; Ajouter au brouillon
+              </button>
+            </div>`
+          : `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
                 data-od-action="record-question"
                 ${!activeQ ? 'disabled title="Sélectionnez d’abord une question OD dans Saisie texte"' : ''}
-                class="py-3 px-4 rounded-xl font-bold flex items-center justify-center gap-2 shadow touch-btn ${
+                class="py-3 px-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow touch-btn ${
                   activeQ
                     ? 'bg-medical-600 hover:bg-medical-700 text-white'
                     : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none border border-slate-300'
                 }"
               >
-                <i class="fa-solid fa-microphone"></i> Enregistrer la réponse (20 s max)
+                <i class="fa-solid fa-microphone"></i> Réponse question (20 s)
               </button>
               <button
                 type="button"
                 data-od-action="record-libre"
-                class="py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+                class="py-3 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
               >
-                <i class="fa-solid fa-microphone-lines"></i> Dictée libre (20 s max)
+                <i class="fa-solid fa-microphone-lines"></i> Dictée IA (20 s)
+              </button>
+              <button
+                type="button"
+                data-od-action="toggle-browser-dictation"
+                class="py-3 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+                title="Reconnaissance vocale directe du navigateur (fonctionne même sans serveur Gemini)"
+              >
+                <i class="fa-solid fa-ear-listen"></i> Dictée directe (Sans serveur)
               </button>
             </div>`
       }
@@ -1604,12 +2055,22 @@ export function renderBilingualInterrogatoire(): void {
                             ? '<span class="ml-1.5 text-rose-600">Erreur réseau/IA</span>'
                             : '<span class="ml-1.5 text-emerald-600">Prêt à relire</span>'
                         }
+                        ${
+                          cap.usedBrowserFallback
+                            ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px]">Dictée navigateur récupérée</span>'
+                            : ''
+                        }
                       </span>
                       <audio controls src="${escapeHtml(cap.url)}" class="h-7 max-w-[200px]"></audio>
                     </div>
                     ${
                       cap.errorMsg
-                        ? `<div class="p-2 rounded-lg bg-rose-50 text-rose-800 text-[11px]">${escapeHtml(cap.errorMsg)} — Éditez librement ci-dessous pour ne rien perdre.</div>`
+                        ? `<div class="p-2 rounded-lg bg-rose-50 text-rose-800 text-[11px] flex items-center justify-between gap-2 flex-wrap">
+                            <span>${escapeHtml(cap.errorMsg)} — Éditez librement ci-dessous ou utilisez la dictée directe sans serveur.</span>
+                            <button type="button" data-cap-retry="${escapeHtml(cap.id)}" class="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold text-[11px] shrink-0">
+                              <i class="fa-solid fa-rotate-right mr-1"></i> Réessayer IA
+                            </button>
+                          </div>`
                         : ''
                     }
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1628,6 +2089,9 @@ export function renderBilingualInterrogatoire(): void {
                       </button>
                       <button type="button" data-cap-triage="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px]">
                         Trier avec IA (HDM / ATCD)
+                      </button>
+                      <button type="button" data-cap-local-triage="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px]">
+                        Tri local (Sans IA)
                       </button>
                       <button type="button" data-cap-drop="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px]">
                         Écarter cet audio
@@ -1876,6 +2340,23 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
     };
   });
 
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-local-triage]').forEach((btn) => {
+    btn.onclick = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capLocalTriage);
+      if (!cap) return;
+      const text = cap.clinicalSummaryFr || cap.frenchTranslation || cap.rawTranscript;
+      runLocalTriageWithoutAI(text);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-retry]').forEach((btn) => {
+    btn.onclick = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capRetry);
+      if (!cap) return;
+      void transcribeCaptureViaServer(cap);
+    };
+  });
+
   container.querySelectorAll<HTMLButtonElement>('[data-cap-drop]').forEach((btn) => {
     btn.onclick = () => {
       if (btn.dataset.capDrop) removeSingleVoiceCapture(btn.dataset.capDrop);
@@ -1917,6 +2398,8 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
         noteActiveQuestionAnswer(runtime.questionKeywordDraft, true);
       } else if (action === 'triage-brouillon') {
         void triageTextWithAI(runtime.data.brouillonLibre);
+      } else if (action === 'triage-local-brouillon') {
+        runLocalTriageWithoutAI(runtime.data.brouillonLibre);
       } else if (action === 'add-manual-atcd') {
         const label = runtime.manualAtcdDraftText.trim();
         if (!label) {
@@ -1946,8 +2429,13 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
         if (voiceBuffer.isRecording) {
           stopShortRecording(true);
         }
+        if (voiceBuffer.directDictationActive) {
+          stopParallelSpeechRecognition();
+        }
         voiceBuffer.micEnabled = !voiceBuffer.micEnabled;
         renderBilingualInterrogatoire();
+      } else if (action === 'toggle-browser-dictation') {
+        toggleDirectBrowserDictation();
       } else if (action === 'record-question') {
         void startShortRecording('question');
       } else if (action === 'record-libre') {

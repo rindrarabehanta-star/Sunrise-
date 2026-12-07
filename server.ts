@@ -8,6 +8,7 @@ import {
   executeGeminiOdInject,
   executeGeminiOdTriage,
   executeGeminiTranscribe,
+  getGeminiHealthStatus,
 } from './api/gemini/_shared.ts';
 
 dotenv.config();
@@ -20,6 +21,11 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '15mb' }));
+
+  app.get('/api/gemini/health', (_req, res) => {
+    const result = getGeminiHealthStatus();
+    res.status(result.status).json(result.body);
+  });
 
   app.post('/api/gemini/generate', async (req, res) => {
     const result = await executeGeminiGenerate((req.body ?? {}) as Record<string, unknown>);

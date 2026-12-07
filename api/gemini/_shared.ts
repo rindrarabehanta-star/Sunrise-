@@ -25,20 +25,59 @@ export interface HandlerResult {
   body: Record<string, unknown>;
 }
 
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_BASE64_CHARS = 8 * 1024 * 1024;
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/aac',
+  'audio/flac',
+]);
+
+const ENV_KEY_CANDIDATES = [
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'API_KEY',
+] as const;
+
+function resolveServerGeminiApiKey(): string {
+  for (const name of ENV_KEY_CANDIDATES) {
+    const raw = process.env[name];
+    if (typeof raw === 'string') {
+      const cleaned = raw.trim().replace(/^["']|["']$/g, '');
+      if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
+        return cleaned;
+      }
+    }
+  }
+  return '';
+}
+
 function getGeminiClient(): GoogleGenAI | null {
-  const rawKey =
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.API_KEY ||
-    '';
-  const apiKey = rawKey.trim().replace(/^["']|["']$/g, '');
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveServerGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+export function getGeminiHealthStatus(): HandlerResult {
+  const apiKey = resolveServerGeminiApiKey();
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      geminiReady: Boolean(apiKey),
+    },
+  };
 }
 
 function isModelNotFoundError(err: unknown): boolean {
@@ -156,10 +195,13 @@ export async function executeGeminiTranscribe(
 
     const audioBase64 =
       typeof payload.audioBase64 === 'string' ? payload.audioBase64.trim() : '';
-    const mimeType =
-      typeof payload.mimeType === 'string' && payload.mimeType.trim()
-        ? payload.mimeType.trim()
-        : 'audio/webm';
+    const rawMimeType =
+      typeof payload.mimeType === 'string'
+        ? payload.mimeType.split(';')[0].trim().toLowerCase()
+        : '';
+    const mimeType = ALLOWED_AUDIO_MIME_TYPES.has(rawMimeType)
+      ? rawMimeType
+      : 'audio/webm';
     const questionFr =
       typeof payload.questionFr === 'string' ? payload.questionFr.trim() : '';
     const questionMg =
@@ -172,6 +214,12 @@ export async function executeGeminiTranscribe(
 
     if (!audioBase64) {
       return { status: 400, body: { error: 'Données audio vides.' } };
+    }
+    if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+      return {
+        status: 413,
+        body: { error: 'Audio trop volumineux. Limitez la capture à 20 secondes.' },
+      };
     }
 
     const { response: transcribeResponse } = await generateWithFallbackModel(
@@ -431,11 +479,16 @@ type NodeResponseWithHelpers = ServerResponse & {
   json?: (data: unknown) => void;
 };
 
+class PayloadTooLargeError extends Error {}
+
 async function readRequestBody(req: NodeRequestWithBody): Promise<Record<string, unknown>> {
   if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body as Record<string, unknown>;
   }
   if (typeof req.body === 'string') {
+    if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+      throw new PayloadTooLargeError('Requête trop volumineuse.');
+    }
     try {
       const parsed = JSON.parse(req.body);
       return parsed && typeof parsed === 'object'
@@ -446,8 +499,14 @@ async function readRequestBody(req: NodeRequestWithBody): Promise<Record<string,
     }
   }
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    totalBytes += buf.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new PayloadTooLargeError('Requête trop volumineuse.');
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
@@ -494,8 +553,16 @@ export function createVercelGeminiHandler(
       sendJson(res, 405, { error: 'Méthode non autorisée. Utilisez POST.' });
       return;
     }
-    const payload = await readRequestBody(req);
-    const result = await executor(payload);
-    sendJson(res, result.status, result.body);
+    try {
+      const payload = await readRequestBody(req);
+      const result = await executor(payload);
+      sendJson(res, result.status, result.body);
+    } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { error: 'Requête trop volumineuse.' });
+        return;
+      }
+      sendJson(res, 400, { error: 'Corps de requête invalide.' });
+    }
   };
 }

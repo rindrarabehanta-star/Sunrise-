@@ -680,10 +680,24 @@ export function generateDiagnosticHypothesesSection(): void {
   showToast('Hypothèses diagnostiques générées');
 }
 
-export function isServerSideGeminiSelected(): boolean {
+export function getSelectedAIProviderInfo(): {
+  provider: string;
+  model: string;
+  externalApiKey: string;
+} {
   const selection = $input('openrouter-model')?.value || 'google|gemini-4-hydrogen';
-  const [provider] = selection.includes('|') ? selection.split('|') : ['openrouter', selection];
-  return provider === 'google';
+  const [provider, model] = selection.includes('|')
+    ? selection.split('|')
+    : ['openrouter', selection];
+  return {
+    provider,
+    model,
+    externalApiKey: getValue('openrouter-api-key'),
+  };
+}
+
+export function isServerSideGeminiSelected(): boolean {
+  return getSelectedAIProviderInfo().provider === 'google';
 }
 
 export async function callSelectedAIProvider(promptSystem: string, promptUser: string): Promise<string> {
