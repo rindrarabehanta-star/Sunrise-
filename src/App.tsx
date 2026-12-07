@@ -22,6 +22,7 @@ import {
   initMedObsApp,
   jumpToTodayEvolution,
   loadCurrentFormAsNewTemplate,
+  openAdminView,
   openBilingualOdView,
   openSettingsView,
   refreshPresentationTab,
@@ -70,6 +71,8 @@ import {
   handleUpdateDisplayName,
   handleUpdateRecoveryEmail,
   openAccountModal,
+  refreshCurrentUserAccessStatus,
+  sendAdminVerificationEmail,
 } from './medobs/firebase-auth';
 import {
   addFriendByMethodFromUI,
@@ -267,6 +270,98 @@ export default function App() {
         </div>
       </div>
 
+      {/* ÉCRAN D'ATTENTE D'APPROBATION ADMINISTRATEUR */}
+      <div
+        id="pending-approval-screen"
+        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-slate-900 via-medical-900 to-slate-900"
+      >
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5 text-center">
+          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 text-2xl shadow-inner">
+            <i className="fa-solid fa-hourglass-half" />
+          </div>
+          <div className="space-y-2">
+            <h2 id="pending-approval-title" className="text-xl font-extrabold text-slate-900">
+              Compte en attente de validation administrateur
+            </h2>
+            <p id="pending-approval-subtitle" className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              Votre compte a bien été créé, mais l&apos;accès aux dossiers médicaux et outils cliniques est verrouillé tant qu&apos;un administrateur n&apos;a pas approuvé votre profil.
+            </p>
+            <div
+              id="pending-approval-identity"
+              className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-700 break-all"
+            />
+          </div>
+
+          <div
+            id="pending-verify-admin-wrap"
+            className="hidden p-3 rounded-2xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 space-y-2"
+          >
+            <p className="font-semibold">
+              Compte administrateur principal détecté : vérifiez votre adresse e-mail ou passez le statut à <code>approved</code> et rôle à <code>admin</code> dans Firebase Console &gt; Firestore &gt; <code>users</code>.
+            </p>
+            <button
+              type="button"
+              onClick={() => void sendAdminVerificationEmail()}
+              className="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs touch-btn"
+            >
+              <i className="fa-solid fa-envelope-circle-check mr-1.5" /> Envoyer l&apos;e-mail de vérification Admin
+            </button>
+          </div>
+
+          <div className="space-y-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void refreshCurrentUserAccessStatus()}
+              className="w-full py-3 bg-medical-600 hover:bg-medical-700 text-white font-bold rounded-xl text-sm shadow-lg shadow-medical-600/25 transition touch-btn"
+            >
+              <i className="fa-solid fa-rotate mr-1.5" /> Actualiser mon statut
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition touch-btn"
+            >
+              <i className="fa-solid fa-right-from-bracket mr-1.5" /> Se déconnecter
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ÉCRAN D'ISOLATION POUR COMPTE INTERPRÈTE */}
+      <div
+        id="interpreter-redirect-screen"
+        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-amber-950 via-slate-900 to-slate-900"
+      >
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5 text-center">
+          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 text-2xl shadow-inner">
+            <i className="fa-solid fa-headset" />
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-xl font-extrabold text-slate-900">
+              Espace Interprète Cloisonné
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              Votre compte possède le rôle <strong>Interprète</strong>. Par confidentialité médicale, l&apos;accès aux dossiers patients et à l&apos;annuaire est strictement désactivé ici.
+            </p>
+          </div>
+          <div className="space-y-2.5">
+            <a
+              href="/interprete.html"
+              className="w-full py-3 px-4 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-sm shadow-lg flex items-center justify-center gap-2 transition touch-btn"
+            >
+              <i className="fa-solid fa-arrow-up-right-from-square" /> Ouvrir l&apos;interface Interprète isolée
+            </a>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition touch-btn"
+            >
+              <i className="fa-solid fa-right-from-bracket mr-1.5" /> Se déconnecter
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* APPLICATION PRINCIPALE */}
       <div id="app-container" className="hidden min-h-screen flex flex-col pb-24">
         {/* Top Header */}
@@ -285,7 +380,16 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center justify-end shrink-0">
+            <div className="flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                id="header-admin-alert-pill"
+                onClick={() => openAdminView()}
+                className="hidden px-2.5 py-1 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-[11px] shadow-sm transition touch-btn"
+                title="Nouvelles demandes d'accès en attente"
+              >
+                0 demande
+              </button>
               <div id="header-tools-wrap" className="relative">
                 <button
                   type="button"
@@ -422,6 +526,27 @@ export default function App() {
                     <span
                       id="header-messenger-badge"
                       className="hidden bg-rose-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full"
+                    >
+                      0
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    id="header-admin-btn"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openAdminView();
+                    }}
+                    className="hidden w-full text-left px-3 py-2 hover:bg-indigo-50 text-indigo-900 font-bold text-xs flex items-center justify-between gap-2 transition"
+                    title="Valider ou refuser les nouveaux comptes"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-user-shield text-indigo-600 w-4 text-center shrink-0" />
+                      <span>Admin · Demandes d&apos;accès</span>
+                    </span>
+                    <span
+                      id="header-admin-badge"
+                      className="hidden bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full"
                     >
                       0
                     </span>
@@ -3230,6 +3355,11 @@ export default function App() {
                 <i className="fa-solid fa-check mr-1" /> Tout enregistrer pour mon compte
               </button>
             </div>
+          </section>
+
+          {/* VUE 5 : ADMINISTRATION & DEMANDES D'ACCÈS */}
+          <section id="view-admin" className="hidden space-y-4">
+            <div id="admin-view-content" />
           </section>
         </main>
 

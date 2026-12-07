@@ -1,0 +1,306 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Fonctions d'aide Auth, RBAC & Validation de schéma
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && !id.matches('.*[/\\\\].*');
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isVerifiedBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'rindrarabehanta@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedBootstrapAdmin()
+        || (userDocExists() && getUserDoc().role == 'admin' && getUserDoc().status == 'approved');
+    }
+
+    function isApproved() {
+      return isVerifiedBootstrapAdmin()
+        || (userDocExists() && getUserDoc().status == 'approved');
+    }
+
+    function isInterpreter() {
+      return isApproved() && userDocExists() && getUserDoc().role == 'interprete';
+    }
+
+    function isClinicalStaff() {
+      return isAdmin()
+        || (isApproved() && userDocExists() && (getUserDoc().role == 'praticien' || getUserDoc().role == 'admin'));
+    }
+
+    function isValidRole(role) {
+      return role in ['praticien', 'interprete', 'admin'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['pending', 'approved', 'rejected'];
+    }
+
+    function isValidUserCreate(uid) {
+      let d = request.resource.data;
+      return d.uid == uid
+        && d.email is string && d.email.size() <= 200
+        && d.role is string && isValidRole(d.role)
+        && d.status is string && isValidStatus(d.status)
+        && d.createdAt is string && d.createdAt.size() <= 64
+        && (
+          (d.role == 'praticien' && d.status == 'pending')
+          || (isVerifiedBootstrapAdmin() && d.role == 'admin' && d.status == 'approved')
+        );
+    }
+
+    function isValidUserSelfUpdate(uid) {
+      let d = request.resource.data;
+      return d.uid == uid
+        && d.role == resource.data.role
+        && d.status == resource.data.status
+        && (!('email' in d) || (d.email is string && d.email.size() <= 200))
+        && (!('matricule' in d) || (d.matricule is string && d.matricule.size() <= 40))
+        && (!('pseudo' in d) || (d.pseudo is string && d.pseudo.size() <= 80))
+        && (!('nom' in d) || (d.nom is string && d.nom.size() <= 120));
+    }
+
+    function isValidAdminUserUpdate() {
+      let d = request.resource.data;
+      return (!('uid' in resource.data) || d.uid == resource.data.uid)
+        && d.role is string && isValidRole(d.role)
+        && d.status is string && isValidStatus(d.status)
+        && (!('reviewedBy' in d) || (d.reviewedBy is string && d.reviewedBy.size() <= 160))
+        && (!('reviewedAt' in d) || (d.reviewedAt is string && d.reviewedAt.size() <= 64));
+    }
+
+    function isValidInterpretationTaskCreate() {
+      let d = request.resource.data;
+      return d.createdBy == request.auth.uid
+        && d.status == 'pending'
+        && d.questionContext is string && d.questionContext.size() >= 1 && d.questionContext.size() <= 500
+        && d.mimeType is string && d.mimeType.size() <= 100
+        && d.durationSec is number && d.durationSec >= 0 && d.durationSec <= 120
+        && d.createdAt is string && d.createdAt.size() <= 64
+        && (!('audioDataUrl' in d) || (d.audioDataUrl is string && d.audioDataUrl.size() <= 800000))
+        && (!('audioUrl' in d) || (d.audioUrl is string && d.audioUrl.size() <= 2000))
+        && (!('rawTranscript' in d) || (d.rawTranscript is string && d.rawTranscript.size() <= 5000))
+        && (!('translation' in d) || (d.translation is string && d.translation.size() <= 5000))
+        && (!('nuanceNotes' in d) || (d.nuanceNotes is string && d.nuanceNotes.size() <= 2000));
+    }
+
+    function isValidInterpreterTaskUpdate() {
+      let d = request.resource.data;
+      return d.createdBy == resource.data.createdBy
+        && d.createdAt == resource.data.createdAt
+        && d.status in ['pending', 'in_progress', 'completed']
+        && (!('rawTranscript' in d) || (d.rawTranscript is string && d.rawTranscript.size() <= 8000))
+        && (!('translation' in d) || (d.translation is string && d.translation.size() <= 8000))
+        && (!('nuanceNotes' in d) || (d.nuanceNotes is string && d.nuanceNotes.size() <= 3000))
+        && (!('completedBy' in d) || (d.completedBy is string && d.completedBy.size() <= 160))
+        && (!('completedAt' in d) || (d.completedAt is string && d.completedAt.size() <= 64))
+        && (!('audioDataUrl' in d) || (d.audioDataUrl is string && d.audioDataUrl.size() <= 800000));
+    }
+
+    // ===============================================================
+    // Collection users/{uid} + sous-collections cloisonnées
+    // ===============================================================
+
+    match /users/{uid} {
+      // Un compte en attente ou interprète peut uniquement lire son propre document.
+      // Seuls les praticiens approuvés et l'admin peuvent lister/consulter l'annuaire clinique.
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin() || isClinicalStaff());
+      allow list: if isAdmin() || isClinicalStaff();
+
+      allow create: if isValidId(uid) && isOwner(uid) && isValidUserCreate(uid);
+
+      allow update: if isValidId(uid) && (
+        (isAdmin() && isValidAdminUserUpdate())
+        || (isOwner(uid) && isApproved() && isValidUserSelfUpdate(uid))
+        || (isOwner(uid) && isVerifiedBootstrapAdmin() && request.resource.data.role == 'admin' && request.resource.data.status == 'approved')
+      );
+
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+
+      match /friends/{friendUid} {
+        allow read, write: if isOwner(uid) && isClinicalStaff();
+      }
+
+      match /deleted_messages/{entryId} {
+        allow read, write: if isOwner(uid) && isClinicalStaff();
+      }
+
+      match /settings/{stageDocId} {
+        allow read, write: if isOwner(uid) && isClinicalStaff();
+      }
+    }
+
+    // ===============================================================
+    // Dossiers Patients & Observations (Strictement Praticien / Admin approuvé)
+    // Tout compte 'pending', 'rejected' ou 'interprete' est systématiquement bloqué.
+    // ===============================================================
+
+    match /patients_medobs/{patientId} {
+      allow read: if isValidId(patientId) && isClinicalStaff() && (
+        isAdmin()
+        || resource.data.ownerId == request.auth.uid
+        || (resource.data.memberIds is list && request.auth.uid in resource.data.memberIds)
+        || resource.data.visibility == 'public'
+      );
+
+      allow create: if isValidId(patientId)
+        && isClinicalStaff()
+        && request.resource.data.ownerId == request.auth.uid;
+
+      allow update: if isValidId(patientId)
+        && isClinicalStaff()
+        && request.resource.data.ownerId == resource.data.ownerId
+        && (
+          isAdmin()
+          || resource.data.ownerId == request.auth.uid
+          || (resource.data.memberIds is list && request.auth.uid in resource.data.memberIds)
+        );
+
+      allow delete: if isValidId(patientId)
+        && isClinicalStaff()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /observations/{obsId} {
+      allow read: if isValidId(obsId) && isClinicalStaff() && (
+        isAdmin()
+        || resource.data.ownerId == request.auth.uid
+        || (resource.data.memberIds is list && request.auth.uid in resource.data.memberIds)
+        || resource.data.visibility == 'public'
+      );
+
+      allow create: if isValidId(obsId)
+        && isClinicalStaff()
+        && request.resource.data.ownerId == request.auth.uid;
+
+      allow update: if isValidId(obsId)
+        && isClinicalStaff()
+        && request.resource.data.ownerId == resource.data.ownerId
+        && (
+          isAdmin()
+          || resource.data.ownerId == request.auth.uid
+          || (resource.data.memberIds is list && request.auth.uid in resource.data.memberIds)
+        );
+
+      allow delete: if isValidId(obsId)
+        && isClinicalStaff()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    // ===============================================================
+    // File d'interprétation différée et anonymisée
+    // ===============================================================
+
+    match /interpretation_tasks/{taskId} {
+      allow read: if isValidId(taskId) && (
+        isInterpreter()
+        || isAdmin()
+        || (isClinicalStaff() && resource.data.createdBy == request.auth.uid)
+      );
+
+      allow create: if isValidId(taskId)
+        && isClinicalStaff()
+        && isValidInterpretationTaskCreate();
+
+      allow update: if isValidId(taskId) && (
+        ((isInterpreter() || isAdmin()) && isValidInterpreterTaskUpdate())
+        || (
+          isClinicalStaff()
+          && resource.data.createdBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['audioDataUrl'])
+          && request.resource.data.audioDataUrl == ''
+        )
+      );
+
+      allow delete: if isValidId(taskId) && (
+        isAdmin()
+        || (isClinicalStaff() && resource.data.createdBy == request.auth.uid)
+      );
+    }
+
+    // ===============================================================
+    // Groupes cliniques, Modèles & Messagerie (Praticiens / Admin approuvés)
+    // ===============================================================
+
+    match /groups/{groupId} {
+      allow read: if isValidId(groupId) && isClinicalStaff() && (
+        isAdmin()
+        || resource.data.ownerId == request.auth.uid
+        || (resource.data.members is list && request.auth.uid in resource.data.members)
+        || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids)
+      );
+      allow create: if isValidId(groupId) && isClinicalStaff() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if isValidId(groupId) && isClinicalStaff() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(groupId) && isClinicalStaff() && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /user_templates/{tplId} {
+      allow read: if isValidId(tplId) && isClinicalStaff() && (
+        isAdmin()
+        || resource.data.ownerUid == request.auth.uid
+        || resource.data.visibility == 'public'
+        || (resource.data.memberIds is list && request.auth.uid in resource.data.memberIds)
+      );
+      allow create: if isValidId(tplId) && isClinicalStaff() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isValidId(tplId) && isClinicalStaff()
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isValidId(tplId) && isClinicalStaff() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    match /conversations/{convId} {
+      allow read: if isValidId(convId) && isClinicalStaff()
+        && (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids);
+      allow create: if isValidId(convId) && isClinicalStaff()
+        && (request.resource.data.memberUids is list && request.auth.uid in request.resource.data.memberUids);
+      allow update: if isValidId(convId) && isClinicalStaff()
+        && (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids);
+      allow delete: if isValidId(convId) && isClinicalStaff()
+        && ((resource.data.adminUids is list && request.auth.uid in resource.data.adminUids) || isAdmin());
+
+      match /messages/{msgId} {
+        allow read: if isValidId(msgId) && isClinicalStaff()
+          && (request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.memberUids);
+        allow create: if isValidId(msgId) && isClinicalStaff()
+          && (request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.memberUids)
+          && request.resource.data.senderUid == request.auth.uid;
+        allow update: if isValidId(msgId) && isClinicalStaff()
+          && (request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.memberUids)
+          && (resource.data.senderUid == request.auth.uid
+              || request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.adminUids);
+        allow delete: if isValidId(msgId) && isClinicalStaff()
+          && (resource.data.senderUid == request.auth.uid
+              || request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.adminUids
+              || isAdmin());
+      }
+    }
+
+    // Refus explicite par défaut
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -50,6 +50,14 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.get(['/interprete', '/interprete.html'], (_req, res) => {
+      const interpreteFile = path.join(distDir, 'interprete.html');
+      if (fs.existsSync(interpreteFile)) {
+        res.sendFile(interpreteFile);
+      } else {
+        res.status(404).send('Build dist/interprete.html introuvable.');
+      }
+    });
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {

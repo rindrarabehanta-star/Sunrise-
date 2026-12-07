@@ -1,0 +1,169 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Compte utilisateur MedObs avec rôle RBAC et statut d'approbation administrateur",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "backupEmail": { "type": "string" },
+        "matricule": { "type": "string" },
+        "pseudo": { "type": "string" },
+        "displayName": { "type": "string" },
+        "nom": { "type": "string" },
+        "role": { "type": "string", "enum": ["praticien", "interprete", "admin"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string" },
+        "isOnline": { "type": "boolean" },
+        "lastSeenMs": { "type": "number" },
+        "activeDeviceId": { "type": "string" },
+        "lastDevicePingAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "role", "status", "createdAt"]
+    },
+    "PatientMedObs": {
+      "title": "PatientMedObs",
+      "description": "Dossier patient hospitalier et observation médicale structurée (praticiens et admin approuvés uniquement)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberIds": { "type": "array", "items": { "type": "string" } },
+        "visibility": { "type": "string", "enum": ["private", "group", "public"] },
+        "nom": { "type": "string" },
+        "prenom": { "type": "string" },
+        "age": { "type": "string" },
+        "sexe": { "type": "string" },
+        "motif": { "type": "string" },
+        "hdm": { "type": "string" },
+        "observationMedicale": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "ownerId", "updatedAt"]
+    },
+    "ObservationClinical": {
+      "title": "ObservationClinical",
+      "description": "Observations cliniques détaillées réservées aux praticiens et administrateurs approuvés",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "memberIds": { "type": "array", "items": { "type": "string" } },
+        "visibility": { "type": "string", "enum": ["private", "group", "public"] },
+        "contenu": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["ownerId", "updatedAt"]
+    },
+    "InterpretationTask": {
+      "title": "InterpretationTask",
+      "description": "Ticket audio anonymisé envoyé en différé vers l'espace cloisonné de l'interprète",
+      "type": "object",
+      "properties": {
+        "audioDataUrl": { "type": "string" },
+        "audioUrl": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "durationSec": { "type": "number" },
+        "questionContext": { "type": "string" },
+        "rawTranscript": { "type": "string" },
+        "translation": { "type": "string" },
+        "nuanceNotes": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "completedBy": { "type": "string" },
+        "completedAt": { "type": "string" }
+      },
+      "required": ["questionContext", "status", "createdBy", "createdAt"]
+    },
+    "ClinicalGroup": {
+      "title": "ClinicalGroup",
+      "description": "Équipe ou service hospitalier pour le partage de dossiers et modèles",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "members": { "type": "array", "items": { "type": "string" } },
+        "memberUids": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "name", "ownerId"]
+    },
+    "UserTemplate": {
+      "title": "UserTemplate",
+      "description": "Modèle d'observation clinique personnel ou partagé",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "content": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["private", "group", "public"] },
+        "memberIds": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "ownerUid", "name", "content", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Fil de messagerie clinique entre praticiens approuvés",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["dm", "group"] },
+        "name": { "type": "string" },
+        "memberUids": { "type": "array", "items": { "type": "string" } },
+        "adminUids": { "type": "array", "items": { "type": "string" } },
+        "lastMessageText": { "type": "string" },
+        "lastMessageAtMs": { "type": "number" }
+      },
+      "required": ["id", "type", "memberUids"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": "UserAccount",
+      "description": "Comptes praticiens, interprètes et administrateurs avec validation d'accès"
+    },
+    "/users/{uid}/friends/{friendUid}": {
+      "schema": "UserAccount",
+      "description": "Liste de contacts cliniques du praticien"
+    },
+    "/users/{uid}/deleted_messages/{entryId}": {
+      "schema": "Conversation",
+      "description": "Corbeille de messages cliniques de l'utilisateur"
+    },
+    "/users/{uid}/settings/{stageDocId}": {
+      "schema": "UserTemplate",
+      "description": "Préférences de mise en page d'observation par stage"
+    },
+    "/patients_medobs/{patientId}": {
+      "schema": "PatientMedObs",
+      "description": "Dossiers patients MedObs (praticiens/admin approuvés uniquement)"
+    },
+    "/observations/{obsId}": {
+      "schema": "ObservationClinical",
+      "description": "Observations cliniques (praticiens/admin approuvés uniquement)"
+    },
+    "/interpretation_tasks/{taskId}": {
+      "schema": "InterpretationTask",
+      "description": "File d'attente anonymisée des extraits audio pour interprète différé"
+    },
+    "/groups/{groupId}": {
+      "schema": "ClinicalGroup",
+      "description": "Équipes cliniques de partage"
+    },
+    "/user_templates/{tplId}": {
+      "schema": "UserTemplate",
+      "description": "Modèles d'observation réutilisables"
+    },
+    "/conversations/{convId}": {
+      "schema": "Conversation",
+      "description": "Messagerie sécurisée entre praticiens approuvés"
+    }
+  }
+}

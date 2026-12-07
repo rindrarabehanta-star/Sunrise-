@@ -8,12 +8,19 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  bindAdminSession,
+  initAdminModule,
+  renderAdminView,
+} from './admin';
+import {
   db,
   formatPseudoMatriculeLabel,
   getAccountProfile,
   getActiveUserId,
   getCurrentAuthorLabel,
   initFirebaseAuth,
+  isCurrentUserApprovedAdmin,
+  isCurrentUserApprovedClinical,
   isOfflineMode,
   saveStageProfileToLocalAndCloud,
   syncUserProfile,
@@ -51,6 +58,7 @@ import {
   toggleToxDetails,
 } from './observation';
 import {
+  bindBilingualInterpreterTasksSession,
   exportSerializableInterrogatoireData,
   hydrateInterrogatoireFromPatient,
   initBilingualInterrogatoireModule,
@@ -935,7 +943,16 @@ export function toggleHeaderToolsMenu(forceOpen?: boolean): void {
 }
 
 export function switchView(
-  view: 'stages' | 'calculators' | 'bilingual-od' | 'rooms' | 'list' | 'form' | 'friends' | 'settings'
+  view:
+    | 'stages'
+    | 'calculators'
+    | 'bilingual-od'
+    | 'rooms'
+    | 'list'
+    | 'form'
+    | 'friends'
+    | 'settings'
+    | 'admin'
 ): void {
   toggleHeaderToolsMenu(false);
   setHidden('view-stages', view !== 'stages');
@@ -946,6 +963,7 @@ export function switchView(
   setHidden('view-form', view !== 'form');
   setHidden('view-friends', view !== 'friends');
   setHidden('view-settings', view !== 'settings');
+  setHidden('view-admin', view !== 'admin');
 
   const navBtns: Record<'stages' | 'rooms' | 'list' | 'new' | 'friends' | 'settings', string> = {
     stages: 'nav-btn-stages',
@@ -974,7 +992,7 @@ export function switchView(
   const toolsBtn = $('header-tools-btn');
   if (toolsBtn) {
     toolsBtn.className =
-      view === 'calculators' || view === 'bilingual-od'
+      view === 'calculators' || view === 'bilingual-od' || view === 'admin'
         ? 'w-10 h-10 rounded-xl bg-white text-medical-800 border border-white flex items-center justify-center font-bold transition touch-btn shadow-xs'
         : 'w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center font-bold transition touch-btn';
   }
@@ -1016,6 +1034,17 @@ export function switchView(
     renderSettingsView();
     renderSettingsStageSection();
   }
+  if (view === 'admin') {
+    renderAdminView();
+  }
+}
+
+export function openAdminView(): void {
+  if (!isCurrentUserApprovedAdmin()) {
+    showToast('Accès réservé à l’administrateur MedObs.');
+    return;
+  }
+  switchView('admin');
 }
 
 export function returnFromCalculatorsView(): void {
@@ -2652,6 +2681,9 @@ export function initMedObsApp(): void {
     onSaveRequested: () => {
       void saveCurrentPatient(false);
     },
+    getDb: () => db,
+    getActiveUid: getActiveUserId,
+    isOffline: isOfflineMode,
   });
 
   initCalculatorsModule({
@@ -2737,6 +2769,7 @@ export function initMedObsApp(): void {
   initMessenger({
     db,
     getUser: () => {
+      if (!isCurrentUserApprovedClinical()) return null;
       const profile = getAccountProfile();
       const uid = getActiveUserId();
       if (isOfflineMode() || uid === 'local_user') {
@@ -2784,7 +2817,7 @@ export function initMedObsApp(): void {
   initFriendsModule({
     db,
     getActiveUid: getActiveUserId,
-    isOffline: isOfflineMode,
+    isOffline: () => isOfflineMode() || !isCurrentUserApprovedClinical(),
     onOpenFriendsView: () => switchView('friends'),
     onDirectoryUpdated: () => {
       renderStagesView();
@@ -2797,12 +2830,19 @@ export function initMedObsApp(): void {
     db,
     getActiveUid: getActiveUserId,
     getUserLabel: getCurrentAuthorLabel,
-    isOffline: isOfflineMode,
+    isOffline: () => isOfflineMode() || !isCurrentUserApprovedClinical(),
     getActiveStageId,
     getActiveStageName: getActiveStageFullName,
     onPersonalizedStagesChanged: () => {
       renderStagesView();
     },
+  });
+
+  initAdminModule({
+    db,
+    getCurrentUid: getActiveUserId,
+    isCurrentAdmin: isCurrentUserApprovedAdmin,
+    isOffline: isOfflineMode,
   });
 
   initFirebaseAuth({
@@ -2822,10 +2862,21 @@ export function initMedObsApp(): void {
       refreshMessengerDirectoryUI();
       renderUserTemplatesUI();
     },
+    onAccessGateChanged: () => {
+      bindAdminSession();
+    },
     onAuthReady: (user) => {
+      if (!isCurrentUserApprovedClinical()) {
+        bindMessengerUserSession();
+        bindFriendsSession();
+        bindAdminSession();
+        return;
+      }
       bindStagesUserSession();
       bindMessengerUserSession();
       bindFriendsSession();
+      bindBilingualInterpreterTasksSession();
+      bindAdminSession();
       void syncUserTemplatesFromCloud();
       void syncObservationSettingsFromCloud();
       if (user) {
@@ -2844,8 +2895,10 @@ export function initMedObsApp(): void {
     }),
   });
 
-  void syncUserTemplatesFromCloud();
-  void syncObservationSettingsFromCloud();
+  if (isCurrentUserApprovedClinical()) {
+    void syncUserTemplatesFromCloud();
+    void syncObservationSettingsFromCloud();
+  }
   refreshSharedGroupSelect();
   renderAll();
 }

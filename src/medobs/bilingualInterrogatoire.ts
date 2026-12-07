@@ -1,4 +1,16 @@
 import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  type Firestore,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
   buildObservationFromFormOrPatient,
   callSelectedAIProvider,
   getSelectedAIProviderInfo,
@@ -7,6 +19,7 @@ import {
 import odProtocolsJson from './od_protocols.json';
 import type {
   AntecedentCategorie,
+  InterpretationTask,
   InterrogatoireBilingueData,
   NoteHorsCadreItem,
   OdProtocol,
@@ -88,6 +101,9 @@ interface EphemeralVoiceCapture {
   createdAtLabel: string;
   status: 'transcribing' | 'ready' | 'error';
   errorMsg?: string;
+  retryInfo?: string;
+  interpreterTaskId?: string;
+  interpreterStatus?: 'sending' | 'pending' | 'in_progress' | 'completed';
 }
 
 interface VoiceBufferState {
@@ -106,6 +122,12 @@ interface VoiceBufferState {
   directDictationActive: boolean;
 }
 
+interface BilingualCloudBridge {
+  getDb: () => Firestore | null;
+  getActiveUid: () => string;
+  isOffline: () => boolean;
+}
+
 interface BilingualModuleRuntimeState {
   data: InterrogatoireBilingueData;
   activeTab: 'texte' | 'vocale';
@@ -120,6 +142,8 @@ interface BilingualModuleRuntimeState {
   manualAtcdDraftCat: AntecedentCategorie;
   manualAtcdDraftText: string;
   questionKeywordDraft: string;
+  activePatientId: string | null;
+  interpreterTasks: InterpretationTask[];
   onPatientSavedCallback?: (() => void) | null;
 }
 
@@ -156,8 +180,164 @@ const runtime: BilingualModuleRuntimeState = {
   manualAtcdDraftCat: 'medicaux',
   manualAtcdDraftText: '',
   questionKeywordDraft: '',
+  activePatientId: null,
+  interpreterTasks: [],
   onPatientSavedCallback: null,
 };
+
+let cloudBridge: BilingualCloudBridge = {
+  getDb: () => null,
+  getActiveUid: () => 'local_user',
+  isOffline: () => true,
+};
+let unsubscribeInterpreterTasks: Unsubscribe | null = null;
+
+const VOICE_IDB_NAME = 'medobs_ephemeral_audio_db';
+const VOICE_IDB_STORE = 'captures';
+const MAX_INTERPRETER_AUDIO_DATA_URL_CHARS = 750_000;
+
+interface StoredVoiceCaptureRecord {
+  id: string;
+  blob: Blob;
+  mimeType: string;
+  durationSec: number;
+  questionId?: string;
+  rawTranscript: string;
+  frenchTranslation: string;
+  clinicalSummaryFr: string;
+  browserTranscript?: string;
+  usedBrowserFallback?: boolean;
+  createdAtLabel: string;
+  status: 'transcribing' | 'ready' | 'error';
+  errorMsg?: string;
+  interpreterTaskId?: string;
+  interpreterStatus?: 'sending' | 'pending' | 'in_progress' | 'completed';
+  savedAtMs: number;
+}
+
+function openVoiceIndexedDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(VOICE_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(VOICE_IDB_STORE)) {
+          db.createObjectStore(VOICE_IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveCaptureToIndexedDB(cap: EphemeralVoiceCapture): Promise<void> {
+  const idb = await openVoiceIndexedDB();
+  if (!idb) return;
+  try {
+    const tx = idb.transaction(VOICE_IDB_STORE, 'readwrite');
+    const store = tx.objectStore(VOICE_IDB_STORE);
+    const rec: StoredVoiceCaptureRecord = {
+      id: cap.id,
+      blob: cap.blob,
+      mimeType: cap.mimeType,
+      durationSec: cap.durationSec,
+      questionId: cap.questionId,
+      rawTranscript: cap.rawTranscript,
+      frenchTranslation: cap.frenchTranslation,
+      clinicalSummaryFr: cap.clinicalSummaryFr,
+      browserTranscript: cap.browserTranscript,
+      usedBrowserFallback: cap.usedBrowserFallback,
+      createdAtLabel: cap.createdAtLabel,
+      status: cap.status === 'transcribing' ? 'error' : cap.status,
+      errorMsg:
+        cap.status === 'transcribing'
+          ? 'Traitement interrompu lors du rechargement. Cliquez sur Réessayer IA.'
+          : cap.errorMsg,
+      interpreterTaskId: cap.interpreterTaskId,
+      interpreterStatus: cap.interpreterStatus,
+      savedAtMs: Date.now(),
+    };
+    store.put(rec);
+  } catch {
+    // Non-blocking fallback to RAM buffer
+  } finally {
+    setTimeout(() => idb.close(), 150);
+  }
+}
+
+async function deleteCaptureFromIndexedDB(id: string): Promise<void> {
+  const idb = await openVoiceIndexedDB();
+  if (!idb) return;
+  try {
+    const tx = idb.transaction(VOICE_IDB_STORE, 'readwrite');
+    tx.objectStore(VOICE_IDB_STORE).delete(id);
+  } catch {
+    // ignore
+  } finally {
+    setTimeout(() => idb.close(), 150);
+  }
+}
+
+async function clearAllCapturesFromIndexedDB(): Promise<void> {
+  const idb = await openVoiceIndexedDB();
+  if (!idb) return;
+  try {
+    const tx = idb.transaction(VOICE_IDB_STORE, 'readwrite');
+    tx.objectStore(VOICE_IDB_STORE).clear();
+  } catch {
+    // ignore
+  } finally {
+    setTimeout(() => idb.close(), 150);
+  }
+}
+
+async function restoreCapturesFromIndexedDB(): Promise<void> {
+  if (voiceBuffer.captures.length > 0) return;
+  const idb = await openVoiceIndexedDB();
+  if (!idb) return;
+  try {
+    const records = await new Promise<StoredVoiceCaptureRecord[]>((resolve) => {
+      const tx = idb.transaction(VOICE_IDB_STORE, 'readonly');
+      const req = tx.objectStore(VOICE_IDB_STORE).getAll();
+      req.onsuccess = () =>
+        resolve(Array.isArray(req.result) ? (req.result as StoredVoiceCaptureRecord[]) : []);
+      req.onerror = () => resolve([]);
+    });
+    if (!records.length) return;
+    records.sort((a, b) => (b.savedAtMs || 0) - (a.savedAtMs || 0));
+    voiceBuffer.captures = records
+      .filter((r) => r?.blob instanceof Blob && r.blob.size > 0)
+      .map((r) => ({
+        id: r.id,
+        blob: r.blob,
+        url: URL.createObjectURL(r.blob),
+        mimeType: r.mimeType || 'audio/webm',
+        durationSec: r.durationSec || 1,
+        questionId: r.questionId,
+        rawTranscript: r.rawTranscript || '',
+        frenchTranslation: r.frenchTranslation || '',
+        clinicalSummaryFr: r.clinicalSummaryFr || '',
+        browserTranscript: r.browserTranscript,
+        usedBrowserFallback: r.usedBrowserFallback,
+        createdAtLabel: r.createdAtLabel || '',
+        status: r.status || 'ready',
+        errorMsg: r.errorMsg,
+        interpreterTaskId: r.interpreterTaskId,
+        interpreterStatus: r.interpreterStatus,
+      }));
+    if (voiceBuffer.captures.length > 0) {
+      renderBilingualInterrogatoire();
+    }
+  } catch {
+    // ignore
+  } finally {
+    setTimeout(() => idb.close(), 150);
+  }
+}
 
 const voiceBuffer: VoiceBufferState = {
   micEnabled: false,
@@ -315,6 +495,7 @@ export function purgeAllVoiceDataNow(silent = false): void {
   voiceBuffer.captures = [];
   voiceBuffer.lastError = '';
   voiceBuffer.micEnabled = false;
+  void clearAllCapturesFromIndexedDB();
   renderBilingualInterrogatoire();
   if (!silent) {
     showToast('Toutes les saisies vocales temporaires ont été définitivement effacées');
@@ -323,6 +504,11 @@ export function purgeAllVoiceDataNow(silent = false): void {
 
 export function cleanupVoiceOnSessionExit(): void {
   purgeAllVoiceDataNow(true);
+  if (unsubscribeInterpreterTasks) {
+    unsubscribeInterpreterTasks();
+    unsubscribeInterpreterTasks = null;
+  }
+  runtime.interpreterTasks = [];
   closeVoicePurgeModalDirect();
 }
 
@@ -355,7 +541,7 @@ export function maybePromptMandatoryVoicePurge(reasonText?: string): Promise<voi
   if (msgEl) {
     msgEl.textContent =
       reasonText ||
-      `L'observation écrite a bien été enregistrée. ${voiceBuffer.captures.length} enregistrement(s)/transcription(s) vocale(s) temporaire(s) restent en mémoire vive et doivent être purgés maintenant.`;
+      `L'observation écrite a bien été enregistrée. ${voiceBuffer.captures.length} enregistrement(s)/transcription(s) vocale(s) temporaire(s) restent en mémoire et doivent être purgés maintenant.`;
   }
   modal.classList.remove('hidden');
   return new Promise<void>((resolve) => {
@@ -364,8 +550,11 @@ export function maybePromptMandatoryVoicePurge(reasonText?: string): Promise<voi
 }
 
 export function hydrateInterrogatoireFromPatient(patient: PatientRecord | null | undefined): void {
-  // Always clear ephemeral audio when switching patient files
-  purgeAllVoiceDataNow(true);
+  const nextId = patient?.id || null;
+  if (runtime.activePatientId && nextId && runtime.activePatientId !== nextId) {
+    purgeAllVoiceDataNow(true);
+  }
+  runtime.activePatientId = nextId;
   const saved = patient?.clinicalDetails?.bilingualInterrogatoire;
   const fresh = createEmptyInterrogatoireData();
   if (saved) {
@@ -754,6 +943,7 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         status: 'transcribing',
       };
       voiceBuffer.captures.unshift(capture);
+      void saveCaptureToIndexedDB(capture);
       renderBilingualInterrogatoire();
       void transcribeCaptureViaServer(capture);
     };
@@ -822,6 +1012,41 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function sleepClient(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  onRetryAttempt?: (attempt: number, maxAttempts: number) => void,
+  maxAttempts = 3
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const resp = await fetch(url, init);
+      const isRetryableStatus =
+        resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+      if (isRetryableStatus && attempt < maxAttempts) {
+        onRetryAttempt?.(attempt + 1, maxAttempts);
+        await sleepClient(700 * Math.pow(2, attempt - 1));
+        continue;
+      }
+      return resp;
+    } catch (err: unknown) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        onRetryAttempt?.(attempt + 1, maxAttempts);
+        await sleepClient(700 * Math.pow(2, attempt - 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Requête réseau échouée');
+}
+
 async function transcribeCaptureViaGroq(
   capture: EphemeralVoiceCapture,
   apiKey: string
@@ -835,7 +1060,7 @@ async function transcribeCaptureViaGroq(
   fd.append('file', capture.blob, `audio.${ext}`);
   fd.append('model', 'whisper-large-v3-turbo');
 
-  const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+  const resp = await fetchWithTransientRetry('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
     body: fd,
@@ -869,6 +1094,7 @@ async function transcribeCaptureViaGroq(
 async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
   capture.status = 'transcribing';
   capture.errorMsg = undefined;
+  capture.retryInfo = undefined;
   renderBilingualInterrogatoire();
 
   try {
@@ -881,6 +1107,8 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       capture.usedBrowserFallback = false;
       capture.status = 'ready';
       capture.errorMsg = undefined;
+      capture.retryInfo = undefined;
+      void saveCaptureToIndexedDB(capture);
       renderBilingualInterrogatoire();
       return;
     }
@@ -891,18 +1119,25 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       ? proto?.questions.find((item) => item.id === capture.questionId)
       : null;
 
-    const response = await fetch('/api/gemini/transcribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        audioBase64,
-        mimeType: capture.mimeType.split(';')[0] || 'audio/webm',
-        motif: runtime.data.motifEntree || proto?.motif || '',
-        questionMg: q?.texte_mg || '',
-        questionFr: q?.texte_fr || '',
-        model: getSelectedGeminiModel(),
-      }),
-    });
+    const response = await fetchWithTransientRetry(
+      '/api/gemini/transcribe',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64,
+          mimeType: capture.mimeType.split(';')[0] || 'audio/webm',
+          motif: runtime.data.motifEntree || proto?.motif || '',
+          questionMg: q?.texte_mg || '',
+          questionFr: q?.texte_fr || '',
+          model: getSelectedGeminiModel(),
+        }),
+      },
+      (attempt, total) => {
+        capture.retryInfo = `Nouvelle tentative IA (${attempt}/${total})...`;
+        renderBilingualInterrogatoire();
+      }
+    );
 
     const data = await parseApiJsonResponse<{
       rawTranscript?: string;
@@ -910,15 +1145,23 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       clinicalSummaryFr?: string;
     }>(response, 'transcription');
 
-    capture.rawTranscript = normalizeText(data.rawTranscript);
-    capture.frenchTranslation = normalizeText(data.frenchTranslation) || capture.rawTranscript;
-    capture.clinicalSummaryFr =
-      normalizeText(data.clinicalSummaryFr) || capture.frenchTranslation;
+    const rawText = normalizeText(data.rawTranscript);
+    const frText = normalizeText(data.frenchTranslation) || rawText;
+    const summaryText = normalizeText(data.clinicalSummaryFr) || frText;
+    if (!rawText && !frText) {
+      throw new Error('Réponse JSON vide reçue du serveur de transcription.');
+    }
+
+    capture.rawTranscript = rawText;
+    capture.frenchTranslation = frText;
+    capture.clinicalSummaryFr = summaryText;
     capture.usedBrowserFallback = false;
     capture.status = 'ready';
     capture.errorMsg = undefined;
+    capture.retryInfo = undefined;
   } catch (err: unknown) {
     capture.status = 'error';
+    capture.retryInfo = undefined;
     capture.errorMsg =
       err instanceof Error
         ? err.message
@@ -935,7 +1178,166 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       capture.usedBrowserFallback = true;
     }
   }
+  void saveCaptureToIndexedDB(capture);
   renderBilingualInterrogatoire();
+}
+
+async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void> {
+  const cap = voiceBuffer.captures.find((c) => c.id === captureId);
+  if (!cap) return;
+
+  const db = cloudBridge.getDb();
+  const uid = cloudBridge.getActiveUid();
+  if (!db || cloudBridge.isOffline() || !uid || uid === 'local_user') {
+    showToast('Connectez-vous au cloud Firebase pour envoyer un extrait à l’interprète.');
+    return;
+  }
+  if (cap.interpreterTaskId && cap.interpreterStatus) {
+    showToast('Cet extrait est déjà dans la file d’attente de l’interprète.');
+    return;
+  }
+
+  cap.interpreterStatus = 'sending';
+  renderBilingualInterrogatoire();
+
+  try {
+    const cleanMime = cap.mimeType.split(';')[0] || 'audio/webm';
+    const base64 = await blobToBase64(cap.blob);
+    const audioDataUrl = `data:${cleanMime};base64,${base64}`;
+    if (audioDataUrl.length > MAX_INTERPRETER_AUDIO_DATA_URL_CHARS) {
+      cap.interpreterStatus = undefined;
+      renderBilingualInterrogatoire();
+      showToast('Extrait trop volumineux (> 550 Ko). Gardez des segments courts de 20 s max.');
+      return;
+    }
+
+    const proto = getActiveProtocol();
+    const q = cap.questionId
+      ? proto?.questions.find((item) => item.id === cap.questionId)
+      : null;
+
+    // Strict anonymization: ONLY motif / clinical question context, NEVER patient name or PII
+    const contextParts = [
+      proto?.motif ? `Orientation : ${proto.motif}` : '',
+      q?.axe_clinique ? `Axe : ${q.axe_clinique}` : '',
+      q?.texte_fr ? `Question posée : ${q.texte_fr}` : '',
+      !q && runtime.data.motifEntree.trim()
+        ? `Contexte clinique (sans identité) : ${runtime.data.motifEntree.trim().slice(0, 120)}`
+        : '',
+    ].filter(Boolean);
+    const questionContext =
+      contextParts.join(' · ') || 'Extrait vocal clinique anonymisé (interrogatoire MG ↔ FR)';
+
+    const taskId = `interp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const payload: Omit<InterpretationTask, 'id'> = {
+      audioDataUrl,
+      audioUrl: '',
+      mimeType: cleanMime,
+      durationSec: cap.durationSec,
+      questionContext,
+      rawTranscript: cap.rawTranscript.trim(),
+      translation: '',
+      nuanceNotes: '',
+      status: 'pending',
+      createdBy: uid,
+      createdAt: new Date().toISOString(),
+      completedBy: '',
+      completedAt: '',
+    };
+
+    await setDoc(doc(db, 'interpretation_tasks', taskId), payload);
+    cap.interpreterTaskId = taskId;
+    cap.interpreterStatus = 'pending';
+    void saveCaptureToIndexedDB(cap);
+    showToast('Extrait anonymisé envoyé dans la file différée de l’interprète');
+  } catch (err: unknown) {
+    cap.interpreterStatus = undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Envoi à l’interprète impossible : ${msg}`);
+  }
+  renderBilingualInterrogatoire();
+}
+
+export function bindBilingualInterpreterTasksSession(): void {
+  if (unsubscribeInterpreterTasks) {
+    unsubscribeInterpreterTasks();
+    unsubscribeInterpreterTasks = null;
+  }
+  const db = cloudBridge.getDb();
+  const uid = cloudBridge.getActiveUid();
+  if (!db || cloudBridge.isOffline() || !uid || uid === 'local_user') {
+    runtime.interpreterTasks = [];
+    return;
+  }
+
+  const qTasks = query(
+    collection(db, 'interpretation_tasks'),
+    where('createdBy', '==', uid),
+    limit(25)
+  );
+  unsubscribeInterpreterTasks = onSnapshot(
+    qTasks,
+    (snap) => {
+      const tasks: InterpretationTask[] = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<InterpretationTask, 'id'>),
+        }))
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      runtime.interpreterTasks = tasks;
+      // Sync local capture statuses
+      voiceBuffer.captures.forEach((cap) => {
+        if (!cap.interpreterTaskId) return;
+        const found = tasks.find((t) => t.id === cap.interpreterTaskId);
+        if (found) {
+          cap.interpreterStatus = found.status;
+          if (found.status === 'completed') {
+            if (found.rawTranscript && !cap.rawTranscript.trim()) {
+              cap.rawTranscript = found.rawTranscript;
+            }
+            if (found.translation && !cap.clinicalSummaryFr.trim()) {
+              cap.frenchTranslation = found.translation;
+              cap.clinicalSummaryFr = found.translation;
+              cap.status = 'ready';
+              cap.errorMsg = undefined;
+            }
+          }
+        }
+      });
+      renderBilingualInterrogatoire();
+    },
+    () => {
+      // Non-blocking if pending approval
+    }
+  );
+}
+
+async function importCompletedInterpreterTask(taskId: string): Promise<void> {
+  const task = runtime.interpreterTasks.find((t) => t.id === taskId);
+  if (!task) return;
+  const textToImport = [
+    task.translation?.trim(),
+    task.nuanceNotes?.trim() ? `[Nuance interprète : ${task.nuanceNotes.trim()}]` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (!textToImport && !task.rawTranscript?.trim()) {
+    showToast('Aucune traduction disponible pour ce ticket.');
+    return;
+  }
+  appendToBrouillon(textToImport || task.rawTranscript);
+  const db = cloudBridge.getDb();
+  if (db && !cloudBridge.isOffline() && task.audioDataUrl) {
+    try {
+      await updateDoc(doc(db, 'interpretation_tasks', task.id), {
+        audioDataUrl: '',
+      });
+    } catch {
+      // Non-blocking cleanup
+    }
+  }
+  renderBilingualInterrogatoire();
+  showToast('Traduction de l’interprète ajoutée au brouillon libre');
 }
 
 function acceptVoiceCaptureToDraft(captureId: string): void {
@@ -975,6 +1377,7 @@ function removeSingleVoiceCapture(captureId: string): void {
     // ignore
   }
   voiceBuffer.captures.splice(idx, 1);
+  void deleteCaptureFromIndexedDB(captureId);
   renderBilingualInterrogatoire();
 }
 
@@ -1089,7 +1492,7 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
 
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
-      const response = await fetch('/api/gemini/od-triage', {
+      const response = await fetchWithTransientRetry('/api/gemini/od-triage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1324,7 +1727,7 @@ async function structureAndInject(useAI: boolean): Promise<void> {
 
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
-      const response = await fetch('/api/gemini/od-inject', {
+      const response = await fetchWithTransientRetry('/api/gemini/od-inject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1378,17 +1781,31 @@ ZÉRO INVENTION : laisse "" si une rubrique n'a pas de donnée fournie.`,
 
 export function initBilingualInterrogatoireModule(opts?: {
   onSaveRequested?: () => void;
+  getDb?: () => Firestore | null;
+  getActiveUid?: () => string;
+  isOffline?: () => boolean;
 }): void {
   if (opts?.onSaveRequested) {
     runtime.onPatientSavedCallback = opts.onSaveRequested;
   }
+  if (opts?.getDb || opts?.getActiveUid || opts?.isOffline) {
+    cloudBridge = {
+      getDb: opts.getDb || cloudBridge.getDb,
+      getActiveUid: opts.getActiveUid || cloudBridge.getActiveUid,
+      isOffline: opts.isOffline || cloudBridge.isOffline,
+    };
+  }
   if (!lifecycleBound) {
     lifecycleBound = true;
-    const autoClean = () => {
-      cleanupVoiceOnSessionExit();
+    const stopOnlyOnUnload = () => {
+      // Stop microphone streams without destroying IndexedDB safety backup on accidental reload
+      stopMediaStreamTracks();
+      voiceBuffer.captures.forEach((cap) => {
+        void saveCaptureToIndexedDB(cap);
+      });
     };
-    window.addEventListener('beforeunload', autoClean);
-    window.addEventListener('pagehide', autoClean);
+    window.addEventListener('beforeunload', stopOnlyOnUnload);
+    window.addEventListener('pagehide', stopOnlyOnUnload);
 
     const quickDraft = $input('obs-quick-bilingual-draft');
     if (quickDraft) {
@@ -1403,6 +1820,7 @@ export function initBilingualInterrogatoireModule(opts?: {
       });
     }
   }
+  void restoreCapturesFromIndexedDB();
   syncQuickDraftField();
   renderBilingualInterrogatoire();
 }
@@ -2032,9 +2450,9 @@ export function renderBilingualInterrogatoire(): void {
       }
 
       <div class="space-y-2">
-        <div class="font-bold text-slate-700 flex items-center justify-between">
-          <span>Transcriptions &amp; traductions temporaires en mémoire vive (${captureCount})</span>
-          <span class="text-[10px] text-slate-500">Aucun audio envoyé dans Firebase</span>
+        <div class="font-bold text-slate-700 flex items-center justify-between flex-wrap gap-1">
+          <span>Captures vocales sécurisées localement (${captureCount})</span>
+          <span class="text-[10px] text-slate-500">Sauvegarde navigateur IndexedDB · Envoi manuel anonymisé uniquement</span>
         </div>
 
         ${
@@ -2050,7 +2468,7 @@ export function renderBilingualInterrogatoire(): void {
                         Audio ${escapeHtml(cap.createdAtLabel)} · ${cap.durationSec}s
                         ${
                           cap.status === 'transcribing'
-                            ? '<span class="ml-1.5 text-sky-600">Transcription &amp; traduction...</span>'
+                            ? `<span class="ml-1.5 text-sky-600">${escapeHtml(cap.retryInfo || 'Transcription & traduction...')}</span>`
                             : cap.status === 'error'
                             ? '<span class="ml-1.5 text-rose-600">Erreur réseau/IA</span>'
                             : '<span class="ml-1.5 text-emerald-600">Prêt à relire</span>'
@@ -2060,13 +2478,22 @@ export function renderBilingualInterrogatoire(): void {
                             ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px]">Dictée navigateur récupérée</span>'
                             : ''
                         }
+                        ${
+                          cap.interpreterStatus === 'pending'
+                            ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">Interprète : en attente</span>'
+                            : cap.interpreterStatus === 'in_progress'
+                            ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px]">Interprète : en cours</span>'
+                            : cap.interpreterStatus === 'completed'
+                            ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px]">Interprète : terminé</span>'
+                            : ''
+                        }
                       </span>
                       <audio controls src="${escapeHtml(cap.url)}" class="h-7 max-w-[200px]"></audio>
                     </div>
                     ${
                       cap.errorMsg
                         ? `<div class="p-2 rounded-lg bg-rose-50 text-rose-800 text-[11px] flex items-center justify-between gap-2 flex-wrap">
-                            <span>${escapeHtml(cap.errorMsg)} — Éditez librement ci-dessous ou utilisez la dictée directe sans serveur.</span>
+                            <span>${escapeHtml(cap.errorMsg)} — Audio sauvegardé localement ; éditez ci-dessous, réessayez ou confiez à un interprète.</span>
                             <button type="button" data-cap-retry="${escapeHtml(cap.id)}" class="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold text-[11px] shrink-0">
                               <i class="fa-solid fa-rotate-right mr-1"></i> Réessayer IA
                             </button>
@@ -2093,6 +2520,21 @@ export function renderBilingualInterrogatoire(): void {
                       <button type="button" data-cap-local-triage="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px]">
                         Tri local (Sans IA)
                       </button>
+                      <button
+                        type="button"
+                        data-cap-send-interpreter="${escapeHtml(cap.id)}"
+                        ${cap.interpreterStatus ? 'disabled' : ''}
+                        class="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold text-[11px]"
+                        title="Envoie uniquement cet audio et le contexte clinique sans aucune identité patient vers la file différée de l’interprète"
+                      >
+                        <i class="fa-solid fa-user-clock mr-1"></i> ${
+                          cap.interpreterStatus === 'sending'
+                            ? 'Envoi...'
+                            : cap.interpreterStatus
+                            ? 'Envoyé à l’interprète'
+                            : 'Envoyer à l’interprète (différé)'
+                        }
+                      </button>
                       <button type="button" data-cap-drop="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px]">
                         Écarter cet audio
                       </button>
@@ -2102,6 +2544,57 @@ export function renderBilingualInterrogatoire(): void {
                 .join('')
         }
       </div>
+
+      ${
+        runtime.interpreterTasks.length > 0
+          ? `<div class="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <span class="font-bold text-amber-900 flex items-center gap-1.5">
+                  <i class="fa-solid fa-headset"></i> File d&apos;interprétation différée (${runtime.interpreterTasks.length})
+                </span>
+                <span class="text-[10px] text-amber-800">Tickets anonymisés · Sans données nominatives</span>
+              </div>
+              <div class="space-y-1.5">
+                ${runtime.interpreterTasks
+                  .map(
+                    (task) => `<div class="p-2.5 rounded-lg bg-white border border-amber-100 space-y-1">
+                      <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <span class="font-bold text-slate-800 text-[11px]">${escapeHtml(task.questionContext)}</span>
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          task.status === 'completed'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : task.status === 'in_progress'
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }">
+                          ${
+                            task.status === 'completed'
+                              ? 'Traduit par interprète'
+                              : task.status === 'in_progress'
+                              ? 'En cours de traitement'
+                              : 'En attente'
+                          }
+                        </span>
+                      </div>
+                      ${
+                        task.status === 'completed'
+                          ? `<div class="text-[11px] text-slate-700 space-y-1 pt-1">
+                              ${task.rawTranscript ? `<div><strong>Brut :</strong> ${escapeHtml(task.rawTranscript)}</div>` : ''}
+                              <div><strong>Traduction FR :</strong> ${escapeHtml(task.translation)}</div>
+                              ${task.nuanceNotes ? `<div class="text-amber-800"><strong>Nuance :</strong> ${escapeHtml(task.nuanceNotes)}</div>` : ''}
+                              <button type="button" data-interp-import="${escapeHtml(task.id)}" class="mt-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">
+                                <i class="fa-solid fa-file-import mr-1"></i> Importer dans le brouillon &amp; nettoyer audio
+                              </button>
+                            </div>`
+                          : ''
+                      }
+                    </div>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
 
       ${
         runtime.data.brouillonLibre.trim()
@@ -2311,7 +2804,10 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
   container.querySelectorAll<HTMLTextAreaElement>('[data-cap-raw]').forEach((ta) => {
     ta.oninput = () => {
       const cap = voiceBuffer.captures.find((c) => c.id === ta.dataset.capRaw);
-      if (cap) cap.rawTranscript = ta.value;
+      if (cap) {
+        cap.rawTranscript = ta.value;
+        void saveCaptureToIndexedDB(cap);
+      }
     };
   });
 
@@ -2321,6 +2817,7 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       if (cap) {
         cap.frenchTranslation = ta.value;
         cap.clinicalSummaryFr = ta.value;
+        void saveCaptureToIndexedDB(cap);
       }
     };
   });
@@ -2346,6 +2843,22 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       if (!cap) return;
       const text = cap.clinicalSummaryFr || cap.frenchTranslation || cap.rawTranscript;
       runLocalTriageWithoutAI(text);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-send-interpreter]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.capSendInterpreter) {
+        void sendCaptureToDeferredInterpreter(btn.dataset.capSendInterpreter);
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-interp-import]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.interpImport) {
+        void importCompletedInterpreterTask(btn.dataset.interpImport);
+      }
     };
   });
 

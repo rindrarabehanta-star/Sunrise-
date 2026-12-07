@@ -342,12 +342,37 @@ export interface UserTemplate {
   updatedAt: string;
 }
 
+export type UserRole = 'praticien' | 'interprete' | 'admin';
+
+export type AccountStatus = 'pending' | 'approved' | 'rejected';
+
+export type InterpretationTaskStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface InterpretationTask {
+  id: string;
+  audioDataUrl?: string;
+  audioUrl?: string;
+  mimeType: string;
+  durationSec: number;
+  questionContext: string;
+  rawTranscript: string;
+  translation: string;
+  nuanceNotes: string;
+  status: InterpretationTaskStatus;
+  createdBy: string;
+  createdAt: string;
+  completedBy?: string;
+  completedAt?: string;
+}
+
 export interface AccountProfile {
   displayName: string;
   pseudo?: string;
   matricule: string;
   backupEmail: string;
   mode: string;
+  role?: UserRole;
+  status?: AccountStatus;
   currentStageId?: StageId | '';
   currentStageName?: string;
   currentStageSubPole?: PediatrieSubPole | '';

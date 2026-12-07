@@ -5,6 +5,7 @@ import {
   getAuth,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
@@ -31,11 +32,13 @@ import {
 import { cleanupVoiceOnSessionExit } from './bilingualInterrogatoire';
 import type {
   AccountProfile,
+  AccountStatus,
   GroupRecord,
   PatientRecord,
   PediatrieSubPole,
   StageHistoryEntry,
   StageId,
+  UserRole,
 } from './types';
 import {
   $,
@@ -90,12 +93,20 @@ export interface ProfileSyncDiagnostic {
   lastSyncAt: number;
 }
 
+export const BOOTSTRAP_ADMIN_EMAIL = 'rindrarabehanta@gmail.com';
+
 export interface AuthCallbacks {
   onPatientsMerged: (patients: PatientRecord[]) => void;
   onGroupsUpdated: (groups: GroupRecord[]) => void;
   onAuthReady: (user: User | null) => void;
+  onAccessGateChanged?: (gate: {
+    allowed: boolean;
+    role: UserRole;
+    status: AccountStatus;
+    isAdmin: boolean;
+  }) => void;
   onProfileSynced?: (diag: ProfileSyncDiagnostic) => void;
-  onSwitchView: (view: 'stages' | 'rooms' | 'list' | 'form') => void;
+  onSwitchView: (view: 'stages' | 'rooms' | 'list' | 'form' | 'admin') => void;
   getExportSnapshot: () => {
     patients: PatientRecord[];
     groups: GroupRecord[];
@@ -108,8 +119,15 @@ let unsubscribeOwn: Unsubscribe | null = null;
 let unsubscribeShared: Unsubscribe | null = null;
 let unsubscribePublic: Unsubscribe | null = null;
 let unsubscribeGroups: Unsubscribe | null = null;
+let unsubscribeSelfUserDoc: Unsubscribe | null = null;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let offlineMode = false;
+let currentAuthGate: { allowed: boolean; role: UserRole; status: AccountStatus; isAdmin: boolean } = {
+  allowed: false,
+  role: 'praticien',
+  status: 'pending',
+  isAdmin: false,
+};
 let profileSyncState: ProfileSyncDiagnostic = {
   status: 'idle',
   errorCode: '',
@@ -151,6 +169,21 @@ export function formatPseudoMatriculeLabel(
 
 export function getAccountProfile(): AccountProfile {
   return accountProfile;
+}
+
+export function isCurrentUserApprovedAdmin(): boolean {
+  if (offlineMode || !auth?.currentUser) return false;
+  return currentAuthGate.allowed && currentAuthGate.isAdmin;
+}
+
+export function isCurrentUserApprovedClinical(): boolean {
+  if (offlineMode) return true;
+  if (!auth?.currentUser) return false;
+  return (
+    currentAuthGate.allowed &&
+    currentAuthGate.status === 'approved' &&
+    (currentAuthGate.role === 'praticien' || currentAuthGate.role === 'admin')
+  );
 }
 
 export function isOfflineMode(): boolean {
@@ -403,8 +436,8 @@ async function validateOrClaimSingleDevice(
   }
 
   try {
-    const snap = await getDocs(query(collection(db, 'users'), where('uid', '==', user.uid)));
-    const existingDoc = snap.docs[0]?.data() as Record<string, unknown> | undefined;
+    const userSnap = await getDoc(doc(db, 'users', user.uid));
+    const existingDoc = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : undefined;
     const remoteDev = typeof existingDoc?.activeDeviceId === 'string' ? existingDoc.activeDeviceId : '';
     const lastSeenStr = typeof existingDoc?.lastDevicePingAt === 'string' ? existingDoc.lastDevicePingAt : '';
     const lastSeen = lastSeenStr ? new Date(lastSeenStr).getTime() : 0;
@@ -447,12 +480,84 @@ function sanitizeStageHistory(raw?: StageHistoryEntry[]): StageHistoryEntry[] {
   }));
 }
 
+async function ensureInitialUserDocument(user: User): Promise<{
+  role: UserRole;
+  status: AccountStatus;
+  createdAt: string;
+}> {
+  const isVerifiedBootstrapAdmin =
+    (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL && Boolean(user.emailVerified);
+  const defaultRole: UserRole = isVerifiedBootstrapAdmin ? 'admin' : 'praticien';
+  const defaultStatus: AccountStatus = isVerifiedBootstrapAdmin ? 'approved' : 'pending';
+  const nowIso = new Date().toISOString();
+
+  if (!db || !isBrowserOnline()) {
+    return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+  }
+
+  try {
+    const ref = doc(db, 'users', user.uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const savedMat = normalizeMatricule(accountProfile?.matricule || '');
+      const savedBackupEmail = (accountProfile?.backupEmail || '').trim().toLowerCase();
+      const savedPseudo = (accountProfile?.pseudo || '').trim();
+      const safePseudo = savedPseudo && !savedPseudo.includes('@') ? savedPseudo : '';
+      const displayName = safePseudo || savedMat || user.email?.split('@')[0] || 'Utilisateur';
+      const nowMs = Date.now();
+      await setDoc(ref, {
+        uid: user.uid,
+        email: (user.email || '').toLowerCase(),
+        backupEmail:
+          savedBackupEmail ||
+          (user.email && !user.email.endsWith('@medobs.local') ? user.email.toLowerCase() : ''),
+        matricule: savedMat,
+        pseudo: safePseudo,
+        displayName,
+        nom: displayName,
+        role: defaultRole,
+        status: defaultStatus,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        isOnline: false,
+        lastSeenMs: nowMs,
+      });
+      return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+    }
+    const d = snap.data() as Record<string, unknown>;
+    const rawRole = String(d.role || 'praticien');
+    const role: UserRole =
+      isVerifiedBootstrapAdmin
+        ? 'admin'
+        : rawRole === 'admin' || rawRole === 'interprete'
+        ? rawRole
+        : 'praticien';
+    const rawStatus = String(d.status || 'pending');
+    const status: AccountStatus =
+      isVerifiedBootstrapAdmin
+        ? 'approved'
+        : rawStatus === 'approved' || rawStatus === 'rejected'
+        ? rawStatus
+        : 'pending';
+    return {
+      role,
+      status,
+      createdAt: typeof d.createdAt === 'string' ? d.createdAt : nowIso,
+    };
+  } catch {
+    return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+  }
+}
+
 export async function syncUserProfile(
   user: User,
   opts: { forceDevice?: boolean } = {}
 ): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> {
   if (!db || !user || !isBrowserOnline()) {
     return { ok: false, errorCode: 'no-db', errorMessage: 'Firestore indisponible ou hors-ligne' };
+  }
+  if (currentAuthGate.status !== 'approved') {
+    return { ok: false, errorCode: 'pending-approval', errorMessage: 'Compte en attente de validation administrateur' };
   }
   try {
     const devId = getOrCreateDeviceId();
@@ -471,6 +576,7 @@ export async function syncUserProfile(
       matricule: savedMat,
       pseudo: safePseudo,
       displayName,
+      nom: displayName,
       currentStageId: accountProfile?.currentStageId ?? '',
       currentStageName: accountProfile?.currentStageName ?? '',
       currentStageSubPole: accountProfile?.currentStageSubPole || '',
@@ -523,7 +629,7 @@ function stopPresenceHeartbeat(): void {
 
 function startPresenceHeartbeat(user: User): void {
   stopPresenceHeartbeat();
-  if (!db || !user) return;
+  if (!db || !user || currentAuthGate.status !== 'approved') return;
   presenceTimer = setInterval(() => {
     if (auth?.currentUser && !offlineMode && isBrowserOnline() && !document.hidden) {
       void syncUserProfile(auth.currentUser);
@@ -533,7 +639,7 @@ function startPresenceHeartbeat(user: User): void {
 
 async function markUserOffline(user: User | null): Promise<void> {
   stopPresenceHeartbeat();
-  if (!db || !user || !isBrowserOnline()) return;
+  if (!db || !user || !isBrowserOnline() || currentAuthGate.status !== 'approved') return;
   try {
     await setDoc(
       doc(db, 'users', user.uid),
@@ -554,6 +660,13 @@ function detachListeners(): void {
   unsubscribeShared = null;
   unsubscribePublic = null;
   unsubscribeGroups = null;
+}
+
+function detachSelfUserListener(): void {
+  if (typeof unsubscribeSelfUserDoc === 'function') {
+    unsubscribeSelfUserDoc();
+    unsubscribeSelfUserDoc = null;
+  }
 }
 
 function startCloudListeners(user: User): void {
@@ -616,6 +729,108 @@ function startCloudListeners(user: User): void {
 
 let networkListenersBound = false;
 
+function applyAccessGateScreen(user: User, role: UserRole, status: AccountStatus): void {
+  const isClinicalApproved = status === 'approved' && (role === 'praticien' || role === 'admin');
+  const isInterpreterApproved = status === 'approved' && role === 'interprete';
+  const isAdmin = status === 'approved' && role === 'admin';
+
+  currentAuthGate = {
+    allowed: isClinicalApproved,
+    role,
+    status,
+    isAdmin,
+  };
+  saveProfileLocal({ role, status });
+  updateAccountHeaderUI(user);
+
+  setHidden('auth-screen', true);
+
+  if (!isClinicalApproved && !isInterpreterApproved) {
+    detachListeners();
+    setHidden('app-container', true);
+    setHidden('interpreter-redirect-screen', true);
+    setHidden('pending-approval-screen', false);
+
+    const isRejected = status === 'rejected';
+    setText(
+      'pending-approval-title',
+      isRejected ? 'Accès refusé par l’administrateur' : 'Compte en attente de validation administrateur'
+    );
+    setText(
+      'pending-approval-subtitle',
+      isRejected
+        ? 'Votre demande de compte n’a pas été approuvée. Contactez l’administrateur MedObs si vous pensez qu’il s’agit d’une erreur.'
+        : 'Votre compte a bien été créé, mais l’accès aux dossiers médicaux et outils cliniques est verrouillé tant qu’un administrateur n’a pas approuvé votre profil.'
+    );
+    setText(
+      'pending-approval-identity',
+      `${accountProfile.pseudo || accountProfile.matricule || user.email || 'Utilisateur'} · UID : ${user.uid}`
+    );
+
+    const isBootstrapAdminUnverified =
+      (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL && !user.emailVerified;
+    setHidden('pending-verify-admin-wrap', !isBootstrapAdminUnverified);
+    callbacks?.onAccessGateChanged?.(currentAuthGate);
+    return;
+  }
+
+  if (isInterpreterApproved) {
+    detachListeners();
+    setHidden('app-container', true);
+    setHidden('pending-approval-screen', true);
+    setHidden('interpreter-redirect-screen', false);
+    callbacks?.onAccessGateChanged?.(currentAuthGate);
+    return;
+  }
+
+  // Clinical (praticien or admin) approved
+  setHidden('pending-approval-screen', true);
+  setHidden('interpreter-redirect-screen', true);
+  setHidden('app-container', false);
+  setHidden('header-admin-btn', !isAdmin);
+  callbacks?.onAccessGateChanged?.(currentAuthGate);
+}
+
+export async function refreshCurrentUserAccessStatus(): Promise<void> {
+  const user = auth?.currentUser;
+  if (!user || !db) {
+    showToast('Connectez-vous d’abord à Firebase.');
+    return;
+  }
+  try {
+    await user.reload();
+    const { role, status } = await ensureInitialUserDocument(user);
+    applyAccessGateScreen(user, role, status);
+    if (status === 'approved' && (role === 'praticien' || role === 'admin')) {
+      await syncUserProfile(user);
+      startPresenceHeartbeat(user);
+      startCloudListeners(user);
+      callbacks?.onSwitchView('stages');
+      callbacks?.onAuthReady(user);
+      showToast('Accès approuvé ! Bienvenue dans MedObs.');
+    } else if (status === 'approved' && role === 'interprete') {
+      showToast('Compte interprète approuvé — ouvrez l’espace isolé.');
+    } else {
+      showToast('Statut toujours en attente de validation.');
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Actualisation impossible : ${msg}`);
+  }
+}
+
+export async function sendAdminVerificationEmail(): Promise<void> {
+  const user = auth?.currentUser;
+  if (!user) return;
+  try {
+    await sendEmailVerification(user);
+    showToast(`Lien de vérification envoyé à ${user.email}. Cliquez dessus puis actualisez.`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Envoi impossible : ${msg}`);
+  }
+}
+
 export function initFirebaseAuth(cb: AuthCallbacks): void {
   callbacks = cb;
   updateAccountHeaderUI(auth?.currentUser || null);
@@ -631,7 +846,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       if (db && !offlineMode && auth?.currentUser) {
         void enableNetwork(db)
           .then(() => {
-            if (auth?.currentUser && !offlineMode) {
+            if (auth?.currentUser && !offlineMode && currentAuthGate.allowed) {
               void syncUserProfile(auth.currentUser);
               startCloudListeners(auth.currentUser);
               callbacks?.onAuthReady(auth.currentUser);
@@ -645,15 +860,10 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
   if (!auth) return;
 
   onAuthStateChanged(auth, async (user) => {
+    detachSelfUserListener();
     if (user) {
       offlineMode = false;
       updateAccountHeaderUI(user);
-      const authScr = $('auth-screen');
-      if (authScr && !authScr.classList.contains('hidden')) {
-        setHidden('auth-screen', true);
-        setHidden('app-container', false);
-        callbacks?.onSwitchView('stages');
-      }
       if (db) {
         if (isBrowserOnline()) {
           await enableNetwork(db).catch(() => {});
@@ -661,6 +871,9 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
           await disableNetwork(db).catch(() => {});
         }
       }
+
+      const initialMeta = await ensureInitialUserDocument(user);
+
       if (
         db &&
         isBrowserOnline() &&
@@ -708,18 +921,78 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
           // non-blocking
         }
       }
-      if (isBrowserOnline()) {
-        await syncUserProfile(user);
-        startPresenceHeartbeat(user);
-        startCloudListeners(user);
+
+      applyAccessGateScreen(user, initialMeta.role, initialMeta.status);
+
+      if (initialMeta.status === 'approved' && (initialMeta.role === 'praticien' || initialMeta.role === 'admin')) {
+        if (isBrowserOnline()) {
+          await syncUserProfile(user);
+          startPresenceHeartbeat(user);
+          startCloudListeners(user);
+        } else {
+          startPresenceHeartbeat(user);
+        }
+        callbacks?.onSwitchView('stages');
+        callbacks?.onAuthReady(user);
       } else {
-        startPresenceHeartbeat(user);
+        callbacks?.onAuthReady(null);
       }
-      callbacks?.onAuthReady(user);
+
+      // Live listener on own users/{uid} document so approval unlocks automatically
+      if (db && isBrowserOnline()) {
+        unsubscribeSelfUserDoc = onSnapshot(
+          doc(db, 'users', user.uid),
+          (snap) => {
+            if (!snap.exists()) return;
+            const d = snap.data() as Record<string, unknown>;
+            const isVerifiedBootstrapAdmin =
+              (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL &&
+              Boolean(user.emailVerified);
+            const rawRole = String(d.role || 'praticien');
+            const nextRole: UserRole = isVerifiedBootstrapAdmin
+              ? 'admin'
+              : rawRole === 'admin' || rawRole === 'interprete'
+              ? rawRole
+              : 'praticien';
+            const rawStatus = String(d.status || 'pending');
+            const nextStatus: AccountStatus = isVerifiedBootstrapAdmin
+              ? 'approved'
+              : rawStatus === 'approved' || rawStatus === 'rejected'
+              ? rawStatus
+              : 'pending';
+
+            const changed =
+              nextRole !== currentAuthGate.role || nextStatus !== currentAuthGate.status;
+            if (changed) {
+              applyAccessGateScreen(user, nextRole, nextStatus);
+              if (
+                nextStatus === 'approved' &&
+                (nextRole === 'praticien' || nextRole === 'admin')
+              ) {
+                void syncUserProfile(user);
+                startPresenceHeartbeat(user);
+                startCloudListeners(user);
+                callbacks?.onSwitchView('stages');
+                callbacks?.onAuthReady(user);
+                showToast('Compte approuvé par l’administrateur !');
+              } else {
+                callbacks?.onAuthReady(null);
+              }
+            }
+          },
+          () => {
+            // Non-blocking
+          }
+        );
+      }
     } else {
       detachListeners();
+      currentAuthGate = { allowed: false, role: 'praticien', status: 'pending', isAdmin: false };
       profileSyncState = { status: 'idle', errorCode: '', errorMessage: '', lastSyncAt: 0 };
+      setHidden('pending-approval-screen', true);
+      setHidden('interpreter-redirect-screen', true);
       updateAccountHeaderUI(null);
+      callbacks?.onAccessGateChanged?.(currentAuthGate);
       callbacks?.onAuthReady(null);
     }
   });
@@ -756,14 +1029,20 @@ export function bypassAuth(): void {
   captureAuthInputs();
   offlineMode = true;
   detachListeners();
+  detachSelfUserListener();
   if (db) {
     void disableNetwork(db).catch(() => {});
   }
-  saveProfileLocal({ mode: 'local' });
+  currentAuthGate = { allowed: true, role: 'praticien', status: 'approved', isAdmin: false };
+  saveProfileLocal({ mode: 'local', role: 'praticien', status: 'approved' });
   getOrCreateDeviceId();
   updateAccountHeaderUI(null);
   setHidden('auth-screen', true);
+  setHidden('pending-approval-screen', true);
+  setHidden('interpreter-redirect-screen', true);
   setHidden('app-container', false);
+  setHidden('header-admin-btn', true);
+  callbacks?.onAccessGateChanged?.(currentAuthGate);
   callbacks?.onSwitchView('stages');
   callbacks?.onAuthReady(null);
   showToast('Mode local / hors-ligne activé');
@@ -817,12 +1096,17 @@ export async function handleLogin(): Promise<void> {
     }
     offlineMode = false;
     saveProfileLocal({ mode: 'cloud' });
-    await syncUserProfile(cred.user, { forceDevice: true });
-    updateAccountHeaderUI(cred.user);
-    setHidden('auth-screen', true);
-    setHidden('app-container', false);
-    callbacks?.onSwitchView('stages');
-    showToast(`Connecté (${matVal || cred.user.email})`);
+    const meta = await ensureInitialUserDocument(cred.user);
+    applyAccessGateScreen(cred.user, meta.role, meta.status);
+    if (meta.status === 'approved' && (meta.role === 'praticien' || meta.role === 'admin')) {
+      await syncUserProfile(cred.user, { forceDevice: true });
+      callbacks?.onSwitchView('stages');
+      showToast(`Connecté (${matVal || cred.user.email})`);
+    } else if (meta.status === 'approved' && meta.role === 'interprete') {
+      showToast('Connecté en tant qu’interprète');
+    } else {
+      showToast('Compte en attente de validation administrateur');
+    }
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
     let msg = err instanceof Error ? err.message : 'Connexion impossible.';
@@ -868,12 +1152,15 @@ export async function handleSignUp(): Promise<void> {
     offlineMode = false;
     saveProfileLocal({ mode: 'cloud' });
     getOrCreateDeviceId();
-    await syncUserProfile(cred.user, { forceDevice: true });
-    updateAccountHeaderUI(cred.user);
-    setHidden('auth-screen', true);
-    setHidden('app-container', false);
-    callbacks?.onSwitchView('stages');
-    showToast('Compte créé sur cet appareil !');
+    const meta = await ensureInitialUserDocument(cred.user);
+    applyAccessGateScreen(cred.user, meta.role, meta.status);
+    if (meta.status === 'approved') {
+      await syncUserProfile(cred.user, { forceDevice: true });
+      callbacks?.onSwitchView('stages');
+      showToast('Compte créé !');
+    } else {
+      showToast('Compte créé — en attente de validation par l’administrateur');
+    }
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
     let msg = err instanceof Error ? err.message : 'Création de compte impossible.';
@@ -928,6 +1215,7 @@ export async function handleLogout(): Promise<void> {
   const currentUser = auth?.currentUser || null;
   await markUserOffline(currentUser);
   detachListeners();
+  detachSelfUserListener();
   const uid = currentUser?.uid;
   if (uid) localStorage.removeItem(`medobs_active_device_${uid}`);
   if (auth) {
@@ -938,7 +1226,10 @@ export async function handleLogout(): Promise<void> {
     }
   }
   offlineMode = false;
+  currentAuthGate = { allowed: false, role: 'praticien', status: 'pending', isAdmin: false };
   closeAccountModal();
+  setHidden('pending-approval-screen', true);
+  setHidden('interpreter-redirect-screen', true);
   setHidden('app-container', true);
   setHidden('auth-screen', false);
 }

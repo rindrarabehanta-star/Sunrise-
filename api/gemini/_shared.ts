@@ -85,6 +85,52 @@ function isModelNotFoundError(err: unknown): boolean {
   return msg.includes('404') || msg.includes('not_found') || msg.includes('is not found');
 }
 
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('fetch failed')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callModelWithRetry(
+  ai: GoogleGenAI,
+  model: string,
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  maxAttempts = 3
+) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await ai.models.generateContent({
+        ...params,
+        model,
+      });
+    } catch (err: unknown) {
+      lastError = err;
+      if (attempt < maxAttempts && isTransientGeminiError(err)) {
+        const delayMs = 650 * Math.pow(2, attempt - 1);
+        await sleep(delayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
 async function generateWithFallbackModel(
   ai: GoogleGenAI,
   primaryModel: string,
@@ -94,22 +140,37 @@ async function generateWithFallbackModel(
   try {
     return {
       modelUsed: primaryModel,
-      response: await ai.models.generateContent({
-        ...params,
-        model: primaryModel,
-      }),
+      response: await callModelWithRetry(ai, primaryModel, params, 3),
     };
   } catch (err: unknown) {
     if (primaryModel !== fallbackModel && isModelNotFoundError(err)) {
       return {
         modelUsed: fallbackModel,
-        response: await ai.models.generateContent({
-          ...params,
-          model: fallbackModel,
-        }),
+        response: await callModelWithRetry(ai, fallbackModel, params, 2),
       };
     }
     throw err;
+  }
+}
+
+function safeParseModelJson<T extends Record<string, unknown>>(rawText: string | undefined): T | null {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : null;
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const sliced = JSON.parse(trimmed.slice(start, end + 1));
+        return sliced && typeof sliced === 'object' ? (sliced as T) : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 }
 
@@ -128,7 +189,10 @@ export function formatGeminiError(err: unknown): string {
     err instanceof Error ? err.message : 'Erreur lors de la requête Gemini.';
   const lower = rawMsg.toLowerCase();
   if (lower.includes('429') || lower.includes('resource_exhausted')) {
-    return 'Quota atteint ou modèle nécessitant une clé facturée (vérifiez GEMINI_API_KEY ou utilisez Gemini 4 Hydrogen / Flash).';
+    return 'Quota temporairement saturé (429). Réessayez dans quelques secondes ou utilisez Gemini Flash / l’interprète différé.';
+  }
+  if (lower.includes('502') || lower.includes('503') || lower.includes('unavailable')) {
+    return 'Service Gemini temporairement surchargé (502/503). Vos notes et audio locaux sont conservés ; cliquez sur Réessayer IA.';
   }
   if (
     lower.includes('403') ||
@@ -181,8 +245,10 @@ export async function executeGeminiGenerate(
     return { status: 200, body: { text, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
+    const lower = msg.toLowerCase();
+    const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
     console.error('[/api/gemini/generate] Error:', err);
-    return { status: 500, body: { error: msg } };
+    return { status, body: { error: msg } };
   }
 }
 
@@ -281,11 +347,19 @@ export async function executeGeminiTranscribe(
       }
     );
 
-    const parsed = JSON.parse((translateResponse.text ?? '{}').trim() || '{}') as {
+    const parsed = safeParseModelJson<{
       detectedLanguage?: string;
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
-    };
+    }>(translateResponse.text);
+    if (!parsed) {
+      return {
+        status: 502,
+        body: {
+          error: 'Format JSON invalide retourné par Gemini lors de la traduction.',
+        },
+      };
+    }
 
     return {
       status: 200,
@@ -300,8 +374,10 @@ export async function executeGeminiTranscribe(
     };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
+    const lower = msg.toLowerCase();
+    const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
     console.error('[/api/gemini/transcribe] Error:', err);
-    return { status: 500, body: { error: msg } };
+    return { status, body: { error: msg } };
   }
 }
 
@@ -380,15 +456,20 @@ Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
       }
     );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}') as Record<
-      string,
-      unknown
-    >;
+    const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
+    if (!parsed) {
+      return {
+        status: 502,
+        body: { error: 'Format JSON invalide retourné par Gemini lors du tri clinique.' },
+      };
+    }
     return { status: 200, body: { ...parsed, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
+    const lower = msg.toLowerCase();
+    const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
     console.error('[/api/gemini/od-triage] Error:', err);
-    return { status: 500, body: { error: msg } };
+    return { status, body: { error: msg } };
   }
 }
 
@@ -458,15 +539,20 @@ RÈGLES ABSOLUES :
       }
     );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}') as Record<
-      string,
-      unknown
-    >;
+    const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
+    if (!parsed) {
+      return {
+        status: 502,
+        body: { error: 'Format JSON invalide retourné par Gemini lors de la structuration.' },
+      };
+    }
     return { status: 200, body: { ...parsed, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
+    const lower = msg.toLowerCase();
+    const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
     console.error('[/api/gemini/od-inject] Error:', err);
-    return { status: 500, body: { error: msg } };
+    return { status, body: { error: msg } };
   }
 }
 
