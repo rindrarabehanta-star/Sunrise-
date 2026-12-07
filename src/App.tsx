@@ -2908,7 +2908,7 @@ export default function App() {
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]"
                 >
                   <i className="fa-solid fa-circle-check text-emerald-600" />
-                  <span>Gemini via serveur (Settings &gt; Secrets)</span>
+                  <span>Gemini via serveur (GEMINI_API_KEY)</span>
                 </div>
               </div>
 

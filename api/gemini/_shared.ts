@@ -26,7 +26,12 @@ export interface HandlerResult {
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey =
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.API_KEY ||
+    '';
+  const apiKey = rawKey.trim().replace(/^["']|["']$/g, '');
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
@@ -36,12 +41,45 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return msg.includes('404') || msg.includes('not_found') || msg.includes('is not found');
+}
+
+async function generateWithFallbackModel(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  fallbackModel: string,
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
+) {
+  try {
+    return {
+      modelUsed: primaryModel,
+      response: await ai.models.generateContent({
+        ...params,
+        model: primaryModel,
+      }),
+    };
+  } catch (err: unknown) {
+    if (primaryModel !== fallbackModel && isModelNotFoundError(err)) {
+      return {
+        modelUsed: fallbackModel,
+        response: await ai.models.generateContent({
+          ...params,
+          model: fallbackModel,
+        }),
+      };
+    }
+    throw err;
+  }
+}
+
 function missingKeyResult(): HandlerResult {
   return {
     status: 500,
     body: {
       error:
-        'Clé serveur GEMINI_API_KEY non configurée (Settings > Secrets ou variables d’environnement Vercel).',
+        'Clé serveur GEMINI_API_KEY non configurée (ajoutez GEMINI_API_KEY dans Vercel > Settings > Environment Variables puis cliquez sur Redeploy, ou dans AI Studio > Settings > Secrets).',
     },
   };
 }
@@ -86,18 +124,22 @@ export async function executeGeminiGenerate(
       return { status: 400, body: { error: 'Le contenu de la requête est vide.' } };
     }
 
-    const response = await ai.models.generateContent({
+    const { response, modelUsed } = await generateWithFallbackModel(
+      ai,
       model,
-      contents: promptUser,
-      config: promptSystem ? { systemInstruction: promptSystem } : undefined,
-    });
+      'gemini-2.5-flash',
+      {
+        contents: promptUser,
+        config: promptSystem ? { systemInstruction: promptSystem } : undefined,
+      }
+    );
 
     const text = response.text || '';
     if (!text.trim()) {
       return { status: 502, body: { error: 'Réponse vide renvoyée par Gemini.' } };
     }
 
-    return { status: 200, body: { text, model } };
+    return { status: 200, body: { text, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
     console.error('[/api/gemini/generate] Error:', err);
@@ -132,22 +174,26 @@ export async function executeGeminiTranscribe(
       return { status: 400, body: { error: 'Données audio vides.' } };
     }
 
-    const transcribeResponse = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: audioBase64,
+    const { response: transcribeResponse } = await generateWithFallbackModel(
+      ai,
+      'gemini-3.5-transcribe',
+      'gemini-2.5-flash',
+      {
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: audioBase64,
+              },
             },
-          },
-          {
-            text: 'Transcris exactement cet audio clinique tel qu’il est prononcé (en malgache / teny gasy ou en français). Retourne uniquement la transcription fidèle sans inventer de mots.',
-          },
-        ],
-      },
-    });
+            {
+              text: 'Transcris exactement cet audio clinique tel qu’il est prononcé (en malgache / teny gasy ou en français). Retourne uniquement la transcription fidèle sans inventer de mots.',
+            },
+          ],
+        },
+      }
+    );
 
     const rawTranscript = (transcribeResponse.text || '').trim();
     if (!rawTranscript) {
@@ -157,31 +203,35 @@ export async function executeGeminiTranscribe(
       };
     }
 
-    const translateResponse = await ai.models.generateContent({
-      model: translationModel,
-      contents: [
-        `Motif clinique actif : ${motif || 'Non précisé'}`,
-        questionMg ? `Question posée (MG) : ${questionMg}` : '',
-        questionFr ? `Question posée (FR) : ${questionFr}` : '',
-        `Transcription brute obtenue : ${rawTranscript}`,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      config: {
-        systemInstruction:
-          'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français. Traduis fidèlement la transcription brute en français clair et clinique sans JAMAIS inventer de symptôme, d’antécédent ou de négation absente de l’audio.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            detectedLanguage: { type: Type.STRING },
-            frenchTranslation: { type: Type.STRING },
-            clinicalSummaryFr: { type: Type.STRING },
+    const { response: translateResponse, modelUsed } = await generateWithFallbackModel(
+      ai,
+      translationModel,
+      'gemini-2.5-flash',
+      {
+        contents: [
+          `Motif clinique actif : ${motif || 'Non précisé'}`,
+          questionMg ? `Question posée (MG) : ${questionMg}` : '',
+          questionFr ? `Question posée (FR) : ${questionFr}` : '',
+          `Transcription brute obtenue : ${rawTranscript}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        config: {
+          systemInstruction:
+            'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français. Traduis fidèlement la transcription brute en français clair et clinique sans JAMAIS inventer de symptôme, d’antécédent ou de négation absente de l’audio.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLanguage: { type: Type.STRING },
+              frenchTranslation: { type: Type.STRING },
+              clinicalSummaryFr: { type: Type.STRING },
+            },
+            required: ['detectedLanguage', 'frenchTranslation', 'clinicalSummaryFr'],
           },
-          required: ['detectedLanguage', 'frenchTranslation', 'clinicalSummaryFr'],
         },
-      },
-    });
+      }
+    );
 
     const parsed = JSON.parse((translateResponse.text ?? '{}').trim() || '{}') as {
       detectedLanguage?: string;
@@ -197,7 +247,7 @@ export async function executeGeminiTranscribe(
         frenchTranslation: parsed.frenchTranslation || rawTranscript,
         clinicalSummaryFr:
           parsed.clinicalSummaryFr || parsed.frenchTranslation || rawTranscript,
-        model: translationModel,
+        model: modelUsed,
       },
     };
   } catch (err: unknown) {
@@ -230,59 +280,63 @@ export async function executeGeminiOdTriage(
       return { status: 400, body: { error: 'Texte à trier vide.' } };
     }
 
-    const response = await ai.models.generateContent({
+    const { response, modelUsed } = await generateWithFallbackModel(
+      ai,
       model,
-      contents: [
-        `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
-        activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
-        `Propos / notes à trier :\n${rawText}`,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      config: {
-        systemInstruction: `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
+      'gemini-2.5-flash',
+      {
+        contents: [
+          `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
+          activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
+          `Propos / notes à trier :\n${rawText}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        config: {
+          systemInstruction: `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
 Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
 1. hdmPertinent : éléments cliniques directement utiles à l'Histoire de la Maladie (HDM) ou au motif actif, traduits/formulés en français factuel. Laisse vide "" si aucun élément pertinent HDM.
 2. antecedentsSuggeres : liste d'antécédents médicaux, chirurgicaux/hospitalisations, traitements récents (y compris fanafody/plantes), allergies ou terrain/mode de vie détectés dans les propos (statut à confirmer ultérieurement par le clinicien). Utilise uniquement les catégories exactes : 'medicaux', 'chirurgicaux_hospitalisations', 'traitements_recents', 'allergies_intolerances', 'terrain_mode_de_vie'. N'invente aucun antécédent ni aucune négation ("Pas de...").
 3. notesSecondaires : autres données cliniques utiles mais hors du sujet de la question courante.
 4. bruitEcarteCount : nombre approximatif d'anecdotes ou phrases sans intérêt clinique écartées.`,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            hdmPertinent: { type: Type.STRING },
-            antecedentsSuggeres: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  categorie: { type: Type.STRING },
-                  libelleFr: { type: Type.STRING },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              hdmPertinent: { type: Type.STRING },
+              antecedentsSuggeres: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    categorie: { type: Type.STRING },
+                    libelleFr: { type: Type.STRING },
+                  },
+                  required: ['categorie', 'libelleFr'],
                 },
-                required: ['categorie', 'libelleFr'],
               },
+              notesSecondaires: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              bruitEcarteCount: { type: Type.INTEGER },
             },
-            notesSecondaires: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            bruitEcarteCount: { type: Type.INTEGER },
+            required: [
+              'hdmPertinent',
+              'antecedentsSuggeres',
+              'notesSecondaires',
+              'bruitEcarteCount',
+            ],
           },
-          required: [
-            'hdmPertinent',
-            'antecedentsSuggeres',
-            'notesSecondaires',
-            'bruitEcarteCount',
-          ],
         },
-      },
-    });
+      }
+    );
 
     const parsed = JSON.parse((response.text ?? '{}').trim() || '{}') as Record<
       string,
       unknown
     >;
-    return { status: 200, body: { ...parsed, model } };
+    return { status: 200, body: { ...parsed, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
     console.error('[/api/gemini/od-triage] Error:', err);
@@ -302,61 +356,65 @@ export async function executeGeminiOdInject(
       ? rawModel
       : 'gemini-4-hydrogen';
 
-    const response = await ai.models.generateContent({
+    const { response, modelUsed } = await generateWithFallbackModel(
+      ai,
       model,
-      contents: JSON.stringify(
-        {
-          motifEntree: payload.motifEntree || '',
-          brouillonLibre: payload.brouillonLibre || '',
-          hdmCorrigee: payload.hdmCorrigee || '',
-          questionsNoted: Array.isArray(payload.questionsNoted)
-            ? payload.questionsNoted
-            : [],
-          validatedAntecedents: Array.isArray(payload.validatedAntecedents)
-            ? payload.validatedAntecedents
-            : [],
-          notesSecondaires: Array.isArray(payload.notesSecondaires)
-            ? payload.notesSecondaires
-            : [],
-        },
-        null,
-        2
-      ),
-      config: {
-        systemInstruction: `Tu es un assistant médical chargé d'injecter PROPREMENT et PARTIELLEMENT des notes d'interrogatoire relues et validées dans les rubriques du modèle d'observation MedObs.
+      'gemini-2.5-flash',
+      {
+        contents: JSON.stringify(
+          {
+            motifEntree: payload.motifEntree || '',
+            brouillonLibre: payload.brouillonLibre || '',
+            hdmCorrigee: payload.hdmCorrigee || '',
+            questionsNoted: Array.isArray(payload.questionsNoted)
+              ? payload.questionsNoted
+              : [],
+            validatedAntecedents: Array.isArray(payload.validatedAntecedents)
+              ? payload.validatedAntecedents
+              : [],
+            notesSecondaires: Array.isArray(payload.notesSecondaires)
+              ? payload.notesSecondaires
+              : [],
+          },
+          null,
+          2
+        ),
+        config: {
+          systemInstruction: `Tu es un assistant médical chargé d'injecter PROPREMENT et PARTIELLEMENT des notes d'interrogatoire relues et validées dans les rubriques du modèle d'observation MedObs.
 RÈGLES ABSOLUES :
 1. ZÉRO INVENTION : N'invente aucune donnée, aucune constante, aucun symptôme, aucun "Non" ni "RAS" pour ce qui n'est pas mentionné dans les données validées.
 2. MODE PARTIEL PAR DÉFAUT : Si une rubrique n'a pas d'élément fourni, retourne impérativement une chaîne vide "" pour cette rubrique.
 3. HDM : Rédige l'Histoire de la Maladie (hdmClean) de façon chronologique et factuelle en français clair à partir du brouillon relu et des réponses ponctuelles notées.
 4. ATCD : Répartis uniquement les antécédents validés dans atcdMed (médicaux, chirurgicaux, traitements récents/fanafody, allergies), atcdPsy (psychiatriques si mentionnés), et atcdTox (tabac, alcool, cannabis, toxiques si mentionnés).`,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            motifClean: { type: Type.STRING },
-            hdmClean: { type: Type.STRING },
-            atcdMed: { type: Type.STRING },
-            atcdPsy: { type: Type.STRING },
-            atcdTox: { type: Type.STRING },
-            notesSecondairesClean: { type: Type.STRING },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              motifClean: { type: Type.STRING },
+              hdmClean: { type: Type.STRING },
+              atcdMed: { type: Type.STRING },
+              atcdPsy: { type: Type.STRING },
+              atcdTox: { type: Type.STRING },
+              notesSecondairesClean: { type: Type.STRING },
+            },
+            required: [
+              'motifClean',
+              'hdmClean',
+              'atcdMed',
+              'atcdPsy',
+              'atcdTox',
+              'notesSecondairesClean',
+            ],
           },
-          required: [
-            'motifClean',
-            'hdmClean',
-            'atcdMed',
-            'atcdPsy',
-            'atcdTox',
-            'notesSecondairesClean',
-          ],
         },
-      },
-    });
+      }
+    );
 
     const parsed = JSON.parse((response.text ?? '{}').trim() || '{}') as Record<
       string,
       unknown
     >;
-    return { status: 200, body: { ...parsed, model } };
+    return { status: 200, body: { ...parsed, model: modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
     console.error('[/api/gemini/od-inject] Error:', err);
