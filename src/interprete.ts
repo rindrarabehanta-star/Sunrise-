@@ -17,17 +17,22 @@ import {
   initializeFirestore,
   limit,
   onSnapshot,
+  orderBy,
   query,
+  setDoc,
   updateDoc,
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
 
 type UserRole = 'praticien' | 'interprete' | 'admin';
+type AccountNature = 'etudiant' | 'interprete' | 'les_deux';
 type AccountStatus = 'pending' | 'approved' | 'rejected';
 type TaskStatus = 'pending' | 'in_progress' | 'completed';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'rindrarabehanta@gmail.com';
+const BRAND_LOGO_URL = '/assets/aistudio/Gemini_Generated_Image_j8creuj8creuj8cr_0e5aae6b.jpeg';
+const THEME_STORAGE_KEY = 'medobs_theme';
 
 interface AnonymizedTask {
   id: string;
@@ -40,6 +45,8 @@ interface AnonymizedTask {
   translation: string;
   nuanceNotes: string;
   status: TaskStatus;
+  personKey: string;
+  personPseudo: string;
   createdAt: string;
   completedBy?: string;
   completedAt?: string;
@@ -49,6 +56,16 @@ interface TaskDraft {
   rawTranscript: string;
   translation: string;
   nuanceNotes: string;
+}
+
+interface TaskChatMessage {
+  id: string;
+  senderUid: string;
+  senderPseudo: string;
+  senderSide: 'interprete' | 'etudiant';
+  text: string;
+  createdAt: string;
+  createdAtMs: number;
 }
 
 const firebaseConfig = {
@@ -81,38 +98,91 @@ interface InterpreterAppState {
   authReady: boolean;
   user: User | null;
   role: UserRole;
+  accountNature: AccountNature;
   status: AccountStatus;
   displayName: string;
+  pseudoOnly: string;
   activeTab: 'todo' | 'done';
+  selectedPersonKey: string;
   tasks: AnonymizedTask[];
   drafts: Record<string, TaskDraft>;
+  messagesByTask: Record<string, TaskChatMessage[]>;
+  chatDrafts: Record<string, string>;
+  openChatIds: Set<string>;
+  sendingChatIds: Set<string>;
   playbackSpeeds: Record<string, number>;
   savingIds: Set<string>;
   authError: string;
   queueError: string;
   toastMessage: string;
+  isDarkTheme: boolean;
+}
+
+const initialDark =
+  typeof localStorage !== 'undefined' && localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+if (typeof document !== 'undefined') {
+  document.documentElement.classList.toggle('dark', initialDark);
 }
 
 const state: InterpreterAppState = {
   authReady: false,
   user: null,
   role: 'praticien',
+  accountNature: 'etudiant',
   status: 'pending',
   displayName: '',
+  pseudoOnly: 'Interprète',
   activeTab: 'todo',
+  selectedPersonKey: 'all',
   tasks: [],
   drafts: {},
+  messagesByTask: {},
+  chatDrafts: {},
+  openChatIds: new Set(),
+  sendingChatIds: new Set(),
   playbackSpeeds: {},
   savingIds: new Set(),
   authError: '',
   queueError: '',
   toastMessage: '',
+  isDarkTheme: initialDark,
 };
 
 let unsubUserDoc: Unsubscribe | null = null;
 let unsubTasks: Unsubscribe | null = null;
+const taskChatUnsubs = new Map<string, Unsubscribe>();
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sanitizePseudoOnly(raw: unknown, fallback = 'Étudiant anonyme'): string {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.includes('@')) return fallback;
+  return clean.slice(0, 80);
+}
+
+function resolveAccountNature(rawNature: unknown, role: UserRole): AccountNature {
+  if (rawNature === 'etudiant' || rawNature === 'interprete' || rawNature === 'les_deux') {
+    return rawNature;
+  }
+  if (role === 'interprete') return 'interprete';
+  if (role === 'admin') return 'les_deux';
+  return 'etudiant';
+}
+
+function isAuthorizedInterpreterPortal(): boolean {
+  if (state.status !== 'approved') return false;
+  return (
+    state.role === 'interprete' ||
+    state.role === 'admin' ||
+    state.accountNature === 'interprete' ||
+    state.accountNature === 'les_deux'
+  );
+}
+
+function canReturnToClinicalApp(): boolean {
+  if (state.status !== 'approved') return false;
+  return state.role === 'admin' || state.accountNature === 'les_deux';
+}
 
 function escapeHtml(val: string): string {
   return String(val || '')
@@ -131,6 +201,17 @@ function showToast(msg: string): void {
     state.toastMessage = '';
     render();
   }, 3200);
+}
+
+function toggleTheme(): void {
+  state.isDarkTheme = !state.isDarkTheme;
+  document.documentElement.classList.toggle('dark', state.isDarkTheme);
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, state.isDarkTheme ? 'dark' : 'light');
+  } catch {
+    // non-blocking
+  }
+  render();
 }
 
 function formatDateFr(iso: string): string {
@@ -163,7 +244,7 @@ function stopPresenceHeartbeat(): void {
 
 async function publishInterpreterPresence(online: boolean): Promise<void> {
   if (!db || !state.user) return;
-  if (state.status !== 'approved' || (state.role !== 'interprete' && state.role !== 'admin')) return;
+  if (!isAuthorizedInterpreterPortal()) return;
   try {
     await updateDoc(doc(db, 'users', state.user.uid), {
       isOnline: online,
@@ -178,13 +259,25 @@ async function publishInterpreterPresence(online: boolean): Promise<void> {
 function startPresenceHeartbeat(): void {
   stopPresenceHeartbeat();
   if (!db || !state.user) return;
-  if (state.status !== 'approved' || (state.role !== 'interprete' && state.role !== 'admin')) return;
+  if (!isAuthorizedInterpreterPortal()) return;
   void publishInterpreterPresence(true);
   presenceTimer = setInterval(() => {
     if (!document.hidden) {
       void publishInterpreterPresence(true);
     }
   }, 35000);
+}
+
+function detachChatListeners(): void {
+  taskChatUnsubs.forEach((u) => {
+    try {
+      u();
+    } catch {
+      // non-blocking
+    }
+  });
+  taskChatUnsubs.clear();
+  state.messagesByTask = {};
 }
 
 function detachDataListeners(): void {
@@ -197,8 +290,134 @@ function detachDataListeners(): void {
     unsubTasks();
     unsubTasks = null;
   }
+  detachChatListeners();
   state.tasks = [];
   state.queueError = '';
+}
+
+function buildChatMessagesHtml(taskId: string, personPseudo: string): string {
+  const msgs = state.messagesByTask[taskId] || [];
+  if (msgs.length === 0) {
+    return `<div class="text-[11px] text-slate-400 italic py-1">Aucun message avec ${escapeHtml(personPseudo)}. Posez une question de précision si nécessaire.</div>`;
+  }
+  return msgs
+    .map((m) => {
+      const isMe = m.senderSide === 'interprete';
+      const timeStr = new Date(m.createdAtMs || m.createdAt || Date.now()).toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      return `<div class="flex ${isMe ? 'justify-end' : 'justify-start'}">
+        <div class="max-w-[85%] rounded-xl px-2.5 py-1.5 text-[11px] ${
+          isMe
+            ? 'bg-amber-600 text-white'
+            : 'bg-white border border-slate-200 text-slate-800'
+        }">
+          <div class="flex items-center justify-between gap-2 text-[9px] opacity-80 mb-0.5 font-bold">
+            <span>${escapeHtml(m.senderPseudo || (isMe ? 'Interprète' : personPseudo))}</span>
+            <span>${escapeHtml(timeStr)}</span>
+          </div>
+          <div class="whitespace-pre-wrap break-words">${escapeHtml(m.text)}</div>
+        </div>
+      </div>`;
+    })
+    .join('');
+}
+
+function updateChatListDom(taskId: string, personPseudo: string): void {
+  const root = document.getElementById('interprete-root');
+  if (!root) return;
+  const listEl = root.querySelector<HTMLElement>(`[data-interp-chat-list="${CSS.escape(taskId)}"]`);
+  if (listEl) {
+    listEl.innerHTML = buildChatMessagesHtml(taskId, personPseudo);
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+  const countEl = root.querySelector<HTMLElement>(`[data-interp-chat-count="${CSS.escape(taskId)}"]`);
+  if (countEl) {
+    const count = (state.messagesByTask[taskId] || []).length;
+    countEl.textContent = count > 0 ? `${count} msg` : `Discuter avec ${personPseudo}`;
+  }
+}
+
+function syncChatListeners(tasks: AnonymizedTask[]): void {
+  if (!db || !isAuthorizedInterpreterPortal()) {
+    detachChatListeners();
+    return;
+  }
+  const activeIds = new Set(tasks.slice(0, 30).map((t) => t.id));
+  taskChatUnsubs.forEach((unsub, id) => {
+    if (!activeIds.has(id)) {
+      unsub();
+      taskChatUnsubs.delete(id);
+    }
+  });
+  tasks.slice(0, 30).forEach((task) => {
+    if (taskChatUnsubs.has(task.id)) return;
+    const qMsgs = query(
+      collection(db!, 'interpretation_tasks', task.id, 'messages'),
+      orderBy('createdAtMs', 'asc'),
+      limit(60)
+    );
+    const unsub = onSnapshot(
+      qMsgs,
+      (snap) => {
+        state.messagesByTask[task.id] = snap.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            senderUid: String(data.senderUid || ''),
+            senderPseudo: sanitizePseudoOnly(
+              data.senderPseudo,
+              data.senderSide === 'interprete' ? 'Interprète' : task.personPseudo
+            ),
+            senderSide: data.senderSide === 'interprete' ? 'interprete' : 'etudiant',
+            text: String(data.text || ''),
+            createdAt: String(data.createdAt || ''),
+            createdAtMs: typeof data.createdAtMs === 'number' ? data.createdAtMs : 0,
+          };
+        });
+        if (state.messagesByTask[task.id].length > 0) {
+          state.openChatIds.add(task.id);
+        }
+        updateChatListDom(task.id, task.personPseudo);
+      },
+      () => {
+        // Non-blocking
+      }
+    );
+    taskChatUnsubs.set(task.id, unsub);
+  });
+}
+
+async function sendInterpreterChatMessage(taskId: string): Promise<void> {
+  if (!db || !state.user || !isAuthorizedInterpreterPortal()) return;
+  const text = (state.chatDrafts[taskId] || '').trim();
+  if (!text) return;
+
+  state.sendingChatIds.add(taskId);
+  const nowMs = Date.now();
+  const msgId = `msg_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const senderPseudo = sanitizePseudoOnly(state.pseudoOnly, 'Interprète');
+  try {
+    await setDoc(doc(db, 'interpretation_tasks', taskId, 'messages', msgId), {
+      senderUid: state.user.uid,
+      senderPseudo,
+      senderSide: 'interprete',
+      text: text.slice(0, 2000),
+      createdAt: new Date(nowMs).toISOString(),
+      createdAtMs: nowMs,
+    });
+    state.chatDrafts[taskId] = '';
+    const inputEl = document
+      .getElementById('interprete-root')
+      ?.querySelector<HTMLInputElement>(`[data-interp-chat-input="${CSS.escape(taskId)}"]`);
+    if (inputEl) inputEl.value = '';
+    state.openChatIds.add(taskId);
+  } catch (err: unknown) {
+    showToast(err instanceof Error ? err.message : 'Envoi du message impossible.');
+  } finally {
+    state.sendingChatIds.delete(taskId);
+  }
 }
 
 function subscribeToTasks(): void {
@@ -206,13 +425,13 @@ function subscribeToTasks(): void {
     unsubTasks();
     unsubTasks = null;
   }
-  if (!db || !state.user) return;
-  if (state.status !== 'approved' || (state.role !== 'interprete' && state.role !== 'admin')) {
+  if (!db || !state.user || !isAuthorizedInterpreterPortal()) {
+    detachChatListeners();
     state.tasks = [];
     return;
   }
 
-  const qTasks = query(collection(db, 'interpretation_tasks'), limit(50));
+  const qTasks = query(collection(db, 'interpretation_tasks'), limit(60));
   unsubTasks = onSnapshot(
     qTasks,
     (snap) => {
@@ -222,6 +441,8 @@ function subscribeToTasks(): void {
           const rawStatus = String(data.status || 'pending');
           const status: TaskStatus =
             rawStatus === 'completed' || rawStatus === 'in_progress' ? rawStatus : 'pending';
+          const personPseudo = sanitizePseudoOnly(data.createdByPseudo, 'Étudiant anonyme');
+          const personKey = String(data.createdBy || personPseudo || 'anon');
           return {
             id: d.id,
             audioDataUrl: typeof data.audioDataUrl === 'string' ? data.audioDataUrl : '',
@@ -233,6 +454,8 @@ function subscribeToTasks(): void {
             translation: String(data.translation || ''),
             nuanceNotes: String(data.nuanceNotes || ''),
             status,
+            personKey,
+            personPseudo,
             createdAt: String(data.createdAt || ''),
             completedBy: typeof data.completedBy === 'string' ? data.completedBy : '',
             completedAt: typeof data.completedAt === 'string' ? data.completedAt : '',
@@ -256,8 +479,16 @@ function subscribeToTasks(): void {
         }
       });
 
+      if (
+        state.selectedPersonKey !== 'all' &&
+        !next.some((t) => t.personKey === state.selectedPersonKey)
+      ) {
+        state.selectedPersonKey = 'all';
+      }
+
       state.tasks = next;
       state.queueError = '';
+      syncChatListeners(next);
       render();
     },
     (err) => {
@@ -281,8 +512,10 @@ function attachUserAccessWatcher(user: User): void {
     (snap) => {
       if (!snap.exists()) {
         state.role = isVerifiedBootstrapAdmin ? 'admin' : 'praticien';
+        state.accountNature = isVerifiedBootstrapAdmin ? 'les_deux' : 'etudiant';
         state.status = isVerifiedBootstrapAdmin ? 'approved' : 'pending';
-        state.displayName = user.email || 'Compte';
+        state.displayName = 'Compte';
+        state.pseudoOnly = 'Interprète';
       } else {
         const d = snap.data() as Record<string, unknown>;
         const rawRole = String(d.role || 'praticien');
@@ -291,15 +524,15 @@ function attachUserAccessWatcher(user: User): void {
           : rawRole === 'interprete' || rawRole === 'admin'
           ? rawRole
           : 'praticien';
+        state.accountNature = resolveAccountNature(d.accountNature, state.role);
         const rawStatus = String(d.status || 'pending');
         state.status = isVerifiedBootstrapAdmin
           ? 'approved'
           : rawStatus === 'approved' || rawStatus === 'rejected'
           ? rawStatus
           : 'pending';
-        state.displayName = String(
-          d.nom || d.pseudo || d.displayName || d.email || user.email || 'Interprète'
-        );
+        state.pseudoOnly = sanitizePseudoOnly(d.pseudo || d.displayName, 'Interprète');
+        state.displayName = state.pseudoOnly;
       }
       state.authReady = true;
       subscribeToTasks();
@@ -353,6 +586,7 @@ async function refreshAccessStatus(): Promise<void> {
       const d = snap.data() as Record<string, unknown>;
       const rawRole = String(d.role || 'praticien');
       state.role = rawRole === 'interprete' || rawRole === 'admin' ? rawRole : 'praticien';
+      state.accountNature = resolveAccountNature(d.accountNature, state.role);
       const rawStatus = String(d.status || 'pending');
       state.status = rawStatus === 'approved' || rawStatus === 'rejected' ? rawStatus : 'pending';
       subscribeToTasks();
@@ -375,8 +609,10 @@ async function handleSignOut(): Promise<void> {
   }
   state.user = null;
   state.role = 'praticien';
+  state.accountNature = 'etudiant';
   state.status = 'pending';
   state.drafts = {};
+  state.selectedPersonKey = 'all';
   render();
 }
 
@@ -441,6 +677,41 @@ async function validateTask(taskId: string): Promise<void> {
   }
 }
 
+interface PersonQueueSummary {
+  personKey: string;
+  personPseudo: string;
+  totalCount: number;
+  pendingCount: number;
+  latestAt: string;
+}
+
+function buildPersonQueues(tasks: AnonymizedTask[]): PersonQueueSummary[] {
+  const map = new Map<string, PersonQueueSummary>();
+  tasks.forEach((t) => {
+    const existing = map.get(t.personKey);
+    const isPending = t.status !== 'completed' ? 1 : 0;
+    if (!existing) {
+      map.set(t.personKey, {
+        personKey: t.personKey,
+        personPseudo: t.personPseudo,
+        totalCount: 1,
+        pendingCount: isPending,
+        latestAt: t.createdAt || '',
+      });
+    } else {
+      existing.totalCount += 1;
+      existing.pendingCount += isPending;
+      if ((t.createdAt || '') > existing.latestAt) {
+        existing.latestAt = t.createdAt || '';
+      }
+    }
+  });
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.pendingCount !== b.pendingCount) return b.pendingCount - a.pendingCount;
+    return b.latestAt.localeCompare(a.latestAt);
+  });
+}
+
 function renderTaskCard(task: AnonymizedTask): string {
   const draft = state.drafts[task.id] || {
     rawTranscript: task.rawTranscript,
@@ -451,6 +722,9 @@ function renderTaskCard(task: AnonymizedTask): string {
   const audioSrc = task.audioDataUrl || task.audioUrl || '';
   const isCompleted = task.status === 'completed';
   const isSaving = state.savingIds.has(task.id);
+  const msgs = state.messagesByTask[task.id] || [];
+  const chatOpen = state.openChatIds.has(task.id);
+  const chatDraft = state.chatDrafts[task.id] || '';
 
   const badgeHtml =
     task.status === 'completed'
@@ -464,27 +738,47 @@ function renderTaskCard(task: AnonymizedTask): string {
       isCompleted ? 'border-emerald-200' : 'border-amber-200'
     } shadow-sm p-4 space-y-3" data-task-card="${escapeHtml(task.id)}">
       <div class="flex flex-wrap items-start justify-between gap-2">
-        <div class="space-y-0.5 min-w-0">
+        <div class="space-y-1 min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900 text-amber-300 text-[11px] font-bold">
+              <i class="fa-solid fa-user-secret text-[10px]"></i>
+              ${escapeHtml(task.personPseudo)}
+            </span>
             <span class="font-bold text-slate-900 text-sm">${escapeHtml(task.questionContext)}</span>
             ${badgeHtml}
           </div>
           <p class="text-[11px] text-slate-500">
-            Reçu le ${escapeHtml(formatDateFr(task.createdAt))} · Durée : ${task.durationSec || 0}s · Ticket anonymisé
+            Reçu le ${escapeHtml(formatDateFr(task.createdAt))} · Durée : ${task.durationSec || 0}s · Pseudonyme uniquement
           </p>
         </div>
-        ${
-          task.status === 'pending'
-            ? `<button
-                type="button"
-                data-claim-task="${escapeHtml(task.id)}"
-                ${isSaving ? 'disabled' : ''}
-                class="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-bold"
-              >
-                <i class="fa-solid fa-hand mr-1"></i> Prendre en charge
-              </button>`
-            : ''
-        }
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            data-toggle-chat="${escapeHtml(task.id)}"
+            class="px-3 py-1.5 rounded-xl text-xs font-bold border ${
+              chatOpen
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+            }"
+          >
+            <i class="fa-solid fa-comments mr-1"></i>
+            <span data-interp-chat-count="${escapeHtml(task.id)}">${
+              msgs.length > 0 ? `${msgs.length} msg` : `Discuter avec ${escapeHtml(task.personPseudo)}`
+            }</span>
+          </button>
+          ${
+            task.status === 'pending'
+              ? `<button
+                  type="button"
+                  data-claim-task="${escapeHtml(task.id)}"
+                  ${isSaving ? 'disabled' : ''}
+                  class="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  <i class="fa-solid fa-hand mr-1"></i> Prendre en charge
+                </button>`
+              : ''
+          }
+        </div>
       </div>
 
       ${
@@ -527,6 +821,41 @@ function renderTaskCard(task: AnonymizedTask): string {
               <i class="fa-solid fa-shield-check mr-1 text-emerald-600"></i>
               Audio temporaire purgé après validation de l&apos;interprétation.
             </div>`
+      }
+
+      ${
+        chatOpen
+          ? `<div class="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-extrabold text-indigo-900 flex items-center gap-1.5">
+                  <i class="fa-solid fa-comments text-indigo-600"></i>
+                  Conversation directe avec ${escapeHtml(task.personPseudo)} (pseudonyme uniquement)
+                </span>
+              </div>
+              <div
+                data-interp-chat-list="${escapeHtml(task.id)}"
+                class="max-h-44 overflow-y-auto space-y-1.5 p-2 rounded-lg bg-slate-50 border border-slate-200"
+              >
+                ${buildChatMessagesHtml(task.id, task.personPseudo)}
+              </div>
+              <div class="flex gap-1.5">
+                <input
+                  type="text"
+                  data-interp-chat-input="${escapeHtml(task.id)}"
+                  value="${escapeHtml(chatDraft)}"
+                  placeholder="Écrire à ${escapeHtml(task.personPseudo)} (ex: précision sur un mot)..."
+                  class="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+                />
+                <button
+                  type="button"
+                  data-interp-chat-send="${escapeHtml(task.id)}"
+                  class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shrink-0"
+                >
+                  <i class="fa-solid fa-paper-plane mr-1"></i> Envoyer
+                </button>
+              </div>
+            </div>`
+          : ''
       }
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -621,15 +950,18 @@ function render(): void {
 
   if (!state.user) {
     root.innerHTML = `
-      <div class="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-amber-50 via-white to-slate-100">
-        <div class="w-full max-w-md bg-white rounded-3xl shadow-xl border border-amber-200 p-6 sm:p-8 space-y-5">
+      <div class="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-slate-950 via-slate-900 to-amber-950">
+        <div class="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-amber-300/60 p-6 sm:p-8 space-y-5">
           <div class="text-center space-y-2">
-            <div class="w-12 h-12 mx-auto rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center text-xl">
-              <i class="fa-solid fa-headset"></i>
-            </div>
+            <img
+              src="${BRAND_LOGO_URL}"
+              alt="MedObs Logo"
+              referrerpolicy="no-referrer"
+              class="w-16 h-16 mx-auto rounded-2xl object-cover border-2 border-amber-400/80 shadow-lg bg-slate-950"
+            />
             <h1 class="text-xl font-extrabold text-slate-900">MedObs — Espace Interprète</h1>
             <p class="text-xs text-slate-500 leading-relaxed">
-              Portail strictement cloisonné réservé aux interprètes agréés. Aucun dossier patient ni identité nominative n&apos;est accessible ici.
+              Portail cloisonné réservé aux interprètes agréés et comptes mixtes. Files classées par pseudonyme uniquement, sans aucune identité patient.
             </p>
           </div>
 
@@ -669,7 +1001,7 @@ function render(): void {
           </form>
 
           <div class="pt-3 border-t border-slate-100 text-center text-[11px] text-slate-500">
-            Vous êtes praticien hospitalier ? <a href="/" class="text-sky-700 font-bold hover:underline">Accéder à MedObs Clinique</a>
+            Vous êtes praticien hospitalier ? <a href="/" class="text-amber-700 font-bold hover:underline">Accéder à MedObs Clinique</a>
           </div>
         </div>
       </div>
@@ -690,12 +1022,13 @@ function render(): void {
     const isRejected = state.status === 'rejected';
     root.innerHTML = `
       <div class="min-h-screen flex items-center justify-center p-4 bg-slate-50">
-        <div class="w-full max-w-md bg-white rounded-3xl shadow-lg border border-slate-200 p-6 space-y-4 text-center">
-          <div class="w-12 h-12 mx-auto rounded-2xl ${
-            isRejected ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'
-          } flex items-center justify-center text-xl">
-            <i class="fa-solid ${isRejected ? 'fa-ban' : 'fa-hourglass-half'}"></i>
-          </div>
+        <div class="w-full max-w-md bg-white rounded-3xl shadow-lg border border-amber-200 p-6 space-y-4 text-center">
+          <img
+            src="${BRAND_LOGO_URL}"
+            alt="MedObs Logo"
+            referrerpolicy="no-referrer"
+            class="w-14 h-14 mx-auto rounded-2xl object-cover border-2 border-amber-400/70 shadow-md bg-slate-950"
+          />
           <h1 class="text-lg font-extrabold text-slate-900">
             ${isRejected ? 'Accès refusé' : "Compte en attente d'approbation"}
           </h1>
@@ -703,7 +1036,7 @@ function render(): void {
             ${
               isRejected
                 ? 'Votre demande d’accès interprète n’a pas été approuvée par l’administrateur.'
-                : 'Votre compte doit être validé avec le rôle « Interprète » par l’administrateur avant d’accéder aux extraits vocaux.'
+                : 'Votre compte doit être validé avec la nature « Interprète » ou « Les deux » par l’administrateur avant d’accéder aux extraits vocaux.'
             }
           </p>
           <div class="flex flex-wrap gap-2 justify-center pt-2">
@@ -727,16 +1060,19 @@ function render(): void {
     return;
   }
 
-  if (state.role !== 'interprete' && state.role !== 'admin') {
+  if (!isAuthorizedInterpreterPortal()) {
     root.innerHTML = `
       <div class="min-h-screen flex items-center justify-center p-4 bg-slate-50">
         <div class="w-full max-w-md bg-white rounded-3xl shadow-lg border border-slate-200 p-6 space-y-4 text-center">
-          <div class="w-12 h-12 mx-auto rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center text-xl">
-            <i class="fa-solid fa-user-doctor"></i>
-          </div>
+          <img
+            src="${BRAND_LOGO_URL}"
+            alt="MedObs Logo"
+            referrerpolicy="no-referrer"
+            class="w-14 h-14 mx-auto rounded-2xl object-cover border-2 border-amber-400/70 shadow-md bg-slate-950"
+          />
           <h1 class="text-lg font-extrabold text-slate-900">Portail réservé aux interprètes</h1>
           <p class="text-xs text-slate-600 leading-relaxed">
-            Votre compte est approuvé avec le rôle <strong>${escapeHtml(state.role)}</strong>. Utilisez l&apos;interface clinique principale MedObs.
+            Votre compte est approuvé avec la nature <strong>Étudiant uniquement</strong>. Utilisez l&apos;interface clinique principale MedObs ou demandez à l&apos;administrateur la nature « Les deux ».
           </p>
           <div class="flex flex-wrap gap-2 justify-center pt-2">
             <a href="/" class="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold">
@@ -756,32 +1092,59 @@ function render(): void {
     return;
   }
 
-  const todoTasks = state.tasks.filter((t) => t.status !== 'completed');
-  const doneTasks = state.tasks.filter((t) => t.status === 'completed');
+  const personQueues = buildPersonQueues(state.tasks);
+  const personFilteredTasks =
+    state.selectedPersonKey === 'all'
+      ? state.tasks
+      : state.tasks.filter((t) => t.personKey === state.selectedPersonKey);
+  const todoTasks = personFilteredTasks.filter((t) => t.status !== 'completed');
+  const doneTasks = personFilteredTasks.filter((t) => t.status === 'completed');
   const displayed = state.activeTab === 'todo' ? todoTasks : doneTasks;
+
+  const accountTypeLabel = state.role === 'admin' ? 'Administrateur' : 'Utilisateur standard';
+  const natureLabel =
+    state.accountNature === 'les_deux'
+      ? 'Étudiant & Interprète'
+      : 'Interprète MG ↔ FR';
 
   root.innerHTML = `
     <div class="min-h-screen flex flex-col bg-slate-50">
-      <header class="bg-amber-800 text-white shadow-sm sticky top-0 z-30">
-        <div class="max-w-5xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2.5">
-            <div class="w-9 h-9 rounded-xl bg-amber-700 flex items-center justify-center text-base">
-              <i class="fa-solid fa-headset"></i>
-            </div>
-            <div>
-              <h1 class="text-sm sm:text-base font-extrabold leading-tight">MedObs · Espace Interprète Cloisonné</h1>
-              <p class="text-[11px] text-amber-100">
-                ${escapeHtml(state.displayName)} · Rôle : ${escapeHtml(state.role)} · Extraits anonymisés uniquement
+      <header class="bg-slate-950 text-white shadow-md sticky top-0 z-30 border-b border-amber-500/30">
+        <div class="max-w-5xl mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-3 min-w-0">
+            <img
+              src="${BRAND_LOGO_URL}"
+              alt="MedObs Logo"
+              referrerpolicy="no-referrer"
+              class="w-10 h-10 rounded-xl object-cover border border-amber-400/70 shadow-sm shrink-0 bg-slate-950"
+            />
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h1 class="text-sm sm:text-base font-extrabold leading-tight text-amber-100">MedObs · Espace Interprète</h1>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                  ${escapeHtml(accountTypeLabel)} · ${escapeHtml(natureLabel)}
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-300 truncate">
+                ${escapeHtml(state.pseudoOnly)} · Files classées par pseudonyme uniquement
               </p>
             </div>
           </div>
           <div class="flex items-center gap-2">
+            <button
+              id="interprete-theme-btn"
+              type="button"
+              class="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-amber-200 text-xs font-bold"
+              title="Basculer thème Obsidian & Or / Clair"
+            >
+              <i class="fa-solid ${state.isDarkTheme ? 'fa-sun' : 'fa-moon'}"></i>
+            </button>
             ${
-              state.role === 'admin'
-                ? '<a href="/" class="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-600 text-xs font-bold"><i class="fa-solid fa-shield-halved mr-1"></i> Retour Admin</a>'
+              canReturnToClinicalApp()
+                ? '<a href="/" class="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold"><i class="fa-solid fa-hospital mr-1"></i> MedObs Clinique</a>'
                 : ''
             }
-            <button id="interprete-logout-btn" type="button" class="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold">
+            <button id="interprete-logout-btn" type="button" class="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold">
               <i class="fa-solid fa-right-from-bracket mr-1"></i> Déconnexion
             </button>
           </div>
@@ -789,26 +1152,68 @@ function render(): void {
       </header>
 
       <main class="flex-1 max-w-5xl w-full mx-auto px-4 py-5 space-y-4">
-        <div class="bg-white rounded-2xl border border-amber-200 p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div class="space-y-0.5 text-xs text-slate-600">
-            <p class="font-bold text-slate-900">
-              <i class="fa-solid fa-lock text-amber-600 mr-1"></i> Cloisonnement actif (traitement en différé)
-            </p>
-            <p>
-              Vous ne consultez que les extraits vocaux envoyés manuellement par les praticiens, sans aucune donnée d&apos;identité patient.
-            </p>
+        <div class="bg-white rounded-2xl border border-amber-200 p-4 space-y-3 shadow-sm">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="space-y-0.5 text-xs text-slate-600">
+              <p class="font-bold text-slate-900">
+                <i class="fa-solid fa-user-secret text-amber-600 mr-1"></i> Files par personne (pseudonyme uniquement)
+              </p>
+              <p>
+                Sélectionnez une personne par son pseudonyme pour traiter ses extraits audio et converser en direct avec elle.
+              </p>
+            </div>
+            <div class="flex rounded-xl bg-slate-100 p-1 gap-1 text-xs">
+              <button type="button" data-queue-tab="todo" class="px-3.5 py-1.5 rounded-lg font-bold ${
+                state.activeTab === 'todo' ? 'bg-white text-amber-800 shadow-sm' : 'text-slate-600'
+              }">
+                À traiter (${todoTasks.length})
+              </button>
+              <button type="button" data-queue-tab="done" class="px-3.5 py-1.5 rounded-lg font-bold ${
+                state.activeTab === 'done' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'
+              }">
+                Terminés (${doneTasks.length})
+              </button>
+            </div>
           </div>
-          <div class="flex rounded-xl bg-slate-100 p-1 gap-1 text-xs">
-            <button type="button" data-queue-tab="todo" class="px-3.5 py-1.5 rounded-lg font-bold ${
-              state.activeTab === 'todo' ? 'bg-white text-amber-800 shadow-sm' : 'text-slate-600'
-            }">
-              À traiter (${todoTasks.length})
+
+          <div class="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100">
+            <button
+              type="button"
+              data-person-queue="all"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                state.selectedPersonKey === 'all'
+                  ? 'bg-slate-900 text-amber-300 border-amber-500/60 shadow-sm'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }"
+            >
+              <span>Toutes les personnes</span>
+              <span class="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-700 text-[10px]">${
+                state.tasks.filter((t) => t.status !== 'completed').length
+              }</span>
             </button>
-            <button type="button" data-queue-tab="done" class="px-3.5 py-1.5 rounded-lg font-bold ${
-              state.activeTab === 'done' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'
-            }">
-              Terminés (${doneTasks.length})
-            </button>
+            ${personQueues
+              .map(
+                (pq) => `<button
+                  type="button"
+                  data-person-queue="${escapeHtml(pq.personKey)}"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    state.selectedPersonKey === pq.personKey
+                      ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                      : 'bg-white text-slate-800 border-slate-200 hover:border-amber-300'
+                  }"
+                >
+                  <i class="fa-solid fa-user-secret text-[10px]"></i>
+                  <span>${escapeHtml(pq.personPseudo)}</span>
+                  <span class="px-1.5 py-0.2 rounded-full text-[10px] ${
+                    pq.pendingCount > 0
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-emerald-100 text-emerald-800'
+                  }">
+                    ${pq.pendingCount > 0 ? `${pq.pendingCount} att.` : `${pq.totalCount}`}
+                  </span>
+                </button>`
+              )
+              .join('')}
           </div>
         </div>
 
@@ -825,8 +1230,8 @@ function render(): void {
             ? `<div class="p-8 rounded-2xl bg-white border border-dashed border-slate-300 text-center text-slate-500 text-xs">
                 ${
                   state.activeTab === 'todo'
-                    ? 'Aucun extrait vocal en attente dans la file pour le moment.'
-                    : 'Aucune interprétation validée récemment.'
+                    ? 'Aucun extrait vocal en attente dans cette file pour le moment.'
+                    : 'Aucune interprétation validée dans cette file.'
                 }
               </div>`
             : `<div class="space-y-4">${displayed.map(renderTaskCard).join('')}</div>`
@@ -840,6 +1245,10 @@ function render(): void {
     void handleSignOut();
   });
 
+  document.getElementById('interprete-theme-btn')?.addEventListener('click', () => {
+    toggleTheme();
+  });
+
   root.querySelectorAll<HTMLButtonElement>('[data-queue-tab]').forEach((btn) => {
     btn.onclick = () => {
       const tab = btn.dataset.queueTab as 'todo' | 'done';
@@ -847,6 +1256,48 @@ function render(): void {
         state.activeTab = tab;
         render();
       }
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-person-queue]').forEach((btn) => {
+    btn.onclick = () => {
+      const pk = btn.dataset.personQueue || 'all';
+      state.selectedPersonKey = pk;
+      render();
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-toggle-chat]').forEach((btn) => {
+    btn.onclick = () => {
+      const taskId = btn.dataset.toggleChat;
+      if (!taskId) return;
+      if (state.openChatIds.has(taskId)) {
+        state.openChatIds.delete(taskId);
+      } else {
+        state.openChatIds.add(taskId);
+      }
+      render();
+    };
+  });
+
+  root.querySelectorAll<HTMLInputElement>('[data-interp-chat-input]').forEach((inp) => {
+    inp.oninput = () => {
+      const taskId = inp.dataset.interpChatInput;
+      if (taskId) state.chatDrafts[taskId] = inp.value;
+    };
+    inp.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        const taskId = inp.dataset.interpChatInput;
+        if (taskId) void sendInterpreterChatMessage(taskId);
+      }
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-interp-chat-send]').forEach((btn) => {
+    btn.onclick = () => {
+      const taskId = btn.dataset.interpChatSend;
+      if (taskId) void sendInterpreterChatMessage(taskId);
     };
   });
 
@@ -870,12 +1321,6 @@ function render(): void {
       const rate = Number(btn.dataset.speedRate || '1');
       if (!taskId || Number.isNaN(rate)) return;
       state.playbackSpeeds[taskId] = rate;
-      const audioEl = root.querySelector<HTMLAudioElement>(
-        `audio[data-audio-task="${CSS.escape(taskId)}"]`
-      );
-      if (audioEl) {
-        audioEl.playbackRate = rate;
-      }
       render();
       const refreshedAudio = root.querySelector<HTMLAudioElement>(
         `audio[data-audio-task="${CSS.escape(taskId)}"]`

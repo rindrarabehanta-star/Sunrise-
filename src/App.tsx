@@ -70,6 +70,7 @@ import {
   handleSignUp,
   handleUpdateDisplayName,
   handleUpdateRecoveryEmail,
+  handleUpdateRequestedNature,
   handleUpdateStudentOrigin,
   openAccountModal,
   refreshCurrentUserAccessStatus,
@@ -147,12 +148,17 @@ export default function App() {
       {/* ÉCRAN DE CONNEXION / INSCRIPTION */}
       <div
         id="auth-screen"
-        className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-medical-900 via-medical-700 to-slate-900"
+        className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-[#090b10] via-[#141926] to-[#1f160a]"
       >
-        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 sm:p-8 space-y-6">
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-amber-500/20 p-6 sm:p-8 space-y-6">
           <div className="text-center space-y-2">
-            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-medical-100 text-medical-700 text-2xl shadow-inner">
-              <i className="fa-solid fa-brain" />
+            <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl overflow-hidden border-2 border-amber-400/75 shadow-lg bg-slate-950 mx-auto">
+              <img
+                src="/assets/aistudio/Gemini_Generated_Image_j8creuj8creuj8cr_0e5aae6b.jpeg"
+                alt="Logo MedObs"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
             </div>
             <h1 className="text-2xl font-bold text-slate-900 tracking-tight">MedObs</h1>
             <p className="text-xs sm:text-sm text-slate-500">
@@ -219,15 +225,16 @@ export default function App() {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Rôle demandé (inscription)
+                  Nature du compte (inscription)
                 </label>
                 <select
                   id="auth-requested-role"
-                  defaultValue="praticien"
+                  defaultValue="etudiant"
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-semibold focus:ring-2 focus:ring-medical-500 outline-none"
                 >
-                  <option value="praticien">Étudiant / Praticien</option>
-                  <option value="interprete">Interprète MG ↔ FR (espace dédié)</option>
+                  <option value="etudiant">Étudiant / Praticien uniquement</option>
+                  <option value="interprete">Interprète MG ↔ FR uniquement</option>
+                  <option value="les_deux">Les deux (Étudiant &amp; Interprète)</option>
                 </select>
               </div>
             </div>
@@ -311,11 +318,16 @@ export default function App() {
       {/* ÉCRAN D'ATTENTE D'APPROBATION ADMINISTRATEUR */}
       <div
         id="pending-approval-screen"
-        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-slate-900 via-medical-900 to-slate-900"
+        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-[#090b10] via-[#141926] to-[#1f160a]"
       >
-        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5 text-center">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 text-2xl shadow-inner">
-            <i className="fa-solid fa-hourglass-half" />
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-amber-500/20 p-6 sm:p-8 space-y-5 text-center">
+          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl overflow-hidden border-2 border-amber-400/75 shadow-lg bg-slate-950 mx-auto">
+            <img
+              src="/assets/aistudio/Gemini_Generated_Image_j8creuj8creuj8cr_0e5aae6b.jpeg"
+              alt="MedObs"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
           </div>
           <div className="space-y-2">
             <h2 id="pending-approval-title" className="text-xl font-extrabold text-slate-900">
@@ -368,11 +380,16 @@ export default function App() {
       {/* ÉCRAN D'ISOLATION POUR COMPTE INTERPRÈTE */}
       <div
         id="interpreter-redirect-screen"
-        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-amber-950 via-slate-900 to-slate-900"
+        className="hidden min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-[#090b10] via-[#1a1510] to-[#090b10]"
       >
-        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5 text-center">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 text-2xl shadow-inner">
-            <i className="fa-solid fa-headset" />
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-amber-500/25 p-6 sm:p-8 space-y-5 text-center">
+          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl overflow-hidden border-2 border-amber-400/75 shadow-lg bg-slate-950 mx-auto">
+            <img
+              src="/assets/aistudio/Gemini_Generated_Image_j8creuj8creuj8cr_0e5aae6b.jpeg"
+              alt="MedObs Interprète"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
           </div>
           <div className="space-y-2">
             <h2 className="text-xl font-extrabold text-slate-900">
@@ -403,17 +420,28 @@ export default function App() {
       {/* APPLICATION PRINCIPALE */}
       <div id="app-container" className="hidden min-h-screen flex flex-col pb-24">
         {/* Top Header */}
-        <header className="bg-medical-700 text-white sticky top-0 z-30 shadow-md">
+        <header className="medobs-header bg-medical-700 text-white sticky top-0 z-30 shadow-md">
           <div className="max-w-5xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
-              <i className="fa-solid fa-hospital-user text-xl text-sky-200 shrink-0" />
-              <div className="truncate">
+              <img
+                src="/assets/aistudio/Gemini_Generated_Image_j8creuj8creuj8cr_0e5aae6b.jpeg"
+                alt="MedObs"
+                referrerPolicy="no-referrer"
+                className="w-9 h-9 rounded-xl object-cover border border-amber-400/75 shadow-sm shrink-0 bg-slate-950"
+              />
+              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                 <span className="font-bold text-sm sm:text-base tracking-tight">MedObs</span>
                 <span
                   id="sync-status"
-                  className="ml-2 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-100 font-medium"
+                  className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-100 font-medium"
                 >
                   Actif
+                </span>
+                <span
+                  id="header-role-pill"
+                  className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/15 text-sky-100 border border-white/20"
+                >
+                  Utilisateur
                 </span>
               </div>
             </div>
@@ -594,11 +622,11 @@ export default function App() {
                     href="/interprete.html"
                     onClick={() => toggleHeaderToolsMenu(false)}
                     className="hidden w-full text-left px-3 py-2 hover:bg-amber-50 text-amber-900 font-bold text-xs flex items-center justify-between gap-2 transition"
-                    title="Accès direct Admin à l'interface dédiée des interprètes"
+                    title="Ouvrir l'interface dédiée des interprètes"
                   >
                     <span className="flex items-center gap-2.5 min-w-0">
                       <i className="fa-solid fa-headset text-amber-600 w-4 text-center shrink-0" />
-                      <span>Espace Interprète (Accès Admin)</span>
+                      <span>Espace Interprète MG ↔ FR</span>
                     </span>
                     <i className="fa-solid fa-arrow-up-right-from-square text-[10px] text-amber-600 shrink-0" />
                   </a>
@@ -3503,7 +3531,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="p-3 rounded-xl bg-slate-50 border space-y-1">
+          <div className="p-3 rounded-xl bg-slate-50 border space-y-2">
             <div className="text-[11px] text-slate-500">Connecté en tant que :</div>
             <div id="account-current-email" className="font-bold text-slate-800 text-xs break-all">
               —
@@ -3511,7 +3539,63 @@ export default function App() {
             <div id="account-current-matricule" className="font-mono text-[11px] font-bold text-medical-700">
               Matricule : —
             </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span
+                id="account-type-badge"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 border border-sky-200"
+              >
+                Utilisateur simple
+              </span>
+              <span
+                id="account-nature-badge"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-200"
+              >
+                Nature : Étudiant / Praticien
+              </span>
+              <span
+                id="account-status-badge"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+              >
+                Statut
+              </span>
+            </div>
             <div id="account-current-uid" className="font-mono text-[10px] text-slate-400 break-all" />
+            <div id="account-interpreter-portal-wrap" className="hidden pt-1">
+              <a
+                href="/interprete.html"
+                className="w-full py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-2 transition touch-btn"
+              >
+                <i className="fa-solid fa-headset" />
+                <span>Ouvrir l&apos;Espace Interprète MG ↔ FR</span>
+              </a>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t pt-3">
+            <label className="font-bold text-slate-700 block">
+              Nature du compte (Étudiant, Interprète ou Les deux)
+            </label>
+            <div className="flex gap-2">
+              <select
+                id="account-requested-nature"
+                defaultValue="etudiant"
+                className="flex-1 p-2 border rounded-lg bg-slate-50 font-semibold"
+              >
+                <option value="etudiant">Étudiant / Praticien uniquement</option>
+                <option value="interprete">Interprète MG ↔ FR uniquement</option>
+                <option value="les_deux">Les deux (Étudiant &amp; Interprète)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleUpdateRequestedNature()}
+                className="px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold touch-btn"
+              >
+                Enregistrer
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Pour un utilisateur standard, toute modification de nature est soumise à validation de l&apos;administrateur.
+            </p>
           </div>
 
           <div className="space-y-2 border-t pt-3">

@@ -19,13 +19,16 @@ import {
   formatPseudoMatriculeLabel,
   getAccountProfile,
   getActiveUserId,
+  getCurrentAccountNature,
   getCurrentAuthorLabel,
   getCurrentStudentOrigin,
+  getCurrentUserPseudoOnly,
   getFirebaseIdToken,
   initFirebaseAuth,
   isCurrentUserAiEnabled,
   isCurrentUserApprovedAdmin,
   isCurrentUserApprovedClinical,
+  isCurrentUserInterpreterPortalAllowed,
   isOfflineMode,
   isUserCurrentlyOnline,
   saveStageProfileToLocalAndCloud,
@@ -2557,10 +2560,10 @@ function applyTheme(dark: boolean): void {
   const icon = $('header-theme-icon');
   if (icon) {
     icon.className = dark
-      ? 'fa-solid fa-sun text-amber-500 w-4 text-center'
-      : 'fa-solid fa-moon text-indigo-600 w-4 text-center';
+      ? 'fa-solid fa-sun text-amber-400 w-4 text-center'
+      : 'fa-solid fa-moon text-amber-600 w-4 text-center';
   }
-  setText('header-theme-label', dark ? 'Passer en thème clair' : 'Passer en thème sombre');
+  setText('header-theme-label', dark ? 'Passer en thème clair' : 'Thème Obsidian & Or');
 }
 
 export function toggleThemeMode(): void {
@@ -2703,6 +2706,9 @@ export function initMedObsApp(): void {
     getActiveUid: getActiveUserId,
     isOffline: isOfflineMode,
     getStudentOrigin: getCurrentStudentOrigin,
+    getAccountNature: getCurrentAccountNature,
+    getPseudo: getCurrentUserPseudoOnly,
+    canOpenInterpreterPortal: isCurrentUserInterpreterPortalAllowed,
     isAdmin: isCurrentUserApprovedAdmin,
     isAiEnabled: isCurrentUserAiEnabled,
     getIdToken: getFirebaseIdToken,

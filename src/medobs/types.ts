@@ -344,6 +344,8 @@ export interface UserTemplate {
 
 export type UserRole = 'praticien' | 'interprete' | 'admin';
 
+export type AccountNature = 'etudiant' | 'interprete' | 'les_deux';
+
 export type AccountStatus = 'pending' | 'approved' | 'rejected';
 
 export type StudentOrigin = 'malagasy' | 'etranger';
@@ -364,9 +366,20 @@ export interface InterpretationTask {
   nuanceNotes: string;
   status: InterpretationTaskStatus;
   createdBy: string;
+  createdByPseudo?: string;
   createdAt: string;
   completedBy?: string;
   completedAt?: string;
+}
+
+export interface InterpretationTaskMessage {
+  id: string;
+  senderUid: string;
+  senderPseudo: string;
+  senderSide: 'interprete' | 'etudiant';
+  text: string;
+  createdAt: string;
+  createdAtMs: number;
 }
 
 export interface AccountProfile {
@@ -376,10 +389,12 @@ export interface AccountProfile {
   backupEmail: string;
   mode: string;
   role?: UserRole;
+  accountNature?: AccountNature;
   status?: AccountStatus;
   aiEnabled?: boolean;
   studentOrigin?: StudentOrigin;
   requestedRole?: RequestedAccessRole;
+  requestedNature?: AccountNature;
   currentStageId?: StageId | '';
   currentStageName?: string;
   currentStageSubPole?: PediatrieSubPole | '';
@@ -458,6 +473,7 @@ export interface FriendUser {
   email: string;
   backupEmail?: string;
   role?: UserRole;
+  accountNature?: AccountNature;
   status?: AccountStatus;
   studentOrigin?: StudentOrigin;
   isOnline?: boolean;

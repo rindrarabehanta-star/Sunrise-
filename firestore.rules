@@ -43,12 +43,20 @@ service cloud.firestore {
     }
 
     function isInterpreter() {
-      return isApproved() && userDocExists() && getUserDoc().role == 'interprete';
+      return isApproved() && userDocExists() && (
+        getUserDoc().role == 'interprete'
+        || getUserDoc().role == 'admin'
+        || getUserDoc().get('accountNature', 'etudiant') in ['interprete', 'les_deux']
+      );
     }
 
     function isClinicalStaff() {
       return isAdmin()
-        || (isApproved() && userDocExists() && (getUserDoc().role == 'praticien' || getUserDoc().role == 'admin'));
+        || (isApproved() && userDocExists() && (
+          getUserDoc().role == 'praticien'
+          || getUserDoc().role == 'admin'
+          || getUserDoc().get('accountNature', 'etudiant') in ['etudiant', 'les_deux']
+        ));
     }
 
     function isValidRole(role) {
@@ -57,6 +65,10 @@ service cloud.firestore {
 
     function isValidStatus(status) {
       return status in ['pending', 'approved', 'rejected'];
+    }
+
+    function isValidAccountNature(nature) {
+      return nature in ['etudiant', 'interprete', 'les_deux'];
     }
 
     function isValidUserCreate(uid) {
@@ -68,6 +80,8 @@ service cloud.firestore {
         && d.createdAt is string && d.createdAt.size() <= 64
         && (!('studentOrigin' in d) || d.studentOrigin in ['malagasy', 'etranger'])
         && (!('requestedRole' in d) || d.requestedRole in ['praticien', 'interprete'])
+        && (!('requestedNature' in d) || isValidAccountNature(d.requestedNature))
+        && (!('accountNature' in d) || d.accountNature == 'etudiant' || (isVerifiedBootstrapAdmin() && isValidAccountNature(d.accountNature)))
         && (!('aiEnabled' in d) || d.aiEnabled == false || (isVerifiedBootstrapAdmin() && d.aiEnabled is bool))
         && (
           (d.role == 'praticien' && d.status == 'pending')
@@ -80,6 +94,8 @@ service cloud.firestore {
       return (!('uid' in d) || d.uid == uid)
         && d.role == resource.data.role
         && d.status == resource.data.status
+        && (!('accountNature' in d) || d.accountNature == resource.data.get('accountNature', 'etudiant'))
+        && (!('requestedNature' in d) || isValidAccountNature(d.requestedNature))
         && (!('aiEnabled' in d) || d.aiEnabled == resource.data.get('aiEnabled', false))
         && (!('email' in d) || (d.email is string && d.email.size() <= 200))
         && (!('matricule' in d) || (d.matricule is string && d.matricule.size() <= 40))
@@ -93,6 +109,7 @@ service cloud.firestore {
       return (!('uid' in resource.data) || d.uid == resource.data.uid)
         && d.role is string && isValidRole(d.role)
         && d.status is string && isValidStatus(d.status)
+        && (!('accountNature' in d) || isValidAccountNature(d.accountNature))
         && (!('aiEnabled' in d) || d.aiEnabled is bool)
         && (!('reviewedBy' in d) || (d.reviewedBy is string && d.reviewedBy.size() <= 160))
         && (!('reviewedAt' in d) || (d.reviewedAt is string && d.reviewedAt.size() <= 64));
@@ -106,6 +123,7 @@ service cloud.firestore {
         && d.mimeType is string && d.mimeType.size() <= 100
         && d.durationSec is number && d.durationSec >= 0 && d.durationSec <= 120
         && d.createdAt is string && d.createdAt.size() <= 64
+        && (!('createdByPseudo' in d) || (d.createdByPseudo is string && d.createdByPseudo.size() <= 80))
         && (!('audioDataUrl' in d) || (d.audioDataUrl is string && d.audioDataUrl.size() <= 800000))
         && (!('audioUrl' in d) || (d.audioUrl is string && d.audioUrl.size() <= 2000))
         && (!('rawTranscript' in d) || (d.rawTranscript is string && d.rawTranscript.size() <= 5000))
@@ -117,6 +135,7 @@ service cloud.firestore {
       let d = request.resource.data;
       return d.createdBy == resource.data.createdBy
         && d.createdAt == resource.data.createdAt
+        && (!('createdByPseudo' in resource.data) || d.createdByPseudo == resource.data.createdByPseudo)
         && d.status in ['pending', 'in_progress', 'completed']
         && (!('rawTranscript' in d) || (d.rawTranscript is string && d.rawTranscript.size() <= 8000))
         && (!('translation' in d) || (d.translation is string && d.translation.size() <= 8000))
@@ -245,6 +264,32 @@ service cloud.firestore {
         isAdmin()
         || (isClinicalStaff() && resource.data.createdBy == request.auth.uid)
       );
+
+      match /messages/{msgId} {
+        allow read: if isValidId(taskId) && isValidId(msgId) && (
+          isInterpreter()
+          || isAdmin()
+          || (isClinicalStaff() && get(/databases/$(database)/documents/interpretation_tasks/$(taskId)).data.createdBy == request.auth.uid)
+        );
+
+        allow create: if isValidId(taskId) && isValidId(msgId)
+          && (
+            isInterpreter()
+            || isAdmin()
+            || (isClinicalStaff() && get(/databases/$(database)/documents/interpretation_tasks/$(taskId)).data.createdBy == request.auth.uid)
+          )
+          && request.resource.data.senderUid == request.auth.uid
+          && request.resource.data.senderPseudo is string
+          && request.resource.data.senderPseudo.size() >= 1
+          && request.resource.data.senderPseudo.size() <= 80
+          && request.resource.data.senderSide in ['interprete', 'etudiant']
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 2000
+          && request.resource.data.createdAt is string
+          && request.resource.data.createdAt.size() <= 64
+          && request.resource.data.createdAtMs is number;
+      }
     }
 
     // ===============================================================

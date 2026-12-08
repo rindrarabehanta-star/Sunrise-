@@ -21,6 +21,7 @@ import {
 } from './firebase-auth';
 import { refreshMessengerPresence, startDirectMessageWithMember } from './messenger';
 import type {
+  AccountNature,
   AccountStatus,
   FriendUser,
   MessengerConversation,
@@ -137,6 +138,15 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
     rawRole === 'admin' || rawRole === 'interprete' || rawRole === 'praticien'
       ? (rawRole as UserRole)
       : undefined;
+  const rawNature = String(data.accountNature || '').trim();
+  const accountNature: AccountNature =
+    rawNature === 'etudiant' || rawNature === 'interprete' || rawNature === 'les_deux'
+      ? (rawNature as AccountNature)
+      : role === 'interprete'
+      ? 'interprete'
+      : role === 'admin'
+      ? 'les_deux'
+      : 'etudiant';
   const rawStatus = String(data.status || '').trim();
   const status: AccountStatus | undefined =
     rawStatus === 'approved' || rawStatus === 'pending' || rawStatus === 'rejected'
@@ -156,6 +166,7 @@ function normalizeUserDoc(uid: string, data: Record<string, unknown>): FriendUse
     email: email && !email.endsWith('@medobs.local') ? email : backupEmail || email,
     backupEmail,
     role,
+    accountNature,
     status,
     studentOrigin,
     isOnline: Boolean(data.isOnline),
@@ -203,7 +214,13 @@ export function getDirectoryUsersSnapshot(): FriendUser[] {
 
 export function getDirectoryInterpreters(): FriendUser[] {
   return getAllKnownUsers()
-    .filter((u) => u.role === 'interprete' && u.status === 'approved')
+    .filter(
+      (u) =>
+        u.status === 'approved' &&
+        (u.role === 'interprete' ||
+          u.accountNature === 'interprete' ||
+          u.accountNature === 'les_deux')
+    )
     .sort((a, b) => {
       const aOn = isUserCurrentlyOnline(a.isOnline, a.lastSeenMs) ? 1 : 0;
       const bOn = isUserCurrentlyOnline(b.isOnline, b.lastSeenMs) ? 1 : 0;
@@ -805,10 +822,15 @@ function renderUserRowHtml(u: FriendUser, friendIds: Set<string>): string {
               online ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
             }">${escapeHtml(statusLabel)}</span>
             ${
-              u.role === 'interprete'
+              u.role === 'admin'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">Admin</span>`
+                : ''
+            }
+            ${
+              u.accountNature === 'les_deux'
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200"><i class="fa-solid fa-layer-group mr-1"></i>Étudiant &amp; Interprète</span>`
+                : u.role === 'interprete' || u.accountNature === 'interprete'
                 ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300"><i class="fa-solid fa-headset mr-1"></i>Interprète MG↔FR</span>`
-                : u.role === 'admin'
-                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">Admin</span>`
                 : ''
             }
             ${

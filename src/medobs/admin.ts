@@ -9,6 +9,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  AccountNature,
   AccountStatus,
   InterpretationTask,
   RequestedAccessRole,
@@ -26,10 +27,12 @@ export interface AdminUserRecord {
   displayName: string;
   nom: string;
   role: UserRole;
+  accountNature: AccountNature;
   status: AccountStatus;
   aiEnabled: boolean;
   studentOrigin?: StudentOrigin;
   requestedRole?: RequestedAccessRole;
+  requestedNature?: AccountNature;
   createdAt: string;
   updatedAt: string;
   reviewedBy?: string;
@@ -113,6 +116,15 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
   const roleRaw = String(raw.role || 'praticien').trim();
   const role: UserRole =
     roleRaw === 'admin' || roleRaw === 'interprete' ? roleRaw : 'praticien';
+  const natureRaw = String(raw.accountNature || '').trim();
+  const accountNature: AccountNature =
+    natureRaw === 'etudiant' || natureRaw === 'interprete' || natureRaw === 'les_deux'
+      ? natureRaw
+      : role === 'interprete'
+      ? 'interprete'
+      : role === 'admin'
+      ? 'les_deux'
+      : 'etudiant';
   const statusRaw = String(raw.status || 'approved').trim();
   const status: AccountStatus =
     statusRaw === 'pending' || statusRaw === 'rejected' ? statusRaw : 'approved';
@@ -123,6 +135,13 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
   const rawReqRole = String(raw.requestedRole || '');
   const requestedRole: RequestedAccessRole | undefined =
     rawReqRole === 'interprete' ? 'interprete' : rawReqRole === 'praticien' ? 'praticien' : undefined;
+  const rawReqNature = String(raw.requestedNature || '');
+  const requestedNature: AccountNature | undefined =
+    rawReqNature === 'etudiant' || rawReqNature === 'interprete' || rawReqNature === 'les_deux'
+      ? rawReqNature
+      : requestedRole === 'interprete'
+      ? 'interprete'
+      : undefined;
   const aiEnabled = role === 'admin' && status === 'approved' ? true : Boolean(raw.aiEnabled);
 
   return {
@@ -134,10 +153,12 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
     displayName: String(raw.displayName || ''),
     nom: String(raw.nom || raw.pseudo || raw.displayName || raw.matricule || 'Utilisateur'),
     role,
+    accountNature,
     status,
     aiEnabled,
     studentOrigin,
     requestedRole,
+    requestedNature,
     createdAt: String(raw.createdAt || raw.updatedAt || ''),
     updatedAt: String(raw.updatedAt || ''),
     reviewedBy: typeof raw.reviewedBy === 'string' ? raw.reviewedBy : '',
@@ -591,7 +612,8 @@ export function renderAdminGeminiSettingsCard(
 async function updateUserAccessStatus(
   targetUid: string,
   status: AccountStatus,
-  role: UserRole
+  role: UserRole,
+  accountNature: AccountNature = role === 'interprete' ? 'interprete' : role === 'admin' ? 'les_deux' : 'etudiant'
 ): Promise<void> {
   if (!adminState.db || !adminState.isCurrentAdmin()) return;
   const myUid = adminState.getCurrentUid();
@@ -604,13 +626,20 @@ async function updateUserAccessStatus(
     await updateDoc(doc(adminState.db, 'users', targetUid), {
       status,
       role,
+      accountNature,
       reviewedBy: myUid,
       reviewedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
+    const natureText =
+      accountNature === 'les_deux'
+        ? 'Étudiant & Interprète'
+        : accountNature === 'interprete'
+        ? 'Interprète'
+        : 'Étudiant';
     const label =
       status === 'approved'
-        ? `Compte approuvé (${role})`
+        ? `Compte approuvé (${role === 'admin' ? 'Admin' : 'Utilisateur'} · ${natureText})`
         : status === 'rejected'
         ? 'Compte refusé'
         : 'Compte remis en attente';
@@ -674,10 +703,15 @@ export function renderAdminView(): void {
 
     const roleBadge =
       u.role === 'admin'
-        ? '<span class="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold text-[10px]">Admin</span>'
-        : u.role === 'interprete'
-        ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">Interprète</span>'
-        : '<span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold text-[10px]">Praticien</span>';
+        ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-extrabold text-[10px]">Administrateur</span>'
+        : '<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[10px]">Utilisateur standard</span>';
+
+    const natureBadge =
+      u.accountNature === 'les_deux'
+        ? '<span class="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold text-[10px]">Nature : Étudiant &amp; Interprète</span>'
+        : u.accountNature === 'interprete'
+        ? '<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">Nature : Interprète</span>'
+        : '<span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-bold text-[10px]">Nature : Étudiant</span>';
 
     const aiBadge =
       u.role === 'admin' && u.status === 'approved'
@@ -694,8 +728,14 @@ export function renderAdminView(): void {
         : '';
 
     const requestedBadge =
-      u.requestedRole === 'interprete' && u.role !== 'interprete'
-        ? '<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[10px]">Demande rôle : Interprète</span>'
+      u.requestedNature && u.requestedNature !== u.accountNature
+        ? `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[10px]">Demande nature : ${
+            u.requestedNature === 'les_deux'
+              ? 'Les deux'
+              : u.requestedNature === 'interprete'
+              ? 'Interprète'
+              : 'Étudiant'
+          }</span>`
         : '';
 
     const isSelf = u.uid === adminState.getCurrentUid();
@@ -710,6 +750,7 @@ export function renderAdminView(): void {
               <span class="font-extrabold text-slate-900 text-sm">${escapeHtml(u.nom)}</span>
               ${statusBadge}
               ${roleBadge}
+              ${natureBadge}
               ${aiBadge}
               ${originBadge}
               ${requestedBadge}
@@ -750,14 +791,16 @@ export function renderAdminView(): void {
                   type="button"
                   data-admin-approve="${escapeHtml(u.uid)}"
                   data-admin-role="praticien"
+                  data-admin-nature="etudiant"
                   class="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] touch-btn"
                 >
-                  <i class="fa-solid fa-user-doctor mr-1"></i> Approuver Praticien
+                  <i class="fa-solid fa-user-doctor mr-1"></i> Approuver Étudiant
                 </button>
                 <button
                   type="button"
                   data-admin-approve="${escapeHtml(u.uid)}"
                   data-admin-role="interprete"
+                  data-admin-nature="interprete"
                   class="px-2.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] touch-btn"
                 >
                   <i class="fa-solid fa-headset mr-1"></i> Approuver Interprète
@@ -765,8 +808,18 @@ export function renderAdminView(): void {
                 <button
                   type="button"
                   data-admin-approve="${escapeHtml(u.uid)}"
-                  data-admin-role="admin"
+                  data-admin-role="praticien"
+                  data-admin-nature="les_deux"
                   class="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] touch-btn"
+                >
+                  <i class="fa-solid fa-layer-group mr-1"></i> Approuver Les deux
+                </button>
+                <button
+                  type="button"
+                  data-admin-approve="${escapeHtml(u.uid)}"
+                  data-admin-role="admin"
+                  data-admin-nature="les_deux"
+                  class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-amber-300 font-bold text-[11px] touch-btn"
                 >
                   <i class="fa-solid fa-shield-halved mr-1"></i> Approuver Admin
                 </button>
@@ -776,6 +829,7 @@ export function renderAdminView(): void {
                         type="button"
                         data-admin-reject="${escapeHtml(u.uid)}"
                         data-admin-role="${escapeHtml(u.role)}"
+                        data-admin-nature="${escapeHtml(u.accountNature)}"
                         class="px-2.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] touch-btn"
                       >
                         <i class="fa-solid fa-ban mr-1"></i> Refuser
@@ -943,7 +997,8 @@ export function renderAdminView(): void {
     btn.onclick = () => {
       const uid = btn.dataset.adminApprove;
       const role = (btn.dataset.adminRole as UserRole) || 'praticien';
-      if (uid) void updateUserAccessStatus(uid, 'approved', role);
+      const nature = (btn.dataset.adminNature as AccountNature) || 'etudiant';
+      if (uid) void updateUserAccessStatus(uid, 'approved', role, nature);
     };
   });
 
@@ -951,7 +1006,8 @@ export function renderAdminView(): void {
     btn.onclick = () => {
       const uid = btn.dataset.adminReject;
       const role = (btn.dataset.adminRole as UserRole) || 'praticien';
-      if (uid) void updateUserAccessStatus(uid, 'rejected', role);
+      const nature = (btn.dataset.adminNature as AccountNature) || 'etudiant';
+      if (uid) void updateUserAccessStatus(uid, 'rejected', role, nature);
     };
   });
 }

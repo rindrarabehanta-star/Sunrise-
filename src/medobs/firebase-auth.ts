@@ -31,6 +31,7 @@ import {
 } from 'firebase/firestore';
 import { cleanupVoiceOnSessionExit } from './bilingualInterrogatoire';
 import type {
+  AccountNature,
   AccountProfile,
   AccountStatus,
   GroupRecord,
@@ -104,6 +105,7 @@ export interface AuthCallbacks {
   onAccessGateChanged?: (gate: {
     allowed: boolean;
     role: UserRole;
+    accountNature: AccountNature;
     status: AccountStatus;
     isAdmin: boolean;
   }) => void;
@@ -127,12 +129,14 @@ let offlineMode = false;
 let currentAuthGate: {
   allowed: boolean;
   role: UserRole;
+  accountNature: AccountNature;
   status: AccountStatus;
   isAdmin: boolean;
   aiEnabled: boolean;
 } = {
   allowed: false,
   role: 'praticien',
+  accountNature: 'etudiant',
   status: 'pending',
   isAdmin: false,
   aiEnabled: false,
@@ -176,6 +180,21 @@ export function formatPseudoMatriculeLabel(
   return fallback;
 }
 
+export function resolveAccountNature(rawNature: unknown, role: UserRole): AccountNature {
+  if (rawNature === 'etudiant' || rawNature === 'interprete' || rawNature === 'les_deux') {
+    return rawNature;
+  }
+  if (role === 'interprete') return 'interprete';
+  if (role === 'admin') return 'les_deux';
+  return 'etudiant';
+}
+
+export function formatAccountNatureLabel(nature: AccountNature): string {
+  if (nature === 'les_deux') return 'Les deux (Étudiant & Interprète)';
+  if (nature === 'interprete') return 'Interprète MG ↔ FR';
+  return 'Étudiant / Praticien';
+}
+
 export function getAccountProfile(): AccountProfile {
   return accountProfile;
 }
@@ -184,9 +203,31 @@ export function getCurrentStudentOrigin(): StudentOrigin {
   return accountProfile?.studentOrigin === 'etranger' ? 'etranger' : 'malagasy';
 }
 
+export function getCurrentAccountNature(): AccountNature {
+  if (offlineMode || !auth?.currentUser) return 'etudiant';
+  return currentAuthGate.accountNature || resolveAccountNature(accountProfile?.accountNature, currentAuthGate.role);
+}
+
+export function getCurrentUserPseudoOnly(): string {
+  const raw = String(accountProfile?.pseudo || '').trim();
+  if (raw && !raw.includes('@')) return raw.slice(0, 80);
+  return 'Étudiant anonyme';
+}
+
 export function isCurrentUserApprovedAdmin(): boolean {
   if (offlineMode || !auth?.currentUser) return false;
   return currentAuthGate.allowed && currentAuthGate.isAdmin;
+}
+
+export function isCurrentUserInterpreterPortalAllowed(): boolean {
+  if (offlineMode || !auth?.currentUser) return false;
+  if (currentAuthGate.isAdmin) return true;
+  if (currentAuthGate.status !== 'approved') return false;
+  return (
+    currentAuthGate.role === 'interprete' ||
+    currentAuthGate.accountNature === 'interprete' ||
+    currentAuthGate.accountNature === 'les_deux'
+  );
 }
 
 export function isCurrentUserAiEnabled(): boolean {
@@ -215,7 +256,10 @@ export function isCurrentUserApprovedClinical(): boolean {
   return (
     currentAuthGate.allowed &&
     currentAuthGate.status === 'approved' &&
-    (currentAuthGate.role === 'praticien' || currentAuthGate.role === 'admin')
+    (currentAuthGate.role === 'praticien' ||
+      currentAuthGate.role === 'admin' ||
+      currentAuthGate.accountNature === 'etudiant' ||
+      currentAuthGate.accountNature === 'les_deux')
   );
 }
 
@@ -259,13 +303,36 @@ export function updateAccountHeaderUI(user: User | null = null): void {
   const activeUser = user || auth?.currentUser || null;
   const savedPseudo = (accountProfile?.pseudo || '').trim();
   const savedMat = normalizeMatricule(accountProfile?.matricule || '');
+  const roleBadge = $('header-role-pill');
 
   if (activeUser && !offlineMode) {
     setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Compte'));
     setText('sync-status', isBrowserOnline() ? 'Cloud actif' : 'Hors-ligne');
+    if (roleBadge) {
+      const isAdmin = currentAuthGate.isAdmin;
+      const nature = currentAuthGate.accountNature;
+      const pillText = isAdmin
+        ? 'Admin'
+        : nature === 'les_deux'
+        ? 'Étudiant & Interprète'
+        : nature === 'interprete'
+        ? 'Interprète'
+        : 'Utilisateur';
+      roleBadge.textContent = pillText;
+      roleBadge.className = isAdmin
+        ? 'hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-400/20 text-amber-200 border border-amber-300/40'
+        : nature === 'les_deux'
+        ? 'hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-400/20 text-indigo-100 border border-indigo-300/35'
+        : 'hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/15 text-sky-100 border border-white/20';
+    }
   } else {
     setText('header-account-label', formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Mode Local'));
     setText('sync-status', 'Mode Local');
+    if (roleBadge) {
+      roleBadge.textContent = 'Local';
+      roleBadge.className =
+        'hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/15 text-slate-100 border border-white/20';
+    }
   }
 }
 
@@ -276,8 +343,14 @@ export function openAccountModal(): void {
   const savedBackupEmail = accountProfile?.backupEmail || '';
   const devId = getOrCreateDeviceId();
   const identityLabel = formatPseudoMatriculeLabel(savedPseudo, savedMat, 'Pseudonyme non défini');
+  const isCloud = Boolean(activeUser && !offlineMode);
+  const isAdmin = isCloud && currentAuthGate.isAdmin;
+  const nature: AccountNature = isCloud
+    ? currentAuthGate.accountNature
+    : 'etudiant';
+  const natureLabel = formatAccountNatureLabel(nature);
 
-  if (activeUser && !offlineMode) {
+  if (isCloud && activeUser) {
     setText('account-current-email', identityLabel);
     setText('account-current-matricule', `Matricule : ${savedMat || 'Non défini'} · Pseudo : ${savedPseudo || 'Non défini'}`);
     setText('account-current-uid', `UID : ${activeUser.uid} · Appareil : ${devId}`);
@@ -287,6 +360,56 @@ export function openAccountModal(): void {
     setText('account-current-uid', `UID : local_user · Appareil : ${devId}`);
   }
 
+  const typeBadgeEl = $('account-type-badge');
+  if (typeBadgeEl) {
+    if (!isCloud) {
+      typeBadgeEl.textContent = 'Mode Local (Hors-ligne)';
+      typeBadgeEl.className =
+        'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-200 text-slate-700';
+    } else if (isAdmin) {
+      typeBadgeEl.textContent = 'Administrateur';
+      typeBadgeEl.className =
+        'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300';
+    } else {
+      typeBadgeEl.textContent = 'Utilisateur simple (Standard)';
+      typeBadgeEl.className =
+        'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 border border-sky-200';
+    }
+  }
+
+  const natureBadgeEl = $('account-nature-badge');
+  if (natureBadgeEl) {
+    natureBadgeEl.textContent = `Nature : ${natureLabel}`;
+    natureBadgeEl.className =
+      nature === 'les_deux'
+        ? 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-900 border border-indigo-200'
+        : nature === 'interprete'
+        ? 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-200'
+        : 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-200';
+  }
+
+  const statusBadgeEl = $('account-status-badge');
+  if (statusBadgeEl) {
+    if (!isCloud) {
+      statusBadgeEl.textContent = 'Session hors-ligne';
+      statusBadgeEl.className =
+        'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600';
+    } else {
+      const statusTxt =
+        currentAuthGate.status === 'approved'
+          ? 'Approuvé'
+          : currentAuthGate.status === 'rejected'
+          ? 'Refusé'
+          : 'En attente';
+      const aiTxt = isCurrentUserAiEnabled() ? 'IA active' : 'IA non activée';
+      statusBadgeEl.textContent = `${statusTxt} · ${aiTxt}`;
+      statusBadgeEl.className =
+        'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200';
+    }
+  }
+
+  setHidden('account-interpreter-portal-wrap', !isCurrentUserInterpreterPortalAllowed());
+  setValue('account-requested-nature', accountProfile?.requestedNature || nature);
   setValue('account-display-name', savedPseudo);
   setValue('account-recovery-email', savedBackupEmail);
   setValue('account-student-origin', getCurrentStudentOrigin());
@@ -377,6 +500,58 @@ export async function handleUpdateStudentOrigin(): Promise<void> {
       ? 'Profil Étranger activé : aide bilingue MG ↔ FR et interprètes visibles.'
       : 'Profil Malagasy activé : l’aide interprète reste facultative.'
   );
+}
+
+export async function handleUpdateRequestedNature(): Promise<void> {
+  const selectEl = $('account-requested-nature') as HTMLSelectElement | null;
+  const rawVal = selectEl?.value || 'etudiant';
+  const nextNature: AccountNature =
+    rawVal === 'interprete' || rawVal === 'les_deux' ? rawVal : 'etudiant';
+  const nextReqRole: RequestedAccessRole = nextNature === 'interprete' ? 'interprete' : 'praticien';
+  saveProfileLocal({ requestedNature: nextNature, requestedRole: nextReqRole });
+
+  const user = auth?.currentUser;
+  if (!db || !user || offlineMode || !isBrowserOnline()) {
+    openAccountModal();
+    showToast('Préférence enregistrée localement.');
+    return;
+  }
+
+  try {
+    if (currentAuthGate.isAdmin) {
+      await setDoc(
+        doc(db, 'users', user.uid),
+        {
+          accountNature: nextNature,
+          requestedNature: nextNature,
+          requestedRole: nextReqRole,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      saveProfileLocal({ accountNature: nextNature });
+      currentAuthGate.accountNature = nextNature;
+      updateAccountHeaderUI(user);
+      setHidden('header-interpreter-portal-btn', !isCurrentUserInterpreterPortalAllowed());
+      openAccountModal();
+      showToast(`Nature du compte mise à jour : ${formatAccountNatureLabel(nextNature)}`);
+    } else {
+      await setDoc(
+        doc(db, 'users', user.uid),
+        {
+          requestedNature: nextNature,
+          requestedRole: nextReqRole,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      openAccountModal();
+      showToast(`Demande enregistrée (${formatAccountNatureLabel(nextNature)}) — l’administrateur doit la valider.`);
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Mise à jour impossible : ${msg}`);
+  }
 }
 
 export async function handleSendResetForCurrentUser(): Promise<void> {
@@ -532,6 +707,7 @@ function sanitizeStageHistory(raw?: StageHistoryEntry[]): StageHistoryEntry[] {
 
 async function ensureInitialUserDocument(user: User): Promise<{
   role: UserRole;
+  accountNature: AccountNature;
   status: AccountStatus;
   aiEnabled: boolean;
   createdAt: string;
@@ -539,6 +715,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
   const isVerifiedBootstrapAdmin =
     (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL && Boolean(user.emailVerified);
   const defaultRole: UserRole = isVerifiedBootstrapAdmin ? 'admin' : 'praticien';
+  const defaultNature: AccountNature = isVerifiedBootstrapAdmin ? 'les_deux' : 'etudiant';
   const defaultStatus: AccountStatus = isVerifiedBootstrapAdmin ? 'approved' : 'pending';
   const defaultAiEnabled = isVerifiedBootstrapAdmin;
   const nowIso = new Date().toISOString();
@@ -546,6 +723,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
   if (!db || !isBrowserOnline()) {
     return {
       role: defaultRole,
+      accountNature: defaultNature,
       status: defaultStatus,
       aiEnabled: defaultAiEnabled,
       createdAt: nowIso,
@@ -563,8 +741,14 @@ async function ensureInitialUserDocument(user: User): Promise<{
       const displayName = safePseudo || savedMat || user.email?.split('@')[0] || 'Utilisateur';
       const studentOrigin: StudentOrigin =
         accountProfile?.studentOrigin === 'etranger' ? 'etranger' : 'malagasy';
+      const requestedNature: AccountNature =
+        accountProfile?.requestedNature === 'interprete' || accountProfile?.requestedNature === 'les_deux'
+          ? accountProfile.requestedNature
+          : accountProfile?.requestedRole === 'interprete'
+          ? 'interprete'
+          : 'etudiant';
       const requestedRole: RequestedAccessRole =
-        accountProfile?.requestedRole === 'interprete' ? 'interprete' : 'praticien';
+        requestedNature === 'interprete' ? 'interprete' : 'praticien';
       const nowMs = Date.now();
       await setDoc(ref, {
         uid: user.uid,
@@ -577,10 +761,12 @@ async function ensureInitialUserDocument(user: User): Promise<{
         displayName,
         nom: displayName,
         role: defaultRole,
+        accountNature: defaultNature,
         status: defaultStatus,
         aiEnabled: defaultAiEnabled,
         studentOrigin,
         requestedRole,
+        requestedNature,
         createdAt: nowIso,
         updatedAt: nowIso,
         isOnline: false,
@@ -588,6 +774,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
       });
       return {
         role: defaultRole,
+        accountNature: defaultNature,
         status: defaultStatus,
         aiEnabled: defaultAiEnabled,
         createdAt: nowIso,
@@ -601,6 +788,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
         : rawRole === 'admin' || rawRole === 'interprete'
         ? rawRole
         : 'praticien';
+    const accountNature = resolveAccountNature(d.accountNature, role);
     const rawStatus = String(d.status || 'pending');
     const status: AccountStatus =
       isVerifiedBootstrapAdmin
@@ -614,6 +802,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
         : Boolean(d.aiEnabled);
     return {
       role,
+      accountNature,
       status,
       aiEnabled,
       createdAt: typeof d.createdAt === 'string' ? d.createdAt : nowIso,
@@ -621,6 +810,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
   } catch {
     return {
       role: defaultRole,
+      accountNature: defaultNature,
       status: defaultStatus,
       aiEnabled: defaultAiEnabled,
       createdAt: nowIso,
@@ -812,27 +1002,35 @@ let networkListenersBound = false;
 function applyAccessGateScreen(
   user: User,
   role: UserRole,
+  accountNature: AccountNature,
   status: AccountStatus,
   aiEnabled = false
 ): void {
-  const isClinicalApproved = status === 'approved' && (role === 'praticien' || role === 'admin');
-  const isInterpreterApproved = status === 'approved' && role === 'interprete';
+  const isClinicalApproved =
+    status === 'approved' &&
+    (role === 'praticien' ||
+      role === 'admin' ||
+      accountNature === 'etudiant' ||
+      accountNature === 'les_deux');
+  const isInterpreterOnlyApproved =
+    status === 'approved' && role === 'interprete' && accountNature === 'interprete';
   const isAdmin = status === 'approved' && role === 'admin';
   const effectiveAiEnabled = isAdmin ? true : Boolean(aiEnabled);
 
   currentAuthGate = {
     allowed: isClinicalApproved,
     role,
+    accountNature,
     status,
     isAdmin,
     aiEnabled: effectiveAiEnabled,
   };
-  saveProfileLocal({ role, status, aiEnabled: effectiveAiEnabled });
+  saveProfileLocal({ role, accountNature, status, aiEnabled: effectiveAiEnabled });
   updateAccountHeaderUI(user);
 
   setHidden('auth-screen', true);
 
-  if (!isClinicalApproved && !isInterpreterApproved) {
+  if (!isClinicalApproved && !isInterpreterOnlyApproved) {
     detachListeners();
     setHidden('app-container', true);
     setHidden('interpreter-redirect-screen', true);
@@ -861,7 +1059,7 @@ function applyAccessGateScreen(
     return;
   }
 
-  if (isInterpreterApproved) {
+  if (isInterpreterOnlyApproved) {
     detachListeners();
     setHidden('app-container', true);
     setHidden('pending-approval-screen', true);
@@ -870,12 +1068,12 @@ function applyAccessGateScreen(
     return;
   }
 
-  // Clinical (praticien or admin) approved
+  // Clinical (praticien, les_deux, or admin) approved
   setHidden('pending-approval-screen', true);
   setHidden('interpreter-redirect-screen', true);
   setHidden('app-container', false);
   setHidden('header-admin-btn', !isAdmin);
-  setHidden('header-interpreter-portal-btn', !isAdmin);
+  setHidden('header-interpreter-portal-btn', !isCurrentUserInterpreterPortalAllowed());
   callbacks?.onAccessGateChanged?.(currentAuthGate);
 }
 
@@ -887,9 +1085,12 @@ export async function refreshCurrentUserAccessStatus(): Promise<void> {
   }
   try {
     await user.reload();
-    const { role, status, aiEnabled } = await ensureInitialUserDocument(user);
-    applyAccessGateScreen(user, role, status, aiEnabled);
-    if (status === 'approved' && (role === 'praticien' || role === 'admin')) {
+    const { role, accountNature, status, aiEnabled } = await ensureInitialUserDocument(user);
+    applyAccessGateScreen(user, role, accountNature, status, aiEnabled);
+    if (
+      status === 'approved' &&
+      (role === 'praticien' || role === 'admin' || accountNature === 'etudiant' || accountNature === 'les_deux')
+    ) {
       await syncUserProfile(user);
       startPresenceHeartbeat(user);
       startCloudListeners(user);
@@ -1017,9 +1218,21 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
         }
       }
 
-      applyAccessGateScreen(user, initialMeta.role, initialMeta.status, initialMeta.aiEnabled);
+      applyAccessGateScreen(
+        user,
+        initialMeta.role,
+        initialMeta.accountNature,
+        initialMeta.status,
+        initialMeta.aiEnabled
+      );
 
-      if (initialMeta.status === 'approved' && (initialMeta.role === 'praticien' || initialMeta.role === 'admin')) {
+      if (
+        initialMeta.status === 'approved' &&
+        (initialMeta.role === 'praticien' ||
+          initialMeta.role === 'admin' ||
+          initialMeta.accountNature === 'etudiant' ||
+          initialMeta.accountNature === 'les_deux')
+      ) {
         if (isBrowserOnline()) {
           await syncUserProfile(user);
           startPresenceHeartbeat(user);
@@ -1049,6 +1262,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
               : rawRole === 'admin' || rawRole === 'interprete'
               ? rawRole
               : 'praticien';
+            const nextNature = resolveAccountNature(d.accountNature, nextRole);
             const rawStatus = String(d.status || 'pending');
             const nextStatus: AccountStatus = isVerifiedBootstrapAdmin
               ? 'approved'
@@ -1063,14 +1277,16 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
             const gateWasApproved = currentAuthGate.status === 'approved';
             const changed =
               nextRole !== currentAuthGate.role ||
+              nextNature !== currentAuthGate.accountNature ||
               nextStatus !== currentAuthGate.status ||
               nextAiEnabled !== currentAuthGate.aiEnabled;
             if (changed) {
               const aiOnlyChanged =
                 gateWasApproved &&
                 nextRole === currentAuthGate.role &&
+                nextNature === currentAuthGate.accountNature &&
                 nextStatus === currentAuthGate.status;
-              applyAccessGateScreen(user, nextRole, nextStatus, nextAiEnabled);
+              applyAccessGateScreen(user, nextRole, nextNature, nextStatus, nextAiEnabled);
               if (aiOnlyChanged) {
                 callbacks?.onProfileSynced?.(getProfileSyncDiagnostic());
                 showToast(
@@ -1080,7 +1296,10 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
                 );
               } else if (
                 nextStatus === 'approved' &&
-                (nextRole === 'praticien' || nextRole === 'admin')
+                (nextRole === 'praticien' ||
+                  nextRole === 'admin' ||
+                  nextNature === 'etudiant' ||
+                  nextNature === 'les_deux')
               ) {
                 void syncUserProfile(user);
                 startPresenceHeartbeat(user);
@@ -1103,6 +1322,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       currentAuthGate = {
         allowed: false,
         role: 'praticien',
+        accountNature: 'etudiant',
         status: 'pending',
         isAdmin: false,
         aiEnabled: false,
@@ -1141,8 +1361,14 @@ function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: strin
       ? 'etranger'
       : 'malagasy'
     : undefined;
-  const nextRequestedRole: RequestedAccessRole | undefined = roleSelect
-    ? roleSelect.value === 'interprete'
+  const rawChoice = roleSelect?.value || '';
+  const nextRequestedNature: AccountNature | undefined = roleSelect
+    ? rawChoice === 'interprete' || rawChoice === 'les_deux'
+      ? rawChoice
+      : 'etudiant'
+    : undefined;
+  const nextRequestedRole: RequestedAccessRole | undefined = nextRequestedNature
+    ? nextRequestedNature === 'interprete'
       ? 'interprete'
       : 'praticien'
     : undefined;
@@ -1154,6 +1380,7 @@ function captureAuthInputs(): { nameVal: string; matVal: string; emailVal: strin
     backupEmail: emailVal || accountProfile.backupEmail || '',
     ...(nextOrigin ? { studentOrigin: nextOrigin } : {}),
     ...(nextRequestedRole ? { requestedRole: nextRequestedRole } : {}),
+    ...(nextRequestedNature ? { requestedNature: nextRequestedNature } : {}),
   });
   return { nameVal: pseudoVal, matVal, emailVal };
 }
@@ -1169,11 +1396,18 @@ export function bypassAuth(): void {
   currentAuthGate = {
     allowed: true,
     role: 'praticien',
+    accountNature: 'etudiant',
     status: 'approved',
     isAdmin: false,
     aiEnabled: false,
   };
-  saveProfileLocal({ mode: 'local', role: 'praticien', status: 'approved', aiEnabled: false });
+  saveProfileLocal({
+    mode: 'local',
+    role: 'praticien',
+    accountNature: 'etudiant',
+    status: 'approved',
+    aiEnabled: false,
+  });
   getOrCreateDeviceId();
   updateAccountHeaderUI(null);
   setHidden('auth-screen', true);
@@ -1237,8 +1471,14 @@ export async function handleLogin(): Promise<void> {
     offlineMode = false;
     saveProfileLocal({ mode: 'cloud' });
     const meta = await ensureInitialUserDocument(cred.user);
-    applyAccessGateScreen(cred.user, meta.role, meta.status, meta.aiEnabled);
-    if (meta.status === 'approved' && (meta.role === 'praticien' || meta.role === 'admin')) {
+    applyAccessGateScreen(cred.user, meta.role, meta.accountNature, meta.status, meta.aiEnabled);
+    if (
+      meta.status === 'approved' &&
+      (meta.role === 'praticien' ||
+        meta.role === 'admin' ||
+        meta.accountNature === 'etudiant' ||
+        meta.accountNature === 'les_deux')
+    ) {
       await syncUserProfile(cred.user, { forceDevice: true });
       callbacks?.onSwitchView('stages');
       showToast(`Connecté (${matVal || cred.user.email})`);
@@ -1293,7 +1533,7 @@ export async function handleSignUp(): Promise<void> {
     saveProfileLocal({ mode: 'cloud' });
     getOrCreateDeviceId();
     const meta = await ensureInitialUserDocument(cred.user);
-    applyAccessGateScreen(cred.user, meta.role, meta.status, meta.aiEnabled);
+    applyAccessGateScreen(cred.user, meta.role, meta.accountNature, meta.status, meta.aiEnabled);
     if (meta.status === 'approved') {
       await syncUserProfile(cred.user, { forceDevice: true });
       callbacks?.onSwitchView('stages');
@@ -1369,6 +1609,7 @@ export async function handleLogout(): Promise<void> {
   currentAuthGate = {
     allowed: false,
     role: 'praticien',
+    accountNature: 'etudiant',
     status: 'pending',
     isAdmin: false,
     aiEnabled: false,

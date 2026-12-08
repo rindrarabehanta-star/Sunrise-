@@ -13,10 +13,12 @@
         "displayName": { "type": "string" },
         "nom": { "type": "string" },
         "role": { "type": "string", "enum": ["praticien", "interprete", "admin"] },
+        "accountNature": { "type": "string", "enum": ["etudiant", "interprete", "les_deux"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "aiEnabled": { "type": "boolean" },
         "studentOrigin": { "type": "string", "enum": ["malagasy", "etranger"] },
         "requestedRole": { "type": "string", "enum": ["praticien", "interprete"] },
+        "requestedNature": { "type": "string", "enum": ["etudiant", "interprete", "les_deux"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "reviewedBy": { "type": "string" },
@@ -76,11 +78,26 @@
         "nuanceNotes": { "type": "string" },
         "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
         "createdBy": { "type": "string" },
+        "createdByPseudo": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "completedBy": { "type": "string" },
         "completedAt": { "type": "string" }
       },
       "required": ["questionContext", "status", "createdBy", "createdAt"]
+    },
+    "InterpretationTaskMessage": {
+      "title": "InterpretationTaskMessage",
+      "description": "Message en temps réel anonymisé (pseudonyme uniquement) entre l'interprète et l'étudiant/praticien traduit",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string" },
+        "senderPseudo": { "type": "string" },
+        "senderSide": { "type": "string", "enum": ["interprete", "etudiant"] },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["senderUid", "senderPseudo", "senderSide", "text", "createdAt", "createdAtMs"]
     },
     "ClinicalGroup": {
       "title": "ClinicalGroup",
@@ -167,6 +184,10 @@
     "/interpretation_tasks/{taskId}": {
       "schema": "InterpretationTask",
       "description": "File d'attente anonymisée des extraits audio pour interprète différé"
+    },
+    "/interpretation_tasks/{taskId}/messages/{msgId}": {
+      "schema": "InterpretationTaskMessage",
+      "description": "Messages en temps réel par pseudonyme uniquement entre interprète et étudiant traduit"
     },
     "/groups/{groupId}": {
       "schema": "ClinicalGroup",

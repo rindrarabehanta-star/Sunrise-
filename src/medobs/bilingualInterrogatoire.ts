@@ -3,6 +3,7 @@ import {
   doc,
   limit,
   onSnapshot,
+  orderBy,
   query,
   setDoc,
   updateDoc,
@@ -18,9 +19,11 @@ import {
 } from './observation';
 import odProtocolsJson from './od_protocols.json';
 import type {
+  AccountNature,
   AntecedentCategorie,
   FriendUser,
   InterpretationTask,
+  InterpretationTaskMessage,
   InterrogatoireBilingueData,
   NoteHorsCadreItem,
   OdProtocol,
@@ -129,6 +132,9 @@ interface BilingualCloudBridge {
   getActiveUid: () => string;
   isOffline: () => boolean;
   getStudentOrigin: () => StudentOrigin;
+  getAccountNature: () => AccountNature;
+  getPseudo: () => string;
+  canOpenInterpreterPortal: () => boolean;
   isAdmin: () => boolean;
   isAiEnabled: () => boolean;
   getIdToken: () => Promise<string>;
@@ -153,6 +159,10 @@ interface BilingualModuleRuntimeState {
   questionKeywordDraft: string;
   activePatientId: string | null;
   interpreterTasks: InterpretationTask[];
+  taskMessages: Record<string, InterpretationTaskMessage[]>;
+  taskMsgDrafts: Record<string, string>;
+  openChatTaskIds: Set<string>;
+  sendingMsgTaskIds: Set<string>;
   onPatientSavedCallback?: (() => void) | null;
 }
 
@@ -192,6 +202,10 @@ const runtime: BilingualModuleRuntimeState = {
   questionKeywordDraft: '',
   activePatientId: null,
   interpreterTasks: [],
+  taskMessages: {},
+  taskMsgDrafts: {},
+  openChatTaskIds: new Set(),
+  sendingMsgTaskIds: new Set(),
   onPatientSavedCallback: null,
 };
 
@@ -200,6 +214,9 @@ let cloudBridge: BilingualCloudBridge = {
   getActiveUid: () => 'local_user',
   isOffline: () => true,
   getStudentOrigin: () => 'malagasy',
+  getAccountNature: () => 'etudiant',
+  getPseudo: () => 'Étudiant anonyme',
+  canOpenInterpreterPortal: () => false,
   isAdmin: () => false,
   isAiEnabled: () => false,
   getIdToken: async () => '',
@@ -207,6 +224,7 @@ let cloudBridge: BilingualCloudBridge = {
   isInterpreterOnline: () => false,
 };
 let unsubscribeInterpreterTasks: Unsubscribe | null = null;
+const taskMessageUnsubs = new Map<string, Unsubscribe>();
 
 const VOICE_IDB_NAME = 'medobs_ephemeral_audio_db';
 const VOICE_IDB_STORE = 'captures';
@@ -518,12 +536,25 @@ export function purgeAllVoiceDataNow(silent = false): void {
   }
 }
 
+function detachAllTaskMessageListeners(): void {
+  taskMessageUnsubs.forEach((unsub) => {
+    try {
+      unsub();
+    } catch {
+      // non-blocking
+    }
+  });
+  taskMessageUnsubs.clear();
+  runtime.taskMessages = {};
+}
+
 export function cleanupVoiceOnSessionExit(): void {
   purgeAllVoiceDataNow(true);
   if (unsubscribeInterpreterTasks) {
     unsubscribeInterpreterTasks();
     unsubscribeInterpreterTasks = null;
   }
+  detachAllTaskMessageListeners();
   runtime.interpreterTasks = [];
   closeVoicePurgeModalDirect();
 }
@@ -1208,6 +1239,141 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
   renderBilingualInterrogatoire();
 }
 
+function sanitizePseudoOnly(raw: string): string {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.includes('@')) return 'Étudiant anonyme';
+  return clean.slice(0, 80);
+}
+
+function buildTaskMessagesMarkup(taskId: string): string {
+  const msgs = runtime.taskMessages[taskId] || [];
+  if (msgs.length === 0) {
+    return '<div class="text-[11px] text-slate-400 italic py-1">Aucun message pour le moment. Posez une précision à l’interprète si besoin.</div>';
+  }
+  return msgs
+    .map((m) => {
+      const isMe = m.senderSide === 'etudiant';
+      const timeStr = new Date(m.createdAtMs || m.createdAt || Date.now()).toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      return `<div class="flex ${isMe ? 'justify-end' : 'justify-start'}">
+        <div class="max-w-[85%] rounded-xl px-2.5 py-1.5 text-[11px] ${
+          isMe
+            ? 'bg-medical-600 text-white'
+            : 'bg-amber-50 border border-amber-200 text-amber-950'
+        }">
+          <div class="flex items-center justify-between gap-2 text-[9px] opacity-80 mb-0.5 font-bold">
+            <span>${escapeHtml(m.senderPseudo || (isMe ? 'Moi' : 'Interprète'))}</span>
+            <span>${escapeHtml(timeStr)}</span>
+          </div>
+          <div class="whitespace-pre-wrap break-words">${escapeHtml(m.text)}</div>
+        </div>
+      </div>`;
+    })
+    .join('');
+}
+
+function refreshSingleTaskChatDom(taskId: string): void {
+  const container = $('bilingual-od-container');
+  if (!container) return;
+  const listEl = container.querySelector<HTMLElement>(`[data-task-chat-list="${CSS.escape(taskId)}"]`);
+  if (listEl) {
+    listEl.innerHTML = buildTaskMessagesMarkup(taskId);
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+  const countBadge = container.querySelector<HTMLElement>(`[data-task-chat-count="${CSS.escape(taskId)}"]`);
+  if (countBadge) {
+    const count = (runtime.taskMessages[taskId] || []).length;
+    countBadge.textContent = count > 0 ? `${count} msg` : 'Discuter';
+  }
+}
+
+function syncTaskMessageSubscriptions(tasks: InterpretationTask[]): void {
+  const db = cloudBridge.getDb();
+  if (!db || cloudBridge.isOffline()) {
+    detachAllTaskMessageListeners();
+    return;
+  }
+  const activeIds = new Set(tasks.slice(0, 15).map((t) => t.id));
+  taskMessageUnsubs.forEach((unsub, id) => {
+    if (!activeIds.has(id)) {
+      unsub();
+      taskMessageUnsubs.delete(id);
+    }
+  });
+  activeIds.forEach((taskId) => {
+    if (taskMessageUnsubs.has(taskId)) return;
+    const qMsgs = query(
+      collection(db, 'interpretation_tasks', taskId, 'messages'),
+      orderBy('createdAtMs', 'asc'),
+      limit(60)
+    );
+    const unsub = onSnapshot(
+      qMsgs,
+      (snap) => {
+        runtime.taskMessages[taskId] = snap.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            senderUid: String(data.senderUid || ''),
+            senderPseudo: sanitizePseudoOnly(String(data.senderPseudo || 'Interprète')),
+            senderSide: data.senderSide === 'interprete' ? 'interprete' : 'etudiant',
+            text: String(data.text || ''),
+            createdAt: String(data.createdAt || ''),
+            createdAtMs: typeof data.createdAtMs === 'number' ? data.createdAtMs : 0,
+          };
+        });
+        if (runtime.taskMessages[taskId].some((m) => m.senderSide === 'interprete')) {
+          runtime.openChatTaskIds.add(taskId);
+        }
+        refreshSingleTaskChatDom(taskId);
+      },
+      () => {
+        // Non-blocking
+      }
+    );
+    taskMessageUnsubs.set(taskId, unsub);
+  });
+}
+
+async function sendStudentTaskMessage(taskId: string): Promise<void> {
+  const db = cloudBridge.getDb();
+  const uid = cloudBridge.getActiveUid();
+  if (!db || cloudBridge.isOffline() || !uid || uid === 'local_user') {
+    showToast('Connectez-vous à Firebase pour discuter avec l’interprète.');
+    return;
+  }
+  const text = (runtime.taskMsgDrafts[taskId] || '').trim();
+  if (!text) return;
+
+  runtime.sendingMsgTaskIds.add(taskId);
+  const nowMs = Date.now();
+  const msgId = `msg_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const senderPseudo = sanitizePseudoOnly(cloudBridge.getPseudo());
+  try {
+    await setDoc(doc(db, 'interpretation_tasks', taskId, 'messages', msgId), {
+      senderUid: uid,
+      senderPseudo,
+      senderSide: 'etudiant',
+      text: text.slice(0, 2000),
+      createdAt: new Date(nowMs).toISOString(),
+      createdAtMs: nowMs,
+    });
+    runtime.taskMsgDrafts[taskId] = '';
+    const inputEl = $('bilingual-od-container')?.querySelector<HTMLInputElement>(
+      `[data-task-chat-input="${CSS.escape(taskId)}"]`
+    );
+    if (inputEl) inputEl.value = '';
+    runtime.openChatTaskIds.add(taskId);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Message impossible : ${msg}`);
+  } finally {
+    runtime.sendingMsgTaskIds.delete(taskId);
+  }
+}
+
 async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void> {
   const cap = voiceBuffer.captures.find((c) => c.id === captureId);
   if (!cap) return;
@@ -1218,7 +1384,11 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
     showToast('Connectez-vous au cloud Firebase pour envoyer un extrait à l’interprète.');
     return;
   }
-  if (cap.interpreterTaskId && cap.interpreterStatus) {
+  if (!cap.blob || cap.blob.size === 0) {
+    showToast('Enregistrement audio vide ou introuvable. Réenregistrez un court extrait.');
+    return;
+  }
+  if (cap.interpreterTaskId && (cap.interpreterStatus === 'pending' || cap.interpreterStatus === 'in_progress' || cap.interpreterStatus === 'completed')) {
     showToast('Cet extrait est déjà dans la file d’attente de l’interprète.');
     return;
   }
@@ -1227,7 +1397,7 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
   renderBilingualInterrogatoire();
 
   try {
-    const cleanMime = cap.mimeType.split(';')[0] || 'audio/webm';
+    const cleanMime = (cap.mimeType || 'audio/webm').split(';')[0] || 'audio/webm';
     const base64 = await blobToBase64(cap.blob);
     const audioDataUrl = `data:${cleanMime};base64,${base64}`;
     if (audioDataUrl.length > MAX_INTERPRETER_AUDIO_DATA_URL_CHARS) {
@@ -1242,7 +1412,7 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
       ? proto?.questions.find((item) => item.id === cap.questionId)
       : null;
 
-    // Strict anonymization: ONLY motif / clinical question context, NEVER patient name or PII
+    // Strict anonymization: ONLY motif / clinical question context + sender pseudonym, NEVER patient name or PII
     const contextParts = [
       proto?.motif ? `Orientation : ${proto.motif}` : '',
       q?.axe_clinique ? `Axe : ${q.axe_clinique}` : '',
@@ -1252,20 +1422,21 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
         : '',
     ].filter(Boolean);
     const questionContext =
-      contextParts.join(' · ') || 'Extrait vocal clinique anonymisé (interrogatoire MG ↔ FR)';
+      (contextParts.join(' · ') || 'Extrait vocal clinique anonymisé (interrogatoire MG ↔ FR)').slice(0, 500);
 
     const taskId = `interp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const payload: Omit<InterpretationTask, 'id'> = {
       audioDataUrl,
       audioUrl: '',
-      mimeType: cleanMime,
-      durationSec: cap.durationSec,
+      mimeType: cleanMime.slice(0, 100),
+      durationSec: Math.max(0, Math.min(120, Math.round(Number(cap.durationSec) || 0))),
       questionContext,
-      rawTranscript: cap.rawTranscript.trim(),
+      rawTranscript: cap.rawTranscript.trim().slice(0, 5000),
       translation: '',
       nuanceNotes: '',
       status: 'pending',
       createdBy: uid,
+      createdByPseudo: sanitizePseudoOnly(cloudBridge.getPseudo()),
       createdAt: new Date().toISOString(),
       completedBy: '',
       completedAt: '',
@@ -1274,12 +1445,16 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
     await setDoc(doc(db, 'interpretation_tasks', taskId), payload);
     cap.interpreterTaskId = taskId;
     cap.interpreterStatus = 'pending';
+    runtime.openChatTaskIds.add(taskId);
     void saveCaptureToIndexedDB(cap);
     showToast('Extrait anonymisé envoyé dans la file différée de l’interprète');
   } catch (err: unknown) {
     cap.interpreterStatus = undefined;
     const msg = err instanceof Error ? err.message : String(err);
-    showToast(`Envoi à l’interprète impossible : ${msg}`);
+    const hint = msg.toLowerCase().includes('permission')
+      ? ' (Vérifiez que les règles Firestore à jour sont publiées dans Firebase Console)'
+      : '';
+    showToast(`Envoi à l’interprète impossible : ${msg}${hint}`);
   }
   renderBilingualInterrogatoire();
 }
@@ -1289,6 +1464,7 @@ export function bindBilingualInterpreterTasksSession(): void {
     unsubscribeInterpreterTasks();
     unsubscribeInterpreterTasks = null;
   }
+  detachAllTaskMessageListeners();
   const db = cloudBridge.getDb();
   const uid = cloudBridge.getActiveUid();
   if (!db || cloudBridge.isOffline() || !uid || uid === 'local_user') {
@@ -1311,6 +1487,7 @@ export function bindBilingualInterpreterTasksSession(): void {
         }))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
       runtime.interpreterTasks = tasks;
+      syncTaskMessageSubscriptions(tasks);
       // Sync local capture statuses
       voiceBuffer.captures.forEach((cap) => {
         if (!cap.interpreterTaskId) return;
@@ -1829,6 +2006,9 @@ export function initBilingualInterrogatoireModule(opts?: {
   getActiveUid?: () => string;
   isOffline?: () => boolean;
   getStudentOrigin?: () => StudentOrigin;
+  getAccountNature?: () => AccountNature;
+  getPseudo?: () => string;
+  canOpenInterpreterPortal?: () => boolean;
   isAdmin?: () => boolean;
   isAiEnabled?: () => boolean;
   getIdToken?: () => Promise<string>;
@@ -1843,6 +2023,9 @@ export function initBilingualInterrogatoireModule(opts?: {
     opts?.getActiveUid ||
     opts?.isOffline ||
     opts?.getStudentOrigin ||
+    opts?.getAccountNature ||
+    opts?.getPseudo ||
+    opts?.canOpenInterpreterPortal ||
     opts?.isAdmin ||
     opts?.isAiEnabled ||
     opts?.getIdToken ||
@@ -1854,6 +2037,9 @@ export function initBilingualInterrogatoireModule(opts?: {
       getActiveUid: opts.getActiveUid || cloudBridge.getActiveUid,
       isOffline: opts.isOffline || cloudBridge.isOffline,
       getStudentOrigin: opts.getStudentOrigin || cloudBridge.getStudentOrigin,
+      getAccountNature: opts.getAccountNature || cloudBridge.getAccountNature,
+      getPseudo: opts.getPseudo || cloudBridge.getPseudo,
+      canOpenInterpreterPortal: opts.canOpenInterpreterPortal || cloudBridge.canOpenInterpreterPortal,
       isAdmin: opts.isAdmin || cloudBridge.isAdmin,
       isAiEnabled: opts.isAiEnabled || cloudBridge.isAiEnabled,
       getIdToken: opts.getIdToken || cloudBridge.getIdToken,
@@ -1893,11 +2079,15 @@ export function initBilingualInterrogatoireModule(opts?: {
 
 function shouldShowInterpreterTools(): boolean {
   if (cloudBridge.isAdmin()) return true;
+  if (cloudBridge.canOpenInterpreterPortal()) return true;
+  if (cloudBridge.getAccountNature() === 'les_deux') return true;
   if (cloudBridge.getStudentOrigin() === 'etranger') return true;
+  if (runtime.interpreterTasks.length > 0) return true;
   return runtime.forceShowInterpreterTools;
 }
 
 function buildLiveInterpretersBarHtml(): string {
+  const canOpenPortal = cloudBridge.canOpenInterpreterPortal();
   const isAdmin = cloudBridge.isAdmin();
   const origin = cloudBridge.getStudentOrigin();
   const showTools = shouldShowInterpreterTools();
@@ -1945,14 +2135,14 @@ function buildLiveInterpretersBarHtml(): string {
         </span>
         <div class="flex items-center gap-1.5 flex-wrap">
           ${
-            isAdmin
+            canOpenPortal
               ? `<a href="/interprete.html" class="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-bold text-[11px]">
                   <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i> Espace Interprète
                 </a>`
               : ''
           }
           ${
-            origin === 'malagasy' && !isAdmin
+            origin === 'malagasy' && !isAdmin && !canOpenPortal
               ? `<button type="button" data-od-action="toggle-interpreter-tools" class="px-2 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold text-[11px]">
                   Masquer l&apos;aide interprète
                 </button>`
@@ -2708,33 +2898,52 @@ export function renderBilingualInterrogatoire(): void {
                 <span class="font-bold text-amber-900 flex items-center gap-1.5">
                   <i class="fa-solid fa-headset"></i> File d&apos;interprétation différée (${runtime.interpreterTasks.length})
                 </span>
-                <span class="text-[10px] text-amber-800">Tickets anonymisés · Sans données nominatives</span>
+                <span class="text-[10px] text-amber-800">Tickets anonymisés · Pseudonyme : ${escapeHtml(sanitizePseudoOnly(cloudBridge.getPseudo()))}</span>
               </div>
-              <div class="space-y-1.5">
+              <div class="space-y-2">
                 ${runtime.interpreterTasks
-                  .map(
-                    (task) => `<div class="p-2.5 rounded-lg bg-white border border-amber-100 space-y-1">
+                  .map((task) => {
+                    const msgs = runtime.taskMessages[task.id] || [];
+                    const chatOpen = runtime.openChatTaskIds.has(task.id);
+                    const draftMsg = runtime.taskMsgDrafts[task.id] || '';
+                    return `<div class="p-2.5 rounded-xl bg-white border border-amber-200 space-y-2">
                       <div class="flex items-center justify-between gap-2 flex-wrap">
                         <span class="font-bold text-slate-800 text-[11px]">${escapeHtml(task.questionContext)}</span>
-                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          task.status === 'completed'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : task.status === 'in_progress'
-                            ? 'bg-sky-100 text-sky-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }">
-                          ${
+                        <div class="flex items-center gap-1.5">
+                          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
                             task.status === 'completed'
-                              ? 'Traduit par interprète'
+                              ? 'bg-emerald-100 text-emerald-800'
                               : task.status === 'in_progress'
-                              ? 'En cours de traitement'
-                              : 'En attente'
-                          }
-                        </span>
+                              ? 'bg-sky-100 text-sky-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }">
+                            ${
+                              task.status === 'completed'
+                                ? 'Traduit par interprète'
+                                : task.status === 'in_progress'
+                                ? 'En cours de traitement'
+                                : 'En attente'
+                            }
+                          </span>
+                          <button
+                            type="button"
+                            data-task-chat-toggle="${escapeHtml(task.id)}"
+                            class="px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              chatOpen
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                            }"
+                          >
+                            <i class="fa-solid fa-comments mr-1"></i>
+                            <span data-task-chat-count="${escapeHtml(task.id)}">${
+                              msgs.length > 0 ? `${msgs.length} msg` : 'Discuter'
+                            }</span>
+                          </button>
+                        </div>
                       </div>
                       ${
                         task.status === 'completed'
-                          ? `<div class="text-[11px] text-slate-700 space-y-1 pt-1">
+                          ? `<div class="text-[11px] text-slate-700 space-y-1 pt-1 border-t border-slate-100">
                               ${task.rawTranscript ? `<div><strong>Brut :</strong> ${escapeHtml(task.rawTranscript)}</div>` : ''}
                               <div><strong>Traduction FR :</strong> ${escapeHtml(task.translation)}</div>
                               ${task.nuanceNotes ? `<div class="text-amber-800"><strong>Nuance :</strong> ${escapeHtml(task.nuanceNotes)}</div>` : ''}
@@ -2744,8 +2953,36 @@ export function renderBilingualInterrogatoire(): void {
                             </div>`
                           : ''
                       }
-                    </div>`
-                  )
+                      ${
+                        chatOpen
+                          ? `<div class="pt-2 border-t border-slate-100 space-y-2">
+                              <div
+                                data-task-chat-list="${escapeHtml(task.id)}"
+                                class="max-h-40 overflow-y-auto space-y-1.5 p-2 rounded-lg bg-slate-50 border border-slate-200"
+                              >
+                                ${buildTaskMessagesMarkup(task.id)}
+                              </div>
+                              <div class="flex gap-1.5">
+                                <input
+                                  type="text"
+                                  data-task-chat-input="${escapeHtml(task.id)}"
+                                  value="${escapeHtml(draftMsg)}"
+                                  placeholder="Message en temps réel à l'interprète (pseudonyme uniquement)..."
+                                  class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] outline-none focus:ring-2 focus:ring-indigo-500"
+                                />
+                                <button
+                                  type="button"
+                                  data-task-chat-send="${escapeHtml(task.id)}"
+                                  class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] shrink-0"
+                                >
+                                  <i class="fa-solid fa-paper-plane mr-1"></i> Envoyer
+                                </button>
+                              </div>
+                            </div>`
+                          : ''
+                      }
+                    </div>`;
+                  })
                   .join('')}
               </div>
             </div>`
@@ -3031,6 +3268,40 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       if (btn.dataset.interpImport) {
         void importCompletedInterpreterTask(btn.dataset.interpImport);
       }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-task-chat-toggle]').forEach((btn) => {
+    btn.onclick = () => {
+      const taskId = btn.dataset.taskChatToggle;
+      if (!taskId) return;
+      if (runtime.openChatTaskIds.has(taskId)) {
+        runtime.openChatTaskIds.delete(taskId);
+      } else {
+        runtime.openChatTaskIds.add(taskId);
+      }
+      renderBilingualInterrogatoire();
+    };
+  });
+
+  container.querySelectorAll<HTMLInputElement>('[data-task-chat-input]').forEach((inp) => {
+    inp.oninput = () => {
+      const taskId = inp.dataset.taskChatInput;
+      if (taskId) runtime.taskMsgDrafts[taskId] = inp.value;
+    };
+    inp.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        const taskId = inp.dataset.taskChatInput;
+        if (taskId) void sendStudentTaskMessage(taskId);
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-task-chat-send]').forEach((btn) => {
+    btn.onclick = () => {
+      const taskId = btn.dataset.taskChatSend;
+      if (taskId) void sendStudentTaskMessage(taskId);
     };
   });
 
