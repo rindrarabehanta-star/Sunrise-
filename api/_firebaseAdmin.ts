@@ -3,9 +3,25 @@ import { getAuth, type Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'rindrarabehanta@gmail.com';
+function cleanEnvValue(raw: string | undefined): string {
+  return (raw || '')
+    .trim()
+    .replace(/,\s*$/, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+}
+
+function normalizePrivateKey(raw: string | undefined): string {
+  return cleanEnvValue(raw)
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n');
+}
+
 const DEFAULT_PROJECT_ID =
-  process.env.FIREBASE_PROJECT_ID ||
-  process.env.VITE_FIREBASE_PROJECT_ID ||
+  cleanEnvValue(process.env.FIREBASE_PROJECT_ID) ||
+  cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID) ||
   'pulse-77283';
 
 interface DynamicGeminiConfig {
@@ -47,15 +63,18 @@ function parseServiceAccountFromEnv(): ServiceAccount | null {
         ? rawJson
         : Buffer.from(rawJson, 'base64').toString('utf8');
       const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-      const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email : '';
-      const privateKeyRaw = typeof parsed.private_key === 'string' ? parsed.private_key : '';
+      const clientEmail =
+        typeof parsed.client_email === 'string' ? cleanEnvValue(parsed.client_email) : '';
+      const privateKey =
+        typeof parsed.private_key === 'string' ? normalizePrivateKey(parsed.private_key) : '';
       const projectId =
-        (typeof parsed.project_id === 'string' && parsed.project_id) || DEFAULT_PROJECT_ID;
-      if (clientEmail && privateKeyRaw) {
+        (typeof parsed.project_id === 'string' && cleanEnvValue(parsed.project_id)) ||
+        DEFAULT_PROJECT_ID;
+      if (clientEmail && privateKey) {
         return {
           projectId,
           clientEmail,
-          privateKey: privateKeyRaw.replace(/\\n/g, '\n'),
+          privateKey,
         };
       }
     } catch (err) {
@@ -63,13 +82,17 @@ function parseServiceAccountFromEnv(): ServiceAccount | null {
     }
   }
 
-  const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
-  const privateKeyRaw = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
-  if (clientEmail && privateKeyRaw) {
+  const clientEmail = cleanEnvValue(process.env.FIREBASE_CLIENT_EMAIL);
+  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
+  const projectId =
+    cleanEnvValue(process.env.FIREBASE_PROJECT_ID) ||
+    cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID) ||
+    DEFAULT_PROJECT_ID;
+  if (clientEmail && privateKey) {
     return {
-      projectId: DEFAULT_PROJECT_ID,
+      projectId,
       clientEmail,
-      privateKey: privateKeyRaw.replace(/^["']|["']$/g, '').replace(/\\n/g, '\n'),
+      privateKey,
     };
   }
 
