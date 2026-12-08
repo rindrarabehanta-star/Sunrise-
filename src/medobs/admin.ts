@@ -15,7 +15,7 @@ import type {
   StudentOrigin,
   UserRole,
 } from './types';
-import { $, escapeHtml, setHidden, showToast } from './utils';
+import { $, escapeHtml, parseApiJsonResponse, setHidden, showToast } from './utils';
 
 export interface AdminUserRecord {
   uid: string;
@@ -27,6 +27,7 @@ export interface AdminUserRecord {
   nom: string;
   role: UserRole;
   status: AccountStatus;
+  aiEnabled: boolean;
   studentOrigin?: StudentOrigin;
   requestedRole?: RequestedAccessRole;
   createdAt: string;
@@ -35,11 +36,26 @@ export interface AdminUserRecord {
   reviewedAt?: string;
 }
 
+interface AdminGeminiConfigState {
+  loading: boolean;
+  saving: boolean;
+  loaded: boolean;
+  configured: boolean;
+  maskedKey: string;
+  defaultModel: string;
+  updatedAt: string;
+  source: 'firestore' | 'env' | 'none';
+  firebaseAdminReady: boolean;
+  errorMsg: string;
+  feedbackMsg: string;
+}
+
 interface AdminModuleState {
   db: Firestore | null;
   getCurrentUid: () => string;
   isCurrentAdmin: () => boolean;
   isOffline: () => boolean;
+  getIdToken: () => Promise<string>;
   users: AdminUserRecord[];
   tasks: InterpretationTask[];
   activeTab: 'pending' | 'all' | 'tasks';
@@ -48,13 +64,28 @@ interface AdminModuleState {
   initialLoadDone: boolean;
   knownPendingUids: Set<string>;
   errorMsg: string;
+  geminiConfig: AdminGeminiConfigState;
 }
+
+const GEMINI_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)' },
+  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (gemini-3.8-flash)' },
+  { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (gemini-3.6-flash)' },
+  { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (gemini-3-flash-preview)' },
+  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)' },
+  { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (gemini-2.5-flash)' },
+  { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (gemini-2.5-pro)' },
+  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon — Clé payante (gemini-4-carbon)' },
+  { value: 'gemini-4-neon', label: 'Gemini 4 Neon — Clé payante (gemini-4-neon)' },
+  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (gemini-3.1-pro-preview)' },
+];
 
 const adminState: AdminModuleState = {
   db: null,
   getCurrentUid: () => '',
   isCurrentAdmin: () => false,
   isOffline: () => true,
+  getIdToken: async () => '',
   users: [],
   tasks: [],
   activeTab: 'pending',
@@ -63,6 +94,19 @@ const adminState: AdminModuleState = {
   initialLoadDone: false,
   knownPendingUids: new Set(),
   errorMsg: '',
+  geminiConfig: {
+    loading: false,
+    saving: false,
+    loaded: false,
+    configured: false,
+    maskedKey: '',
+    defaultModel: 'gemini-4-hydrogen',
+    updatedAt: '',
+    source: 'none',
+    firebaseAdminReady: false,
+    errorMsg: '',
+    feedbackMsg: '',
+  },
 };
 
 function normalizeUserRecord(docId: string, raw: Record<string, unknown>): AdminUserRecord {
@@ -79,6 +123,7 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
   const rawReqRole = String(raw.requestedRole || '');
   const requestedRole: RequestedAccessRole | undefined =
     rawReqRole === 'interprete' ? 'interprete' : rawReqRole === 'praticien' ? 'praticien' : undefined;
+  const aiEnabled = role === 'admin' && status === 'approved' ? true : Boolean(raw.aiEnabled);
 
   return {
     uid: String(raw.uid || docId),
@@ -90,6 +135,7 @@ function normalizeUserRecord(docId: string, raw: Record<string, unknown>): Admin
     nom: String(raw.nom || raw.pseudo || raw.displayName || raw.matricule || 'Utilisateur'),
     role,
     status,
+    aiEnabled,
     studentOrigin,
     requestedRole,
     createdAt: String(raw.createdAt || raw.updatedAt || ''),
@@ -113,6 +159,19 @@ function detachAdminListeners(): void {
   adminState.users = [];
   adminState.tasks = [];
   adminState.errorMsg = '';
+  adminState.geminiConfig = {
+    loading: false,
+    saving: false,
+    loaded: false,
+    configured: false,
+    maskedKey: '',
+    defaultModel: 'gemini-4-hydrogen',
+    updatedAt: '',
+    source: 'none',
+    firebaseAdminReady: false,
+    errorMsg: '',
+    feedbackMsg: '',
+  };
 }
 
 function notifyNewPendingRequest(user: AdminUserRecord): void {
@@ -158,11 +217,13 @@ export function initAdminModule(opts: {
   getCurrentUid: () => string;
   isCurrentAdmin: () => boolean;
   isOffline: () => boolean;
+  getIdToken: () => Promise<string>;
 }): void {
   adminState.db = opts.db;
   adminState.getCurrentUid = opts.getCurrentUid;
   adminState.isCurrentAdmin = opts.isCurrentAdmin;
   adminState.isOffline = opts.isOffline;
+  adminState.getIdToken = opts.getIdToken;
   bindAdminSession();
 }
 
@@ -171,9 +232,12 @@ export function bindAdminSession(): void {
   updateAdminBadges();
 
   if (!adminState.db || adminState.isOffline() || !adminState.isCurrentAdmin()) {
+    renderAdminGeminiSettingsCard();
     renderAdminView();
     return;
   }
+
+  void fetchAdminGeminiConfigStatus();
 
   const qUsers = query(collection(adminState.db, 'users'), limit(150));
   adminState.unsubUsers = onSnapshot(
@@ -246,6 +310,284 @@ export async function requestAdminBrowserNotifications(): Promise<void> {
   }
 }
 
+function formatAdminDate(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('fr-FR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export async function fetchAdminGeminiConfigStatus(): Promise<void> {
+  if (!adminState.isCurrentAdmin() || adminState.isOffline()) return;
+  const token = await adminState.getIdToken();
+  if (!token) return;
+
+  adminState.geminiConfig.loading = true;
+  adminState.geminiConfig.errorMsg = '';
+  renderGeminiSlotsOnly();
+
+  try {
+    const resp = await fetch('/api/admin/gemini-key', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await parseApiJsonResponse<{
+      configured?: boolean;
+      maskedKey?: string;
+      defaultModel?: string;
+      updatedAt?: string;
+      source?: 'firestore' | 'env' | 'none';
+      firebaseAdminReady?: boolean;
+    }>(resp, 'Admin Gemini');
+
+    adminState.geminiConfig = {
+      ...adminState.geminiConfig,
+      loading: false,
+      loaded: true,
+      configured: Boolean(data.configured),
+      maskedKey: typeof data.maskedKey === 'string' ? data.maskedKey : '',
+      defaultModel: typeof data.defaultModel === 'string' && data.defaultModel ? data.defaultModel : 'gemini-4-hydrogen',
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
+      source: data.source === 'firestore' || data.source === 'env' ? data.source : 'none',
+      firebaseAdminReady: Boolean(data.firebaseAdminReady),
+      errorMsg: '',
+    };
+  } catch (err: unknown) {
+    adminState.geminiConfig.loading = false;
+    adminState.geminiConfig.loaded = true;
+    adminState.geminiConfig.errorMsg =
+      err instanceof Error ? err.message : 'Impossible de lire la configuration serveur Gemini.';
+  }
+  renderGeminiSlotsOnly();
+}
+
+async function submitAdminGeminiConfig(apiKey: string, defaultModel: string): Promise<void> {
+  if (!adminState.isCurrentAdmin() || adminState.isOffline()) return;
+  const token = await adminState.getIdToken();
+  if (!token) {
+    showToast('Session Firebase expirée. Reconnectez-vous.');
+    return;
+  }
+
+  adminState.geminiConfig.saving = true;
+  adminState.geminiConfig.errorMsg = '';
+  adminState.geminiConfig.feedbackMsg = '';
+  renderGeminiSlotsOnly();
+
+  try {
+    const resp = await fetch('/api/admin/gemini-key', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        apiKey: apiKey.trim(),
+        defaultModel,
+      }),
+    });
+    const data = await parseApiJsonResponse<{
+      configured?: boolean;
+      maskedKey?: string;
+      defaultModel?: string;
+      updatedAt?: string;
+      source?: 'firestore' | 'env' | 'none';
+    }>(resp, 'Enregistrement clé Gemini');
+
+    adminState.geminiConfig = {
+      ...adminState.geminiConfig,
+      saving: false,
+      loaded: true,
+      configured: Boolean(data.configured ?? true),
+      maskedKey: typeof data.maskedKey === 'string' ? data.maskedKey : adminState.geminiConfig.maskedKey,
+      defaultModel: typeof data.defaultModel === 'string' && data.defaultModel ? data.defaultModel : defaultModel,
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
+      source: 'firestore',
+      firebaseAdminReady: true,
+      errorMsg: '',
+      feedbackMsg: 'Clé API Gemini enregistrée dans server_config/gemini (effective immédiatement sans redéployer).',
+    };
+    showToast('Clé API Gemini serveur mise à jour à chaud !');
+  } catch (err: unknown) {
+    adminState.geminiConfig.saving = false;
+    adminState.geminiConfig.errorMsg =
+      err instanceof Error ? err.message : 'Erreur lors de l’enregistrement de la clé.';
+  }
+  renderGeminiSlotsOnly();
+}
+
+function buildAdminGeminiConfigCardHtml(): string {
+  const g = adminState.geminiConfig;
+  const statusPill = g.loading && !g.loaded
+    ? '<span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-bold text-[11px]">Vérification...</span>'
+    : g.configured
+    ? `<span class="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px]"><i class="fa-solid fa-circle-check mr-1"></i>Clé active (${escapeHtml(g.maskedKey || 'configurée')})</span>`
+    : '<span class="px-2.5 py-1 rounded-full bg-rose-50 text-rose-800 border border-rose-200 font-bold text-[11px]"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Aucune clé configurée</span>';
+
+  const sourceLabel =
+    g.source === 'firestore'
+      ? 'Firestore · server_config/gemini (changement à chaud)'
+      : g.source === 'env'
+      ? 'Variable Vercel · GEMINI_API_KEY (secours)'
+      : 'Non définie';
+
+  const modelOptionsHtml = GEMINI_MODEL_OPTIONS.map(
+    (opt) =>
+      `<option value="${escapeHtml(opt.value)}" ${
+        opt.value === g.defaultModel ? 'selected' : ''
+      }>${escapeHtml(opt.label)}</option>`
+  ).join('');
+
+  return `
+    <div class="bg-white p-4 rounded-2xl shadow-sm border border-indigo-200 space-y-3 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+        <div>
+          <h3 class="font-bold text-sm text-slate-900 flex items-center gap-2">
+            <i class="fa-solid fa-key text-indigo-600"></i>
+            <span>Configuration API Gemini (Serveur · <code>server_config/gemini</code>)</span>
+          </h3>
+          <p class="text-[11px] text-slate-500">
+            Réservé à l&apos;administrateur. La clé est stockée uniquement côté serveur (jamais exposée au navigateur) et bascule à chaud entre clé gratuite et clé payante sans redéployer Vercel.
+          </p>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          ${statusPill}
+          <button
+            type="button"
+            data-admin-gemini-refresh
+            class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px]"
+          >
+            <i class="fa-solid fa-rotate mr-1"></i> Actualiser
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+        <div>
+          <span class="text-slate-500 block">Source active :</span>
+          <strong class="text-slate-800">${escapeHtml(sourceLabel)}</strong>
+        </div>
+        <div>
+          <span class="text-slate-500 block">SDK Firebase Admin :</span>
+          <strong class="${g.firebaseAdminReady ? 'text-emerald-700' : 'text-amber-700'}">
+            ${g.firebaseAdminReady ? 'Prêt côté serveur' : g.loaded ? 'Non configuré sur serveur' : 'En vérification'}
+          </strong>
+        </div>
+        <div>
+          <span class="text-slate-500 block">Dernière mise à jour :</span>
+          <strong class="text-slate-800">${escapeHtml(formatAdminDate(g.updatedAt))}</strong>
+        </div>
+      </div>
+
+      ${
+        g.errorMsg
+          ? `<div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold">
+              <i class="fa-solid fa-circle-exclamation mr-1"></i> ${escapeHtml(g.errorMsg)}
+            </div>`
+          : ''
+      }
+
+      ${
+        g.feedbackMsg
+          ? `<div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
+              <i class="fa-solid fa-check mr-1"></i> ${escapeHtml(g.feedbackMsg)}
+            </div>`
+          : ''
+      }
+
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+        <div class="md:col-span-5">
+          <label class="block font-bold text-slate-700 mb-1">
+            Nouvelle clé API Gemini (gratuite ou payante)
+          </label>
+          <input
+            type="password"
+            data-admin-gemini-key-input
+            autocomplete="off"
+            placeholder="${
+              g.configured
+                ? `Clé actuelle : ${escapeHtml(g.maskedKey || '••••')} (laisser vide pour ne changer que le modèle)`
+                : 'AIzaSy...'
+            }"
+            class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white font-mono text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+        </div>
+        <div class="md:col-span-4">
+          <label class="block font-bold text-slate-700 mb-1">Modèle Gemini par défaut</label>
+          <select
+            data-admin-gemini-model-select
+            class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white font-semibold text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+          >
+            ${modelOptionsHtml}
+          </select>
+        </div>
+        <div class="md:col-span-3">
+          <button
+            type="button"
+            data-admin-gemini-save-btn
+            ${g.saving ? 'disabled' : ''}
+            class="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs shadow-xs touch-btn"
+          >
+            <i class="fa-solid ${g.saving ? 'fa-spinner fa-spin' : 'fa-floppy-disk'} mr-1"></i>
+            ${g.saving ? 'Enregistrement...' : 'Enregistrer la clé'}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function bindAdminGeminiCardEvents(rootEl: HTMLElement): void {
+  rootEl.querySelector('[data-admin-gemini-refresh]')?.addEventListener('click', () => {
+    void fetchAdminGeminiConfigStatus();
+  });
+
+  rootEl.querySelector('[data-admin-gemini-save-btn]')?.addEventListener('click', () => {
+    const keyInput = rootEl.querySelector<HTMLInputElement>('[data-admin-gemini-key-input]');
+    const modelSelect = rootEl.querySelector<HTMLSelectElement>('[data-admin-gemini-model-select]');
+    const keyVal = (keyInput?.value || '').trim();
+    const modelVal = (modelSelect?.value || 'gemini-4-hydrogen').trim();
+    if (!keyVal && !adminState.geminiConfig.configured) {
+      showToast('Collez votre clé API Google AI Studio (AIza...) avant d’enregistrer.');
+      return;
+    }
+    if (keyInput) keyInput.value = '';
+    void submitAdminGeminiConfig(keyVal, modelVal);
+  });
+}
+
+function renderGeminiSlotsOnly(): void {
+  renderAdminGeminiSettingsCard();
+  const adminSlot = document.querySelector<HTMLElement>('#admin-gemini-config-slot');
+  if (adminSlot && adminState.isCurrentAdmin() && !adminState.isOffline()) {
+    adminSlot.innerHTML = buildAdminGeminiConfigCardHtml();
+    bindAdminGeminiCardEvents(adminSlot);
+  }
+}
+
+export function renderAdminGeminiSettingsCard(
+  targetId = 'settings-admin-gemini-container'
+): void {
+  const container = $(targetId);
+  if (!container) return;
+
+  const isVisible = adminState.isCurrentAdmin() && !adminState.isOffline();
+  container.classList.toggle('hidden', !isVisible);
+  if (!isVisible) {
+    container.innerHTML = '';
+    return;
+  }
+
+  container.innerHTML = buildAdminGeminiConfigCardHtml();
+  bindAdminGeminiCardEvents(container);
+}
+
 async function updateUserAccessStatus(
   targetUid: string,
   status: AccountStatus,
@@ -279,6 +621,27 @@ async function updateUserAccessStatus(
   }
 }
 
+async function toggleUserAiAccess(
+  targetUid: string,
+  nextAiEnabled: boolean
+): Promise<void> {
+  if (!adminState.db || !adminState.isCurrentAdmin()) return;
+  try {
+    await updateDoc(doc(adminState.db, 'users', targetUid), {
+      aiEnabled: nextAiEnabled,
+      updatedAt: new Date().toISOString(),
+    });
+    showToast(
+      nextAiEnabled
+        ? 'Accès IA activé pour cet utilisateur'
+        : 'Accès IA coupé pour cet utilisateur'
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Modification Accès IA impossible : ${msg}`);
+  }
+}
+
 export function renderAdminView(): void {
   const container = $('admin-view-content');
   if (!container) return;
@@ -301,19 +664,6 @@ export function renderAdminView(): void {
   const notifPermission =
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
 
-  const formatDate = (iso: string): string => {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleString('fr-FR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  };
-
   const renderUserCard = (u: AdminUserRecord) => {
     const statusBadge =
       u.status === 'approved'
@@ -328,6 +678,13 @@ export function renderAdminView(): void {
         : u.role === 'interprete'
         ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">Interprète</span>'
         : '<span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold text-[10px]">Praticien</span>';
+
+    const aiBadge =
+      u.role === 'admin' && u.status === 'approved'
+        ? '<span class="px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 font-bold text-[10px]"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>IA incluse (Admin)</span>'
+        : u.aiEnabled
+        ? '<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px]"><i class="fa-solid fa-robot mr-1"></i>IA activée</span>'
+        : '<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-bold text-[10px]">IA bloquée</span>';
 
     const originBadge =
       u.studentOrigin === 'etranger'
@@ -353,6 +710,7 @@ export function renderAdminView(): void {
               <span class="font-extrabold text-slate-900 text-sm">${escapeHtml(u.nom)}</span>
               ${statusBadge}
               ${roleBadge}
+              ${aiBadge}
               ${originBadge}
               ${requestedBadge}
               ${isSelf ? '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-bold">Vous</span>' : ''}
@@ -362,9 +720,27 @@ export function renderAdminView(): void {
               ${escapeHtml(u.email || u.backupEmail || 'E-mail non renseigné')}
             </div>
             <div class="text-[10px] text-slate-400 font-mono break-all">
-              UID : ${escapeHtml(u.uid)} · Créé : ${escapeHtml(formatDate(u.createdAt))}
+              UID : ${escapeHtml(u.uid)} · Créé : ${escapeHtml(formatAdminDate(u.createdAt))}
             </div>
           </div>
+
+          ${
+            !isSelf && u.status === 'approved' && u.role !== 'admin'
+              ? `<button
+                  type="button"
+                  data-admin-toggle-ai="${escapeHtml(u.uid)}"
+                  data-admin-ai-next="${u.aiEnabled ? 'false' : 'true'}"
+                  class="px-2.5 py-1.5 rounded-xl font-bold text-[11px] border touch-btn shrink-0 ${
+                    u.aiEnabled
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                  }"
+                >
+                  <i class="fa-solid ${u.aiEnabled ? 'fa-toggle-on' : 'fa-toggle-off'} mr-1"></i>
+                  Accès IA : ${u.aiEnabled ? 'Activé' : 'Désactivé'}
+                </button>`
+              : ''
+          }
         </div>
 
         ${
@@ -438,7 +814,7 @@ export function renderAdminView(): void {
                         }">${t.status === 'completed' ? 'Terminée' : 'En attente'}</span>
                       </div>
                       <div class="text-[10px] text-slate-500">
-                        Créée : ${escapeHtml(formatDate(t.createdAt))} · Durée : ${t.durationSec || 0}s
+                        Créée : ${escapeHtml(formatAdminDate(t.createdAt))} · Durée : ${t.durationSec || 0}s
                         ${t.audioDataUrl ? ' · Audio encore présent' : ' · Audio purgé'}
                       </div>
                     </div>`
@@ -454,10 +830,10 @@ export function renderAdminView(): void {
           <div>
             <h2 class="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
               <i class="fa-solid fa-user-shield text-indigo-600"></i>
-              <span>Administration — Demandes d&apos;accès &amp; Cloisonnement</span>
+              <span>Administration — Demandes d&apos;accès, Accès IA &amp; Cloisonnement</span>
             </h2>
             <p class="text-xs text-slate-500">
-              Tout nouveau compte reste bloqué en <strong>pending</strong> tant que vous ne l&apos;approuvez pas ici (ou via Firebase Console &gt; Firestore &gt; <code>users</code>).
+              Tout nouveau compte reste bloqué en <strong>pending</strong> tant que vous ne l&apos;approuvez pas ici. Activez ou coupez l&apos;accès IA serveur (<code>aiEnabled</code>) en un clic par utilisateur.
             </p>
           </div>
           <div class="flex items-center gap-2 flex-wrap">
@@ -531,9 +907,18 @@ export function renderAdminView(): void {
         </div>
       </div>
 
+      <div id="admin-gemini-config-slot">
+        ${buildAdminGeminiConfigCardHtml()}
+      </div>
+
       ${tabBodyHtml}
     </div>
   `;
+
+  const adminGeminiSlot = container.querySelector<HTMLElement>('#admin-gemini-config-slot');
+  if (adminGeminiSlot) {
+    bindAdminGeminiCardEvents(adminGeminiSlot);
+  }
 
   container.querySelector('#admin-enable-notif-btn')?.addEventListener('click', () => {
     void requestAdminBrowserNotifications();
@@ -543,6 +928,14 @@ export function renderAdminView(): void {
     btn.onclick = () => {
       const tab = btn.dataset.adminTab as 'pending' | 'all' | 'tasks';
       if (tab) setAdminActiveTab(tab);
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-admin-toggle-ai]').forEach((btn) => {
+    btn.onclick = () => {
+      const uid = btn.dataset.adminToggleAi;
+      const nextAi = btn.dataset.adminAiNext === 'true';
+      if (uid) void toggleUserAiAccess(uid, nextAi);
     };
   });
 

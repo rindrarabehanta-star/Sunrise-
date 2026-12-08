@@ -130,6 +130,8 @@ interface BilingualCloudBridge {
   isOffline: () => boolean;
   getStudentOrigin: () => StudentOrigin;
   isAdmin: () => boolean;
+  isAiEnabled: () => boolean;
+  getIdToken: () => Promise<string>;
   getInterpreters: () => FriendUser[];
   isInterpreterOnline: (u: FriendUser) => boolean;
 }
@@ -199,6 +201,8 @@ let cloudBridge: BilingualCloudBridge = {
   isOffline: () => true,
   getStudentOrigin: () => 'malagasy',
   isAdmin: () => false,
+  isAiEnabled: () => false,
+  getIdToken: async () => '',
   getInterpreters: () => [],
   isInterpreterOnline: () => false,
 };
@@ -1131,11 +1135,21 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       ? proto?.questions.find((item) => item.id === capture.questionId)
       : null;
 
+    const idToken = await cloudBridge.getIdToken();
+    if (!idToken) {
+      throw new Error(
+        "Votre compte n'a pas encore l'autorisation IA ou votre session Firebase est hors-ligne. Utilisez la dictée directe ou contactez l'administrateur."
+      );
+    }
+
     const response = await fetchWithTransientRetry(
       '/api/gemini/transcribe',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           audioBase64,
           mimeType: capture.mimeType.split(';')[0] || 'audio/webm',
@@ -1504,9 +1518,18 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
 
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
+      const idToken = await cloudBridge.getIdToken();
+      if (!idToken) {
+        throw new Error(
+          "Votre compte n'a pas encore l'autorisation IA. Contactez l'administrateur ou utilisez le mode sans serveur (« Tri local »)."
+        );
+      }
       const response = await fetchWithTransientRetry('/api/gemini/od-triage', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           rawText: clean,
           activeMotif: runtime.data.motifEntree || proto?.motif || '',
@@ -1739,9 +1762,18 @@ async function structureAndInject(useAI: boolean): Promise<void> {
 
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
+      const idToken = await cloudBridge.getIdToken();
+      if (!idToken) {
+        throw new Error(
+          "Votre compte n'a pas encore l'autorisation IA. Contactez l'administrateur ou utilisez « Injecter directement (Hors-ligne) »."
+        );
+      }
       const response = await fetchWithTransientRetry('/api/gemini/od-inject', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           motifEntree: runtime.data.motifEntree,
           brouillonLibre: runtime.data.brouillonLibre,
@@ -1798,6 +1830,8 @@ export function initBilingualInterrogatoireModule(opts?: {
   isOffline?: () => boolean;
   getStudentOrigin?: () => StudentOrigin;
   isAdmin?: () => boolean;
+  isAiEnabled?: () => boolean;
+  getIdToken?: () => Promise<string>;
   getInterpreters?: () => FriendUser[];
   isInterpreterOnline?: (u: FriendUser) => boolean;
 }): void {
@@ -1810,6 +1844,8 @@ export function initBilingualInterrogatoireModule(opts?: {
     opts?.isOffline ||
     opts?.getStudentOrigin ||
     opts?.isAdmin ||
+    opts?.isAiEnabled ||
+    opts?.getIdToken ||
     opts?.getInterpreters ||
     opts?.isInterpreterOnline
   ) {
@@ -1819,6 +1855,8 @@ export function initBilingualInterrogatoireModule(opts?: {
       isOffline: opts.isOffline || cloudBridge.isOffline,
       getStudentOrigin: opts.getStudentOrigin || cloudBridge.getStudentOrigin,
       isAdmin: opts.isAdmin || cloudBridge.isAdmin,
+      isAiEnabled: opts.isAiEnabled || cloudBridge.isAiEnabled,
+      getIdToken: opts.getIdToken || cloudBridge.getIdToken,
       getInterpreters: opts.getInterpreters || cloudBridge.getInterpreters,
       isInterpreterOnline: opts.isInterpreterOnline || cloudBridge.isInterpreterOnline,
     };
@@ -2792,6 +2830,18 @@ export function renderBilingualInterrogatoire(): void {
           }
         </button>
       </div>
+
+      ${
+        !cloudBridge.isOffline() &&
+        !cloudBridge.isAdmin() &&
+        !cloudBridge.isAiEnabled() &&
+        isServerSideGeminiSelected()
+          ? `<div class="p-2.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 text-xs flex items-start gap-2">
+              <i class="fa-solid fa-lock text-sky-600 mt-0.5 shrink-0"></i>
+              <span><strong>Accès IA serveur non encore activé</strong> sur votre compte. Demandez l&apos;activation (<code>aiEnabled</code>) à l&apos;administrateur, ou utilisez librement la <strong>dictée directe</strong>, le <strong>Tri local</strong> et l&apos;<strong>injection directe hors-ligne</strong> (vos audios restent sauvegardés localement).</span>
+            </div>`
+          : ''
+      }
 
       ${
         runtime.aiErrorMessage

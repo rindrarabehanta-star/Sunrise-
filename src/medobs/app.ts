@@ -9,7 +9,9 @@ import {
 } from 'firebase/firestore';
 import {
   bindAdminSession,
+  fetchAdminGeminiConfigStatus,
   initAdminModule,
+  renderAdminGeminiSettingsCard,
   renderAdminView,
 } from './admin';
 import {
@@ -19,7 +21,9 @@ import {
   getActiveUserId,
   getCurrentAuthorLabel,
   getCurrentStudentOrigin,
+  getFirebaseIdToken,
   initFirebaseAuth,
+  isCurrentUserAiEnabled,
   isCurrentUserApprovedAdmin,
   isCurrentUserApprovedClinical,
   isOfflineMode,
@@ -54,6 +58,7 @@ import {
   formatVitalSignsSummary,
   generateEvolutionText,
   isServerSideGeminiSelected,
+  setObservationAuthTokenProvider,
   toggleAutoPhyEvo,
   toggleAutoPsyEvo,
   toggleAutoPsyOM,
@@ -1037,9 +1042,16 @@ export function switchView(
     setHidden('settings-return-patient-btn', !settingsReturnToForm);
     renderSettingsView();
     renderSettingsStageSection();
+    renderAdminGeminiSettingsCard();
+    if (isCurrentUserApprovedAdmin() && !isOfflineMode()) {
+      void fetchAdminGeminiConfigStatus();
+    }
   }
   if (view === 'admin') {
     renderAdminView();
+    if (isCurrentUserApprovedAdmin() && !isOfflineMode()) {
+      void fetchAdminGeminiConfigStatus();
+    }
   }
 }
 
@@ -2681,6 +2693,8 @@ export function initMedObsApp(): void {
     });
   });
 
+  setObservationAuthTokenProvider(getFirebaseIdToken);
+
   initBilingualInterrogatoireModule({
     onSaveRequested: () => {
       void saveCurrentPatient(false);
@@ -2690,6 +2704,8 @@ export function initMedObsApp(): void {
     isOffline: isOfflineMode,
     getStudentOrigin: getCurrentStudentOrigin,
     isAdmin: isCurrentUserApprovedAdmin,
+    isAiEnabled: isCurrentUserAiEnabled,
+    getIdToken: getFirebaseIdToken,
     getInterpreters: getDirectoryInterpreters,
     isInterpreterOnline: (u) => isUserCurrentlyOnline(u.isOnline, u.lastSeenMs),
   });
@@ -2852,6 +2868,7 @@ export function initMedObsApp(): void {
     getCurrentUid: getActiveUserId,
     isCurrentAdmin: isCurrentUserApprovedAdmin,
     isOffline: isOfflineMode,
+    getIdToken: getFirebaseIdToken,
   });
 
   initFirebaseAuth({
@@ -2874,6 +2891,8 @@ export function initMedObsApp(): void {
     },
     onAccessGateChanged: () => {
       bindAdminSession();
+      renderAdminGeminiSettingsCard();
+      renderBilingualInterrogatoire();
     },
     onAuthReady: (user) => {
       if (!isCurrentUserApprovedClinical()) {

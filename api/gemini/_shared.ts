@@ -1,5 +1,13 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  getDynamicGeminiConfig,
+  getFirebaseAdminContext,
+  maskApiKey,
+  resolveEnvGeminiApiKey,
+  saveDynamicGeminiConfig,
+  verifyCallerAuth,
+} from '../_firebaseAdmin.ts';
 
 export const ALLOWED_GEMINI_MODELS = new Set([
   // Gamme Flash
@@ -38,44 +46,75 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/flac',
 ]);
 
-const ENV_KEY_CANDIDATES = [
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'GOOGLE_GENERATIVE_AI_API_KEY',
-  'API_KEY',
-] as const;
-
-function resolveServerGeminiApiKey(): string {
-  for (const name of ENV_KEY_CANDIDATES) {
-    const raw = process.env[name];
-    if (typeof raw === 'string') {
-      const cleaned = raw.trim().replace(/^["']|["']$/g, '');
-      if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
-        return cleaned;
-      }
-    }
+async function authorizeAndGetGeminiClient(authHeader?: string): Promise<
+  | { ok: true; ai: GoogleGenAI; defaultModel: string }
+  | { ok: false; result: HandlerResult }
+> {
+  const authCheck = await verifyCallerAuth(authHeader);
+  if (!authCheck.ok) {
+    return {
+      ok: false,
+      result: { status: authCheck.status, body: { error: authCheck.error } },
+    };
   }
-  return '';
+  if (!authCheck.isAiAuthorized) {
+    return {
+      ok: false,
+      result: {
+        status: 403,
+        body: {
+          error:
+            "Accès IA non autorisé pour ce compte. Demandez l'activation IA (aiEnabled) à l'administrateur ou utilisez le mode sans serveur.",
+        },
+      },
+    };
+  }
+
+  const dyn = await getDynamicGeminiConfig();
+  if (!dyn.apiKey) {
+    return {
+      ok: false,
+      result: {
+        status: 503,
+        body: {
+          error:
+            'Clé API Gemini non configurée côté serveur (définissez-la dans Admin > Configuration API Gemini ou dans Firestore server_config/gemini).',
+        },
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    ai: new GoogleGenAI({
+      apiKey: dyn.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    }),
+    defaultModel: dyn.defaultModel,
+  };
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = resolveServerGeminiApiKey();
-  if (!apiKey) {
-    return null;
+function resolveChosenModel(rawModel: string, defaultModel: string): string {
+  if (rawModel && ALLOWED_GEMINI_MODELS.has(rawModel)) {
+    return rawModel;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  if (defaultModel && ALLOWED_GEMINI_MODELS.has(defaultModel)) {
+    return defaultModel;
+  }
+  return 'gemini-4-hydrogen';
 }
 
-export function getGeminiHealthStatus(): HandlerResult {
-  const apiKey = resolveServerGeminiApiKey();
+export async function getGeminiHealthStatus(): Promise<HandlerResult> {
+  const adminCtx = getFirebaseAdminContext();
+  const dyn = await getDynamicGeminiConfig();
+  const envKey = resolveEnvGeminiApiKey();
   return {
     status: 200,
     body: {
       ok: true,
-      geminiReady: Boolean(apiKey),
+      firebaseAdminReady: adminCtx.configured,
+      geminiReady: Boolean(dyn.apiKey || envKey),
+      source: dyn.source,
     },
   };
 }
@@ -208,20 +247,28 @@ export function formatGeminiError(err: unknown): string {
 }
 
 export async function executeGeminiGenerate(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  authHeader?: string
 ): Promise<HandlerResult> {
   try {
-    const ai = getGeminiClient();
-    if (!ai) return missingKeyResult();
+    const clientRes = await authorizeAndGetGeminiClient(authHeader);
+    if (!clientRes.ok) return clientRes.result;
+    const { ai, defaultModel } = clientRes;
 
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-    const model = ALLOWED_GEMINI_MODELS.has(rawModel)
-      ? rawModel
-      : 'gemini-4-hydrogen';
+    const model = resolveChosenModel(rawModel, defaultModel);
     const promptSystem =
-      typeof payload.systemPrompt === 'string' ? payload.systemPrompt.trim() : '';
+      typeof payload.systemPrompt === 'string'
+        ? payload.systemPrompt.trim()
+        : typeof payload.systemInstruction === 'string'
+        ? payload.systemInstruction.trim()
+        : '';
     const promptUser =
-      typeof payload.userPrompt === 'string' ? payload.userPrompt.trim() : '';
+      typeof payload.userPrompt === 'string'
+        ? payload.userPrompt.trim()
+        : typeof payload.contents === 'string'
+        ? payload.contents.trim()
+        : '';
 
     if (!promptUser) {
       return { status: 400, body: { error: 'Le contenu de la requête est vide.' } };
@@ -253,11 +300,13 @@ export async function executeGeminiGenerate(
 }
 
 export async function executeGeminiTranscribe(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  authHeader?: string
 ): Promise<HandlerResult> {
   try {
-    const ai = getGeminiClient();
-    if (!ai) return missingKeyResult();
+    const clientRes = await authorizeAndGetGeminiClient(authHeader);
+    if (!clientRes.ok) return clientRes.result;
+    const { ai, defaultModel } = clientRes;
 
     const audioBase64 =
       typeof payload.audioBase64 === 'string' ? payload.audioBase64.trim() : '';
@@ -274,9 +323,7 @@ export async function executeGeminiTranscribe(
       typeof payload.questionMg === 'string' ? payload.questionMg.trim() : '';
     const motif = typeof payload.motif === 'string' ? payload.motif.trim() : '';
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-    const translationModel = ALLOWED_GEMINI_MODELS.has(rawModel)
-      ? rawModel
-      : 'gemini-4-hydrogen';
+    const translationModel = resolveChosenModel(rawModel, defaultModel);
 
     if (!audioBase64) {
       return { status: 400, body: { error: 'Données audio vides.' } };
@@ -382,11 +429,13 @@ export async function executeGeminiTranscribe(
 }
 
 export async function executeGeminiOdTriage(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  authHeader?: string
 ): Promise<HandlerResult> {
   try {
-    const ai = getGeminiClient();
-    if (!ai) return missingKeyResult();
+    const clientRes = await authorizeAndGetGeminiClient(authHeader);
+    if (!clientRes.ok) return clientRes.result;
+    const { ai, defaultModel } = clientRes;
 
     const rawText = typeof payload.rawText === 'string' ? payload.rawText.trim() : '';
     const activeMotif =
@@ -396,9 +445,7 @@ export async function executeGeminiOdTriage(
         ? payload.activeQuestionFr.trim()
         : '';
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-    const model = ALLOWED_GEMINI_MODELS.has(rawModel)
-      ? rawModel
-      : 'gemini-4-hydrogen';
+    const model = resolveChosenModel(rawModel, defaultModel);
 
     if (!rawText) {
       return { status: 400, body: { error: 'Texte à trier vide.' } };
@@ -474,16 +521,16 @@ Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
 }
 
 export async function executeGeminiOdInject(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  authHeader?: string
 ): Promise<HandlerResult> {
   try {
-    const ai = getGeminiClient();
-    if (!ai) return missingKeyResult();
+    const clientRes = await authorizeAndGetGeminiClient(authHeader);
+    if (!clientRes.ok) return clientRes.result;
+    const { ai, defaultModel } = clientRes;
 
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-    const model = ALLOWED_GEMINI_MODELS.has(rawModel)
-      ? rawModel
-      : 'gemini-4-hydrogen';
+    const model = resolveChosenModel(rawModel, defaultModel);
 
     const { response, modelUsed } = await generateWithFallbackModel(
       ai,
@@ -556,8 +603,94 @@ RÈGLES ABSOLUES :
   }
 }
 
+export async function executeGeminiUnified(
+  payload: Record<string, unknown>,
+  authHeader?: string
+): Promise<HandlerResult> {
+  const task = typeof payload.task === 'string' ? payload.task.trim() : '';
+  if (task === 'transcribe' || typeof payload.audioBase64 === 'string') {
+    return executeGeminiTranscribe(payload, authHeader);
+  }
+  if (task === 'od-triage' || typeof payload.rawText === 'string') {
+    return executeGeminiOdTriage(payload, authHeader);
+  }
+  if (
+    task === 'od-inject' ||
+    typeof payload.hdmCorrigee === 'string' ||
+    typeof payload.brouillonLibre === 'string'
+  ) {
+    return executeGeminiOdInject(payload, authHeader);
+  }
+  return executeGeminiGenerate(payload, authHeader);
+}
+
+export async function executeAdminGeminiKeyGet(authHeader?: string): Promise<HandlerResult> {
+  const authCheck = await verifyCallerAuth(authHeader);
+  if (!authCheck.ok) {
+    return { status: authCheck.status, body: { error: authCheck.error } };
+  }
+  if (!authCheck.isAdmin) {
+    return { status: 403, body: { error: 'Accès réservé aux administrateurs approuvés.' } };
+  }
+  const adminCtx = getFirebaseAdminContext();
+  const dyn = await getDynamicGeminiConfig();
+  return {
+    status: 200,
+    body: {
+      configured: Boolean(dyn.apiKey),
+      maskedKey: dyn.apiKey ? maskApiKey(dyn.apiKey) : '',
+      defaultModel: dyn.defaultModel || 'gemini-4-hydrogen',
+      updatedAt: dyn.updatedAt || '',
+      updatedBy: dyn.updatedBy || '',
+      source: dyn.source,
+      firebaseAdminReady: adminCtx.configured,
+    },
+  };
+}
+
+export async function executeAdminGeminiKeyPost(
+  payload: Record<string, unknown>,
+  authHeader?: string
+): Promise<HandlerResult> {
+  const authCheck = await verifyCallerAuth(authHeader);
+  if (!authCheck.ok) {
+    return { status: authCheck.status, body: { error: authCheck.error } };
+  }
+  if (!authCheck.isAdmin) {
+    return { status: 403, body: { error: 'Accès réservé aux administrateurs approuvés.' } };
+  }
+
+  const rawKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
+  const rawModel = typeof payload.defaultModel === 'string' ? payload.defaultModel.trim() : '';
+  const safeModel =
+    rawModel && ALLOWED_GEMINI_MODELS.has(rawModel) ? rawModel : 'gemini-4-hydrogen';
+
+  const saved = await saveDynamicGeminiConfig({
+    apiKey: rawKey,
+    defaultModel: safeModel,
+    updatedBy: authCheck.uid,
+  });
+
+  if (!saved.ok) {
+    return { status: saved.status, body: { error: saved.error || 'Enregistrement impossible.' } };
+  }
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      configured: true,
+      maskedKey: saved.maskedKey,
+      defaultModel: saved.defaultModel,
+      updatedAt: saved.updatedAt,
+      source: 'firestore',
+    },
+  };
+}
+
 type NodeRequestWithBody = IncomingMessage & {
   body?: unknown;
+  headers: IncomingMessage['headers'];
 };
 
 type NodeResponseWithHelpers = ServerResponse & {
@@ -606,7 +739,7 @@ async function readRequestBody(req: NodeRequestWithBody): Promise<Record<string,
   }
 }
 
-function sendJson(
+export function sendJson(
   res: NodeResponseWithHelpers,
   status: number,
   body: Record<string, unknown>
@@ -623,8 +756,13 @@ function sendJson(
   res.end(JSON.stringify(body));
 }
 
+function getHeaderAuth(req: NodeRequestWithBody): string {
+  const val = req.headers?.authorization;
+  return Array.isArray(val) ? val[0] || '' : typeof val === 'string' ? val : '';
+}
+
 export function createVercelGeminiHandler(
-  executor: (payload: Record<string, unknown>) => Promise<HandlerResult>
+  executor: (payload: Record<string, unknown>, authHeader?: string) => Promise<HandlerResult>
 ) {
   return async function handler(
     req: NodeRequestWithBody,
@@ -641,7 +779,7 @@ export function createVercelGeminiHandler(
     }
     try {
       const payload = await readRequestBody(req);
-      const result = await executor(payload);
+      const result = await executor(payload, getHeaderAuth(req));
       sendJson(res, result.status, result.body);
     } catch (err: unknown) {
       if (err instanceof PayloadTooLargeError) {
@@ -650,5 +788,39 @@ export function createVercelGeminiHandler(
       }
       sendJson(res, 400, { error: 'Corps de requête invalide.' });
     }
+  };
+}
+
+export function createAdminGeminiKeyHandler() {
+  return async function handler(
+    req: NodeRequestWithBody,
+    res: NodeResponseWithHelpers
+  ): Promise<void> {
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    const authHeader = getHeaderAuth(req);
+    if (req.method === 'GET') {
+      const result = await executeAdminGeminiKeyGet(authHeader);
+      sendJson(res, result.status, result.body);
+      return;
+    }
+    if (req.method === 'POST') {
+      try {
+        const payload = await readRequestBody(req);
+        const result = await executeAdminGeminiKeyPost(payload, authHeader);
+        sendJson(res, result.status, result.body);
+      } catch (err: unknown) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: 'Requête trop volumineuse.' });
+          return;
+        }
+        sendJson(res, 400, { error: 'Corps de requête invalide.' });
+      }
+      return;
+    }
+    sendJson(res, 405, { error: 'Méthode non autorisée.' });
   };
 }

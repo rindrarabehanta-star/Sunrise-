@@ -124,11 +124,18 @@ let unsubscribeGroups: Unsubscribe | null = null;
 let unsubscribeSelfUserDoc: Unsubscribe | null = null;
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
 let offlineMode = false;
-let currentAuthGate: { allowed: boolean; role: UserRole; status: AccountStatus; isAdmin: boolean } = {
+let currentAuthGate: {
+  allowed: boolean;
+  role: UserRole;
+  status: AccountStatus;
+  isAdmin: boolean;
+  aiEnabled: boolean;
+} = {
   allowed: false,
   role: 'praticien',
   status: 'pending',
   isAdmin: false,
+  aiEnabled: false,
 };
 let profileSyncState: ProfileSyncDiagnostic = {
   status: 'idle',
@@ -180,6 +187,26 @@ export function getCurrentStudentOrigin(): StudentOrigin {
 export function isCurrentUserApprovedAdmin(): boolean {
   if (offlineMode || !auth?.currentUser) return false;
   return currentAuthGate.allowed && currentAuthGate.isAdmin;
+}
+
+export function isCurrentUserAiEnabled(): boolean {
+  if (offlineMode || !auth?.currentUser) return false;
+  return (
+    currentAuthGate.isAdmin ||
+    (currentAuthGate.allowed &&
+      currentAuthGate.status === 'approved' &&
+      currentAuthGate.aiEnabled)
+  );
+}
+
+export async function getFirebaseIdToken(): Promise<string> {
+  const user = auth?.currentUser;
+  if (!user || offlineMode || !isBrowserOnline()) return '';
+  try {
+    return await user.getIdToken();
+  } catch {
+    return '';
+  }
 }
 
 export function isCurrentUserApprovedClinical(): boolean {
@@ -506,16 +533,23 @@ function sanitizeStageHistory(raw?: StageHistoryEntry[]): StageHistoryEntry[] {
 async function ensureInitialUserDocument(user: User): Promise<{
   role: UserRole;
   status: AccountStatus;
+  aiEnabled: boolean;
   createdAt: string;
 }> {
   const isVerifiedBootstrapAdmin =
     (user.email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL && Boolean(user.emailVerified);
   const defaultRole: UserRole = isVerifiedBootstrapAdmin ? 'admin' : 'praticien';
   const defaultStatus: AccountStatus = isVerifiedBootstrapAdmin ? 'approved' : 'pending';
+  const defaultAiEnabled = isVerifiedBootstrapAdmin;
   const nowIso = new Date().toISOString();
 
   if (!db || !isBrowserOnline()) {
-    return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+    return {
+      role: defaultRole,
+      status: defaultStatus,
+      aiEnabled: defaultAiEnabled,
+      createdAt: nowIso,
+    };
   }
 
   try {
@@ -544,6 +578,7 @@ async function ensureInitialUserDocument(user: User): Promise<{
         nom: displayName,
         role: defaultRole,
         status: defaultStatus,
+        aiEnabled: defaultAiEnabled,
         studentOrigin,
         requestedRole,
         createdAt: nowIso,
@@ -551,7 +586,12 @@ async function ensureInitialUserDocument(user: User): Promise<{
         isOnline: false,
         lastSeenMs: nowMs,
       });
-      return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+      return {
+        role: defaultRole,
+        status: defaultStatus,
+        aiEnabled: defaultAiEnabled,
+        createdAt: nowIso,
+      };
     }
     const d = snap.data() as Record<string, unknown>;
     const rawRole = String(d.role || 'praticien');
@@ -568,13 +608,23 @@ async function ensureInitialUserDocument(user: User): Promise<{
         : rawStatus === 'approved' || rawStatus === 'rejected'
         ? rawStatus
         : 'pending';
+    const aiEnabled =
+      isVerifiedBootstrapAdmin || (role === 'admin' && status === 'approved')
+        ? true
+        : Boolean(d.aiEnabled);
     return {
       role,
       status,
+      aiEnabled,
       createdAt: typeof d.createdAt === 'string' ? d.createdAt : nowIso,
     };
   } catch {
-    return { role: defaultRole, status: defaultStatus, createdAt: nowIso };
+    return {
+      role: defaultRole,
+      status: defaultStatus,
+      aiEnabled: defaultAiEnabled,
+      createdAt: nowIso,
+    };
   }
 }
 
@@ -759,18 +809,25 @@ function startCloudListeners(user: User): void {
 
 let networkListenersBound = false;
 
-function applyAccessGateScreen(user: User, role: UserRole, status: AccountStatus): void {
+function applyAccessGateScreen(
+  user: User,
+  role: UserRole,
+  status: AccountStatus,
+  aiEnabled = false
+): void {
   const isClinicalApproved = status === 'approved' && (role === 'praticien' || role === 'admin');
   const isInterpreterApproved = status === 'approved' && role === 'interprete';
   const isAdmin = status === 'approved' && role === 'admin';
+  const effectiveAiEnabled = isAdmin ? true : Boolean(aiEnabled);
 
   currentAuthGate = {
     allowed: isClinicalApproved,
     role,
     status,
     isAdmin,
+    aiEnabled: effectiveAiEnabled,
   };
-  saveProfileLocal({ role, status });
+  saveProfileLocal({ role, status, aiEnabled: effectiveAiEnabled });
   updateAccountHeaderUI(user);
 
   setHidden('auth-screen', true);
@@ -830,8 +887,8 @@ export async function refreshCurrentUserAccessStatus(): Promise<void> {
   }
   try {
     await user.reload();
-    const { role, status } = await ensureInitialUserDocument(user);
-    applyAccessGateScreen(user, role, status);
+    const { role, status, aiEnabled } = await ensureInitialUserDocument(user);
+    applyAccessGateScreen(user, role, status, aiEnabled);
     if (status === 'approved' && (role === 'praticien' || role === 'admin')) {
       await syncUserProfile(user);
       startPresenceHeartbeat(user);
@@ -960,7 +1017,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
         }
       }
 
-      applyAccessGateScreen(user, initialMeta.role, initialMeta.status);
+      applyAccessGateScreen(user, initialMeta.role, initialMeta.status, initialMeta.aiEnabled);
 
       if (initialMeta.status === 'approved' && (initialMeta.role === 'praticien' || initialMeta.role === 'admin')) {
         if (isBrowserOnline()) {
@@ -976,7 +1033,7 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
         callbacks?.onAuthReady(null);
       }
 
-      // Live listener on own users/{uid} document so approval unlocks automatically
+      // Live listener on own users/{uid} document so approval & AI access unlock automatically
       if (db && isBrowserOnline()) {
         unsubscribeSelfUserDoc = onSnapshot(
           doc(db, 'users', user.uid),
@@ -998,12 +1055,30 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
               : rawStatus === 'approved' || rawStatus === 'rejected'
               ? rawStatus
               : 'pending';
+            const nextAiEnabled =
+              isVerifiedBootstrapAdmin || (nextRole === 'admin' && nextStatus === 'approved')
+                ? true
+                : Boolean(d.aiEnabled);
 
+            const gateWasApproved = currentAuthGate.status === 'approved';
             const changed =
-              nextRole !== currentAuthGate.role || nextStatus !== currentAuthGate.status;
+              nextRole !== currentAuthGate.role ||
+              nextStatus !== currentAuthGate.status ||
+              nextAiEnabled !== currentAuthGate.aiEnabled;
             if (changed) {
-              applyAccessGateScreen(user, nextRole, nextStatus);
-              if (
+              const aiOnlyChanged =
+                gateWasApproved &&
+                nextRole === currentAuthGate.role &&
+                nextStatus === currentAuthGate.status;
+              applyAccessGateScreen(user, nextRole, nextStatus, nextAiEnabled);
+              if (aiOnlyChanged) {
+                callbacks?.onProfileSynced?.(getProfileSyncDiagnostic());
+                showToast(
+                  nextAiEnabled
+                    ? 'Accès IA activé sur votre compte par l’administrateur !'
+                    : 'Accès IA serveur désactivé sur votre compte.'
+                );
+              } else if (
                 nextStatus === 'approved' &&
                 (nextRole === 'praticien' || nextRole === 'admin')
               ) {
@@ -1025,7 +1100,13 @@ export function initFirebaseAuth(cb: AuthCallbacks): void {
       }
     } else {
       detachListeners();
-      currentAuthGate = { allowed: false, role: 'praticien', status: 'pending', isAdmin: false };
+      currentAuthGate = {
+        allowed: false,
+        role: 'praticien',
+        status: 'pending',
+        isAdmin: false,
+        aiEnabled: false,
+      };
       profileSyncState = { status: 'idle', errorCode: '', errorMessage: '', lastSyncAt: 0 };
       setHidden('pending-approval-screen', true);
       setHidden('interpreter-redirect-screen', true);
@@ -1085,8 +1166,14 @@ export function bypassAuth(): void {
   if (db) {
     void disableNetwork(db).catch(() => {});
   }
-  currentAuthGate = { allowed: true, role: 'praticien', status: 'approved', isAdmin: false };
-  saveProfileLocal({ mode: 'local', role: 'praticien', status: 'approved' });
+  currentAuthGate = {
+    allowed: true,
+    role: 'praticien',
+    status: 'approved',
+    isAdmin: false,
+    aiEnabled: false,
+  };
+  saveProfileLocal({ mode: 'local', role: 'praticien', status: 'approved', aiEnabled: false });
   getOrCreateDeviceId();
   updateAccountHeaderUI(null);
   setHidden('auth-screen', true);
@@ -1150,7 +1237,7 @@ export async function handleLogin(): Promise<void> {
     offlineMode = false;
     saveProfileLocal({ mode: 'cloud' });
     const meta = await ensureInitialUserDocument(cred.user);
-    applyAccessGateScreen(cred.user, meta.role, meta.status);
+    applyAccessGateScreen(cred.user, meta.role, meta.status, meta.aiEnabled);
     if (meta.status === 'approved' && (meta.role === 'praticien' || meta.role === 'admin')) {
       await syncUserProfile(cred.user, { forceDevice: true });
       callbacks?.onSwitchView('stages');
@@ -1206,7 +1293,7 @@ export async function handleSignUp(): Promise<void> {
     saveProfileLocal({ mode: 'cloud' });
     getOrCreateDeviceId();
     const meta = await ensureInitialUserDocument(cred.user);
-    applyAccessGateScreen(cred.user, meta.role, meta.status);
+    applyAccessGateScreen(cred.user, meta.role, meta.status, meta.aiEnabled);
     if (meta.status === 'approved') {
       await syncUserProfile(cred.user, { forceDevice: true });
       callbacks?.onSwitchView('stages');
@@ -1279,7 +1366,13 @@ export async function handleLogout(): Promise<void> {
     }
   }
   offlineMode = false;
-  currentAuthGate = { allowed: false, role: 'praticien', status: 'pending', isAdmin: false };
+  currentAuthGate = {
+    allowed: false,
+    role: 'praticien',
+    status: 'pending',
+    isAdmin: false,
+    aiEnabled: false,
+  };
   closeAccountModal();
   setHidden('pending-approval-screen', true);
   setHidden('interpreter-redirect-screen', true);

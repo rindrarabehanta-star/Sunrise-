@@ -700,6 +700,12 @@ export function isServerSideGeminiSelected(): boolean {
   return getSelectedAIProviderInfo().provider === 'google';
 }
 
+let observationAuthTokenProvider: () => Promise<string> = async () => '';
+
+export function setObservationAuthTokenProvider(provider: () => Promise<string>): void {
+  observationAuthTokenProvider = provider;
+}
+
 export async function callSelectedAIProvider(promptSystem: string, promptUser: string): Promise<string> {
   const apiKey = getValue('openrouter-api-key');
   const selection = $input('openrouter-model')?.value || 'google|gemini-4-hydrogen';
@@ -715,9 +721,18 @@ export async function callSelectedAIProvider(promptSystem: string, promptUser: s
   }
 
   if (provider === 'google') {
+    const idToken = await observationAuthTokenProvider();
+    if (!idToken) {
+      throw new Error(
+        "Connectez-vous avec un compte Firebase autorisé (Accès IA activé) pour utiliser Gemini côté serveur."
+      );
+    }
     const response = await fetch('/api/gemini/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
       body: JSON.stringify({
         model,
         systemPrompt: promptSystem,

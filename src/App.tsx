@@ -3212,6 +3212,9 @@ export default function App() {
               </div>
             </div>
 
+            {/* SECTION ADMIN UNIQUEMENT : CONFIGURATION DYNAMIQUE CLÉ API GEMINI (SERVEUR) */}
+            <div id="settings-admin-gemini-container" className="hidden" />
+
             {/* GESTION DU STAGE VALIDÉ, RETRAIT & HISTORIQUE DES PÉRIODES */}
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">

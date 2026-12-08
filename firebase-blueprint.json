@@ -14,6 +14,9 @@
         "nom": { "type": "string" },
         "role": { "type": "string", "enum": ["praticien", "interprete", "admin"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "aiEnabled": { "type": "boolean" },
+        "studentOrigin": { "type": "string", "enum": ["malagasy", "etranger"] },
+        "requestedRole": { "type": "string", "enum": ["praticien", "interprete"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "reviewedBy": { "type": "string" },
@@ -122,6 +125,18 @@
         "lastMessageAtMs": { "type": "number" }
       },
       "required": ["id", "type", "memberUids"]
+    },
+    "ServerGeminiConfig": {
+      "title": "ServerGeminiConfig",
+      "description": "Configuration API Gemini côté serveur uniquement (inaccessible au client)",
+      "type": "object",
+      "properties": {
+        "apiKey": { "type": "string" },
+        "defaultModel": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["apiKey", "updatedAt"]
     }
   },
   "firestore": {
@@ -164,6 +179,10 @@
     "/conversations/{convId}": {
       "schema": "Conversation",
       "description": "Messagerie sécurisée entre praticiens approuvés"
+    },
+    "/server_config/{docId}": {
+      "schema": "ServerGeminiConfig",
+      "description": "Stockage dynamique de la clé API Gemini côté serveur uniquement"
     }
   }
 }

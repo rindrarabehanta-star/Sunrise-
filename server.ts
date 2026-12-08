@@ -4,10 +4,13 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  executeAdminGeminiKeyGet,
+  executeAdminGeminiKeyPost,
   executeGeminiGenerate,
   executeGeminiOdInject,
   executeGeminiOdTriage,
   executeGeminiTranscribe,
+  executeGeminiUnified,
   getGeminiHealthStatus,
 } from './api/gemini/_shared.ts';
 
@@ -22,28 +25,61 @@ async function startServer() {
 
   app.use(express.json({ limit: '15mb' }));
 
-  app.get('/api/gemini/health', (_req, res) => {
-    const result = getGeminiHealthStatus();
+  app.get('/api/gemini/health', async (_req, res) => {
+    const result = await getGeminiHealthStatus();
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/gemini', async (req, res) => {
+    const result = await executeGeminiUnified(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
     res.status(result.status).json(result.body);
   });
 
   app.post('/api/gemini/generate', async (req, res) => {
-    const result = await executeGeminiGenerate((req.body ?? {}) as Record<string, unknown>);
+    const result = await executeGeminiGenerate(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
     res.status(result.status).json(result.body);
   });
 
   app.post('/api/gemini/transcribe', async (req, res) => {
-    const result = await executeGeminiTranscribe((req.body ?? {}) as Record<string, unknown>);
+    const result = await executeGeminiTranscribe(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
     res.status(result.status).json(result.body);
   });
 
   app.post('/api/gemini/od-triage', async (req, res) => {
-    const result = await executeGeminiOdTriage((req.body ?? {}) as Record<string, unknown>);
+    const result = await executeGeminiOdTriage(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
     res.status(result.status).json(result.body);
   });
 
   app.post('/api/gemini/od-inject', async (req, res) => {
-    const result = await executeGeminiOdInject((req.body ?? {}) as Record<string, unknown>);
+    const result = await executeGeminiOdInject(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/admin/gemini-key', async (req, res) => {
+    const result = await executeAdminGeminiKeyGet(req.headers.authorization);
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/admin/gemini-key', async (req, res) => {
+    const result = await executeAdminGeminiKeyPost(
+      (req.body ?? {}) as Record<string, unknown>,
+      req.headers.authorization
+    );
     res.status(result.status).json(result.body);
   });
 

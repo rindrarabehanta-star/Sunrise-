@@ -377,6 +377,7 @@ export interface AccountProfile {
   mode: string;
   role?: UserRole;
   status?: AccountStatus;
+  aiEnabled?: boolean;
   studentOrigin?: StudentOrigin;
   requestedRole?: RequestedAccessRole;
   currentStageId?: StageId | '';
