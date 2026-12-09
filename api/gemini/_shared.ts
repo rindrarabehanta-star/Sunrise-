@@ -299,6 +299,13 @@ export async function executeGeminiGenerate(
   }
 }
 
+const NON_LATIN_SCRIPT_REGEX =
+  /[\u0370-\u03FF\u0400-\u052F\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u0900-\u0DFF\u0E00-\u0E7F\u1100-\u11FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+
+function containsNonLatinScript(text: string | undefined): boolean {
+  return Boolean(text && NON_LATIN_SCRIPT_REGEX.test(text));
+}
+
 export async function executeGeminiTranscribe(
   payload: Record<string, unknown>,
   authHeader?: string
@@ -322,6 +329,12 @@ export async function executeGeminiTranscribe(
     const questionMg =
       typeof payload.questionMg === 'string' ? payload.questionMg.trim() : '';
     const motif = typeof payload.motif === 'string' ? payload.motif.trim() : '';
+    const rawPreferredLang =
+      typeof payload.preferredLanguage === 'string'
+        ? payload.preferredLanguage.trim().toLowerCase()
+        : 'auto';
+    const preferredLanguage: 'mg' | 'fr' | 'auto' =
+      rawPreferredLang === 'mg' || rawPreferredLang === 'fr' ? rawPreferredLang : 'auto';
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
     const translationModel = resolveChosenModel(rawModel, defaultModel);
 
@@ -335,66 +348,128 @@ export async function executeGeminiTranscribe(
       };
     }
 
-    const { response: transcribeResponse } = await generateWithFallbackModel(
-      ai,
-      'gemini-3.5-transcribe',
-      'gemini-2.5-flash',
-      {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: audioBase64,
-              },
-            },
-            {
-              text: 'Transcris exactement cet audio clinique tel qu’il est prononcé (en malgache / teny gasy ou en français). Retourne uniquement la transcription fidèle sans inventer de mots.',
-            },
-          ],
-        },
-      }
-    );
+    const audioPart = {
+      inlineData: {
+        mimeType,
+        data: audioBase64,
+      },
+    };
 
-    const rawTranscript = (transcribeResponse.text || '').trim();
-    if (!rawTranscript) {
-      return {
-        status: 502,
-        body: { error: 'Aucune parole détectée dans l’enregistrement audio.' },
-      };
+    const langRuleText =
+      preferredLanguage === 'mg'
+        ? 'Langue parlée attendue : MALGACHE (Teny Gasy, Madagascar) uniquement.'
+        : preferredLanguage === 'fr'
+        ? 'Langue parlée attendue : FRANÇAIS uniquement.'
+        : 'Langues possibles uniquement : MALGACHE (Teny Gasy, Madagascar) ou FRANÇAIS (ou mélange malgache-français).';
+
+    const transcribePrompt = [
+      'Transcris fidèlement cet audio de consultation médicale à Madagascar.',
+      langRuleText,
+      'RÈGLE STRICTE : écris EXCLUSIVEMENT en alphabet latin (orthographe malgache officielle ou française).',
+      'N’utilise JAMAIS d’alphabet devanagari/hindi, arabe, cyrillique ou asiatique, et ne confonds jamais le malgache avec le hindi/arabe/indonésien (ex. « Salama », « Salama tompoko », « Salama daholo » sont du malgache en alphabet latin).',
+      'Retourne uniquement les mots prononcés sans rien inventer.',
+    ].join(' ');
+
+    let candidateTranscript = '';
+    try {
+      const { response: transcribeResponse } = await generateWithFallbackModel(
+        ai,
+        'gemini-3.5-transcribe',
+        'gemini-2.5-flash',
+        {
+          contents: {
+            parts: [audioPart, { text: transcribePrompt }],
+          },
+        }
+      );
+      const rawStep1 = (transcribeResponse.text || '').trim();
+      if (rawStep1 && !containsNonLatinScript(rawStep1)) {
+        candidateTranscript = rawStep1;
+      }
+    } catch (step1Err) {
+      console.warn('[/api/gemini/transcribe] Step 1 ASR fallback vers écoute multimodale:', step1Err);
     }
 
-    const { response: translateResponse, modelUsed } = await generateWithFallbackModel(
-      ai,
-      translationModel,
-      'gemini-2.5-flash',
-      {
-        contents: [
-          `Motif clinique actif : ${motif || 'Non précisé'}`,
-          questionMg ? `Question posée (MG) : ${questionMg}` : '',
-          questionFr ? `Question posée (FR) : ${questionFr}` : '',
-          `Transcription brute obtenue : ${rawTranscript}`,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        config: {
-          systemInstruction:
-            'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français. Traduis fidèlement la transcription brute en français clair et clinique sans JAMAIS inventer de symptôme, d’antécédent ou de négation absente de l’audio.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedLanguage: { type: Type.STRING },
-              frenchTranslation: { type: Type.STRING },
-              clinicalSummaryFr: { type: Type.STRING },
-            },
-            required: ['detectedLanguage', 'frenchTranslation', 'clinicalSummaryFr'],
+    const step2ContextPrompt = [
+      `Contexte géographique : consultation hospitalière à Madagascar.`,
+      langRuleText,
+      `Motif clinique actif : ${motif || 'Non précisé'}`,
+      questionMg ? `Question posée (MG) : ${questionMg}` : '',
+      questionFr ? `Question posée (FR) : ${questionFr}` : '',
+      candidateTranscript
+        ? `Pré-transcription ASR indicative (à vérifier et corriger si besoin d'après l'audio) : ${candidateTranscript}`
+        : `Aucune pré-transcription valide retenue : transcris directement depuis l'audio ci-joint en malgache (teny gasy) ou français (alphabet latin uniquement).`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const step2SystemInstruction = [
+      'Tu es un transcripteur et traducteur médical expert de Madagascar (Malgache / Teny Gasy officiel & dialectes malgaches ↔ Français clinique).',
+      'Écoute directement l’audio ci-joint. Le locuteur parle EXCLUSIVEMENT en malgache (teny gasy) ou en français — jamais en hindi, arabe, ourdou, indonésien ou swahili.',
+      '1) Dans correctedRawTranscript : écris exactement ce qui est prononcé dans l’audio, STRICTEMENT en alphabet latin (ex. « Salama daholo », « Salama tompoko », « Marary ny lohako », « Tsy mahita tory »). Si la pré-transcription indicative a confondu la langue ou utilisé un autre script, corrige-la entièrement d’après l’audio.',
+      '2) Dans detectedLanguage : indique "mg" (malgache), "fr" (français) ou "mg/fr" (bilingue).',
+      '3) Dans frenchTranslation et clinicalSummaryFr : traduis fidèlement en français clinique clair sans JAMAIS inventer de symptôme, d’antécédent ou de négation absent de l’audio.',
+    ].join('\n');
+
+    const step2Schema = {
+      type: Type.OBJECT,
+      properties: {
+        correctedRawTranscript: { type: Type.STRING },
+        detectedLanguage: { type: Type.STRING },
+        frenchTranslation: { type: Type.STRING },
+        clinicalSummaryFr: { type: Type.STRING },
+      },
+      required: [
+        'correctedRawTranscript',
+        'detectedLanguage',
+        'frenchTranslation',
+        'clinicalSummaryFr',
+      ],
+    };
+
+    let translateResponse;
+    let modelUsed = translationModel;
+    try {
+      const res = await generateWithFallbackModel(
+        ai,
+        translationModel,
+        'gemini-2.5-flash',
+        {
+          contents: {
+            parts: [audioPart, { text: step2ContextPrompt }],
           },
-        },
+          config: {
+            systemInstruction: step2SystemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: step2Schema,
+          },
+        }
+      );
+      translateResponse = res.response;
+      modelUsed = res.modelUsed;
+    } catch (multimodalErr) {
+      if (!candidateTranscript) {
+        throw multimodalErr;
       }
-    );
+      const resTextOnly = await generateWithFallbackModel(
+        ai,
+        translationModel,
+        'gemini-2.5-flash',
+        {
+          contents: step2ContextPrompt,
+          config: {
+            systemInstruction: step2SystemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: step2Schema,
+          },
+        }
+      );
+      translateResponse = resTextOnly.response;
+      modelUsed = resTextOnly.modelUsed;
+    }
 
     const parsed = safeParseModelJson<{
+      correctedRawTranscript?: string;
       detectedLanguage?: string;
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
@@ -408,11 +483,27 @@ export async function executeGeminiTranscribe(
       };
     }
 
+    const correctedCandidate = (parsed.correctedRawTranscript || '').trim();
+    const rawTranscript =
+      correctedCandidate && !containsNonLatinScript(correctedCandidate)
+        ? correctedCandidate
+        : candidateTranscript;
+
+    if (!rawTranscript) {
+      return {
+        status: 502,
+        body: {
+          error:
+            'Aucune parole malgache ou française claire détectée dans cet extrait audio.',
+        },
+      };
+    }
+
     return {
       status: 200,
       body: {
         rawTranscript,
-        detectedLanguage: parsed.detectedLanguage || 'mg/fr',
+        detectedLanguage: parsed.detectedLanguage || (preferredLanguage === 'auto' ? 'mg/fr' : preferredLanguage),
         frenchTranslation: parsed.frenchTranslation || rawTranscript,
         clinicalSummaryFr:
           parsed.clinicalSummaryFr || parsed.frenchTranslation || rawTranscript,

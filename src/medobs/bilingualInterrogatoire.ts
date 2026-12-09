@@ -101,6 +101,7 @@ interface EphemeralVoiceCapture {
   rawTranscript: string;
   frenchTranslation: string;
   clinicalSummaryFr: string;
+  detectedLanguage?: string;
   browserTranscript?: string;
   usedBrowserFallback?: boolean;
   createdAtLabel: string;
@@ -163,7 +164,20 @@ interface BilingualModuleRuntimeState {
   taskMsgDrafts: Record<string, string>;
   openChatTaskIds: Set<string>;
   sendingMsgTaskIds: Set<string>;
+  voiceLanguageMode: 'auto' | 'mg' | 'fr';
   onPatientSavedCallback?: (() => void) | null;
+}
+
+const VOICE_LANG_STORAGE_KEY = 'medobs_voice_lang_mode';
+
+function loadSavedVoiceLanguageMode(): 'auto' | 'mg' | 'fr' {
+  try {
+    const raw = localStorage.getItem(VOICE_LANG_STORAGE_KEY);
+    if (raw === 'mg' || raw === 'fr' || raw === 'auto') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
 }
 
 export function createEmptyInterrogatoireData(): InterrogatoireBilingueData {
@@ -206,6 +220,7 @@ const runtime: BilingualModuleRuntimeState = {
   taskMsgDrafts: {},
   openChatTaskIds: new Set(),
   sendingMsgTaskIds: new Set(),
+  voiceLanguageMode: loadSavedVoiceLanguageMode(),
   onPatientSavedCallback: null,
 };
 
@@ -239,6 +254,7 @@ interface StoredVoiceCaptureRecord {
   rawTranscript: string;
   frenchTranslation: string;
   clinicalSummaryFr: string;
+  detectedLanguage?: string;
   browserTranscript?: string;
   usedBrowserFallback?: boolean;
   createdAtLabel: string;
@@ -283,6 +299,7 @@ async function saveCaptureToIndexedDB(cap: EphemeralVoiceCapture): Promise<void>
       rawTranscript: cap.rawTranscript,
       frenchTranslation: cap.frenchTranslation,
       clinicalSummaryFr: cap.clinicalSummaryFr,
+      detectedLanguage: cap.detectedLanguage,
       browserTranscript: cap.browserTranscript,
       usedBrowserFallback: cap.usedBrowserFallback,
       createdAtLabel: cap.createdAtLabel,
@@ -355,6 +372,7 @@ async function restoreCapturesFromIndexedDB(): Promise<void> {
         rawTranscript: r.rawTranscript || '',
         frenchTranslation: r.frenchTranslation || '',
         clinicalSummaryFr: r.clinicalSummaryFr || '',
+        detectedLanguage: r.detectedLanguage,
         browserTranscript: r.browserTranscript,
         usedBrowserFallback: r.usedBrowserFallback,
         createdAtLabel: r.createdAtLabel || '',
@@ -784,7 +802,7 @@ function startParallelSpeechRecognition(): void {
   try {
     voiceBuffer.liveBrowserTranscript = '';
     const rec = new Ctor();
-    rec.lang = 'fr-FR';
+    rec.lang = runtime.voiceLanguageMode === 'mg' ? 'mg-MG' : 'fr-FR';
     rec.continuous = true;
     rec.interimResults = true;
     let finalSegments = '';
@@ -853,7 +871,7 @@ function toggleDirectBrowserDictation(): void {
 
   try {
     const rec = new Ctor();
-    rec.lang = 'fr-FR';
+    rec.lang = runtime.voiceLanguageMode === 'mg' ? 'mg-MG' : 'fr-FR';
     rec.continuous = true;
     rec.interimResults = true;
     let finalSegments = '';
@@ -878,7 +896,10 @@ function toggleDirectBrowserDictation(): void {
     };
 
     rec.onerror = (ev: SpeechRecognitionErrorEventLike) => {
-      if (ev?.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
+      if (ev?.error === 'language-not-supported') {
+        voiceBuffer.lastError =
+          'Le navigateur ne prend pas en charge la dictée locale en malgache (mg-MG). Utilisez « Dictée IA (20 s) » ou basculez en Français pour la dictée sans serveur.';
+      } else if (ev?.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
         voiceBuffer.lastError = `Reconnaissance vocale navigateur : ${ev.error}. Vous pouvez utiliser la saisie texte libre.`;
       }
       voiceBuffer.directDictationActive = false;
@@ -1106,6 +1127,13 @@ async function transcribeCaptureViaGroq(
   const fd = new FormData();
   fd.append('file', capture.blob, `audio.${ext}`);
   fd.append('model', 'whisper-large-v3-turbo');
+  fd.append(
+    'prompt',
+    'Consultation médicale à Madagascar en malgache (teny gasy, alphabet latin) et français. Exemples : Salama tompoko, Salama daholo, Marary ny lohako, Tsy mahita tory, Fanaviana, Kohaka.'
+  );
+  if (runtime.voiceLanguageMode === 'fr') {
+    fd.append('language', 'fr');
+  }
 
   const resp = await fetchWithTransientRetry('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
@@ -1122,7 +1150,7 @@ async function transcribeCaptureViaGroq(
   let clinicalSummaryFr = rawTranscript;
   try {
     const translated = await callSelectedAIProvider(
-      'Tu es un traducteur médical bilingue malgache ↔ français. Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"..."} sans rien inventer.',
+      'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français. Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"..."} sans rien inventer.',
       `Transcription brute : ${rawTranscript}`
     );
     const parsed = extractJsonObjectFromText<{
@@ -1151,6 +1179,7 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       capture.rawTranscript = groqRes.rawTranscript;
       capture.frenchTranslation = groqRes.frenchTranslation;
       capture.clinicalSummaryFr = groqRes.clinicalSummaryFr;
+      capture.detectedLanguage = runtime.voiceLanguageMode === 'auto' ? 'mg/fr' : runtime.voiceLanguageMode;
       capture.usedBrowserFallback = false;
       capture.status = 'ready';
       capture.errorMsg = undefined;
@@ -1187,6 +1216,7 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
           motif: runtime.data.motifEntree || proto?.motif || '',
           questionMg: q?.texte_mg || '',
           questionFr: q?.texte_fr || '',
+          preferredLanguage: runtime.voiceLanguageMode,
           model: getSelectedGeminiModel(),
         }),
       },
@@ -1198,6 +1228,7 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
 
     const data = await parseApiJsonResponse<{
       rawTranscript?: string;
+      detectedLanguage?: string;
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
     }>(response, 'transcription');
@@ -1210,6 +1241,7 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
     }
 
     capture.rawTranscript = rawText;
+    capture.detectedLanguage = normalizeText(data.detectedLanguage) || 'mg/fr';
     capture.frenchTranslation = frText;
     capture.clinicalSummaryFr = summaryText;
     capture.usedBrowserFallback = false;
@@ -2684,7 +2716,16 @@ export function renderBilingualInterrogatoire(): void {
             }
           </span>
         </div>
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <select
+            id="bilingual-voice-lang"
+            class="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-[11px] outline-none focus:ring-2 focus:ring-medical-500"
+            title="Langue attendue pour la transcription vocale"
+          >
+            <option value="auto" ${runtime.voiceLanguageMode === 'auto' ? 'selected' : ''}>🇲🇬/🇫🇷 Auto (Malgache &amp; Français)</option>
+            <option value="mg" ${runtime.voiceLanguageMode === 'mg' ? 'selected' : ''}>🇲🇬 Malgache (Teny Gasy)</option>
+            <option value="fr" ${runtime.voiceLanguageMode === 'fr' ? 'selected' : ''}>🇫🇷 Français uniquement</option>
+          </select>
           <button
             type="button"
             data-od-action="toggle-mic"
@@ -2814,6 +2855,19 @@ export function renderBilingualInterrogatoire(): void {
                             : cap.status === 'error'
                             ? '<span class="ml-1.5 text-rose-600">Erreur réseau/IA</span>'
                             : '<span class="ml-1.5 text-emerald-600">Prêt à relire</span>'
+                        }
+                        ${
+                          cap.detectedLanguage && cap.status === 'ready'
+                            ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold">${
+                                cap.detectedLanguage.toLowerCase().includes('mg') && cap.detectedLanguage.toLowerCase().includes('fr')
+                                  ? '🇲🇬/🇫🇷 MG + FR'
+                                  : cap.detectedLanguage.toLowerCase().includes('mg')
+                                  ? '🇲🇬 Malgache'
+                                  : cap.detectedLanguage.toLowerCase().includes('fr')
+                                  ? '🇫🇷 Français'
+                                  : escapeHtml(cap.detectedLanguage)
+                              }</span>`
+                            : ''
                         }
                         ${
                           cap.usedBrowserFallback
@@ -3123,6 +3177,26 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
   if (odSelect) {
     odSelect.onchange = () => {
       selectOdProtocol(odSelect.value);
+    };
+  }
+
+  const voiceLangSelect = container.querySelector<HTMLSelectElement>('#bilingual-voice-lang');
+  if (voiceLangSelect) {
+    voiceLangSelect.onchange = () => {
+      const val = voiceLangSelect.value;
+      runtime.voiceLanguageMode = val === 'mg' || val === 'fr' ? val : 'auto';
+      try {
+        localStorage.setItem(VOICE_LANG_STORAGE_KEY, runtime.voiceLanguageMode);
+      } catch {
+        // ignore storage error
+      }
+      showToast(
+        runtime.voiceLanguageMode === 'mg'
+          ? 'Mode vocal : Malgache (Teny Gasy) prioritaire'
+          : runtime.voiceLanguageMode === 'fr'
+          ? 'Mode vocal : Français uniquement'
+          : 'Mode vocal : Auto Malgache & Français'
+      );
     };
   }
 
