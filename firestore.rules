@@ -396,7 +396,13 @@ service cloud.firestore {
     // ===============================================================
 
     match /library_files/{fileId} {
-      allow read: if isValidId(fileId) && isApproved() && (
+      allow get: if isValidId(fileId) && isApproved() && (
+        resource.data.scope == 'public'
+        || resource.data.ownerUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow list: if isApproved() && (
         resource.data.scope == 'public'
         || resource.data.ownerUid == request.auth.uid
         || isAdmin()

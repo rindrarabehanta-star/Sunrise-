@@ -72,6 +72,7 @@ interface LibraryModuleState {
     dataUrl: string;
   } | null;
   cloudError: string;
+  lastBoundKey: string;
   pendingDeleteId: string | null;
   deleteTimer?: ReturnType<typeof setTimeout>;
   saving: boolean;
@@ -128,9 +129,19 @@ const state: LibraryModuleState = {
   inputMode: 'file',
   selectedFileDraft: null,
   cloudError: '',
+  lastBoundKey: '',
   pendingDeleteId: null,
   saving: false,
 };
+
+function isPermissionDeniedMsg(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('permission') ||
+    lower.includes('insufficient') ||
+    lower.includes('permission-denied')
+  );
+}
 
 function reportLibraryFirestoreError(
   error: unknown,
@@ -144,9 +155,9 @@ function reportLibraryFirestoreError(
     path,
     uid: state.getActiveUid(),
   };
-  console.error('Firestore Library Error:', JSON.stringify(info));
-  if (raw.toLowerCase().includes('permission') || raw.toLowerCase().includes('insufficient')) {
-    return 'Accès Firestore refusé pour library_files : vérifiez que les règles firestore.rules à jour sont publiées dans la Console Firebase.';
+  console.warn('Firestore Library Fallback:', JSON.stringify(info));
+  if (isPermissionDeniedMsg(raw)) {
+    return 'Synchronisation cloud de library_files en attente : publiez les règles firestore.rules à jour (section library_files) dans la Console Firebase. Mode local actif en attendant.';
   }
   return raw || 'Erreur réseau Firestore.';
 }
@@ -611,14 +622,24 @@ export function detachLibraryListeners(): void {
   state.publicFiles = [];
   state.personalFiles = [];
   state.cloudError = '';
+  state.lastBoundKey = '';
 }
 
-export function bindLibrarySession(): void {
-  detachLibraryListeners();
+export function bindLibrarySession(force = false): void {
   const uid = state.getActiveUid();
+  const approved = state.isApproved();
+  const offline = state.isOffline();
+  const nextKey = `${uid}__${approved ? '1' : '0'}__${offline ? '1' : '0'}`;
+
+  if (!force && state.lastBoundKey === nextKey) {
+    return;
+  }
+
+  detachLibraryListeners();
+  state.lastBoundKey = nextKey;
   const cached = loadLocalLibraryCache();
 
-  if (state.isOffline() || !state.db || !uid || uid === 'local_user' || !state.isApproved()) {
+  if (offline || !state.db || !uid || uid === 'local_user' || !approved) {
     state.publicFiles = cached.filter((f) => f.scope === 'public');
     state.personalFiles = cached.filter((f) => f.scope === 'personal');
     refreshObsLibraryStatusBar();
@@ -649,6 +670,8 @@ export function bindLibrarySession(): void {
       if (state.publicFiles.length === 0) {
         state.publicFiles = cached.filter((f) => f.scope === 'public');
       }
+      refreshObsLibraryStatusBar();
+      state.onLibraryChanged?.();
       renderLibraryView();
     }
   );
@@ -676,6 +699,8 @@ export function bindLibrarySession(): void {
       if (state.personalFiles.length === 0) {
         state.personalFiles = cached.filter((f) => f.scope === 'personal');
       }
+      refreshObsLibraryStatusBar();
+      state.onLibraryChanged?.();
       renderLibraryView();
     }
   );
@@ -772,16 +797,23 @@ async function saveLibraryFileFromUI(): Promise<void> {
   renderLibraryView();
 
   try {
+    let savedLocallyOnly = false;
     if (!state.isOffline() && state.db && uid !== 'local_user' && state.isApproved()) {
       const path = `library_files/${record.id}`;
       try {
         await setDoc(doc(state.db, 'library_files', record.id), record);
       } catch (err) {
         const msg = reportLibraryFirestoreError(err, OperationType.CREATE, path);
-        showToast(msg);
-        state.saving = false;
-        renderLibraryView();
-        return;
+        state.cloudError = msg;
+        if (record.scope === 'public') {
+          state.publicFiles.unshift(record);
+        } else {
+          state.personalFiles.unshift(record);
+        }
+        saveLocalLibraryCache();
+        refreshObsLibraryStatusBar();
+        state.onLibraryChanged?.();
+        savedLocallyOnly = true;
       }
     } else {
       if (record.scope === 'public') {
@@ -792,11 +824,16 @@ async function saveLibraryFileFromUI(): Promise<void> {
       saveLocalLibraryCache();
       refreshObsLibraryStatusBar();
       state.onLibraryChanged?.();
+      savedLocallyOnly = true;
     }
 
     state.selectedFileDraft = null;
     state.showUploadForm = false;
-    showToast(`Fichier « ${record.title} » ajouté à la Bibliothèque`);
+    showToast(
+      savedLocallyOnly
+        ? `Fichier « ${record.title} » enregistré en local (publiez firestore.rules pour la synchro cloud)`
+        : `Fichier « ${record.title} » ajouté à la Bibliothèque`
+    );
   } finally {
     state.saving = false;
     renderLibraryView();
@@ -1238,9 +1275,15 @@ export function renderLibraryView(): void {
 
       ${
         state.cloudError
-          ? `<div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold">${escapeHtml(
-              state.cloudError
-            )}</div>`
+          ? `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2">
+              <span class="flex-1 min-w-[200px]"><i class="fa-solid fa-triangle-exclamation mr-1"></i>${escapeHtml(
+                state.cloudError
+              )}</span>
+              <button type="button" data-lib-action="retry-cloud"
+                class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold whitespace-nowrap shrink-0">
+                <i class="fa-solid fa-rotate-right mr-1"></i>Réessayer Firestore
+              </button>
+            </div>`
           : ''
       }
     </div>
@@ -1282,6 +1325,9 @@ export function renderLibraryView(): void {
       } else if (action === 'close-preview') {
         state.previewFileId = null;
         renderLibraryView();
+      } else if (action === 'retry-cloud') {
+        bindLibrarySession(true);
+        showToast('Reconnexion à library_files lancée');
       }
     };
   });
