@@ -145,6 +145,48 @@ service cloud.firestore {
         && (!('audioDataUrl' in d) || (d.audioDataUrl is string && d.audioDataUrl.size() <= 800000));
     }
 
+    function isValidLibraryFilePayload(d) {
+      return d.id is string && d.id.size() >= 1 && d.id.size() <= 160
+        && d.ownerUid is string && d.ownerUid.size() >= 1 && d.ownerUid.size() <= 160
+        && (!('ownerPseudo' in d) || (d.ownerPseudo is string && d.ownerPseudo.size() <= 80))
+        && d.scope in ['personal', 'public']
+        && d.category in ['od_json', 'referentiel', 'modele', 'autre']
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 160
+        && (!('description' in d) || (d.description is string && d.description.size() <= 1000))
+        && d.fileName is string && d.fileName.size() >= 1 && d.fileName.size() <= 180
+        && d.mimeType is string && d.mimeType.size() >= 1 && d.mimeType.size() <= 120
+        && d.sizeBytes is number && d.sizeBytes >= 0 && d.sizeBytes <= 750000
+        && (!('contentText' in d) || (d.contentText is string && d.contentText.size() <= 650000))
+        && (!('dataUrl' in d) || (d.dataUrl is string && d.dataUrl.size() <= 750000))
+        && d.useForAi is bool
+        && (!('tags' in d) || (d.tags is list && d.tags.size() <= 10))
+        && d.createdAt is string && d.createdAt.size() <= 64
+        && d.updatedAt is string && d.updatedAt.size() <= 64;
+    }
+
+    function isValidLibraryFileCreate(fileId) {
+      let d = request.resource.data;
+      return isValidLibraryFilePayload(d)
+        && d.id == fileId
+        && d.ownerUid == request.auth.uid
+        && (
+          d.scope == 'personal'
+          || (d.scope == 'public' && isAdmin())
+        );
+    }
+
+    function isValidLibraryFileUpdate(fileId) {
+      let d = request.resource.data;
+      return isValidLibraryFilePayload(d)
+        && d.id == fileId
+        && d.ownerUid == resource.data.ownerUid
+        && d.createdAt == resource.data.createdAt
+        && (
+          (resource.data.scope == 'personal' && d.scope == 'personal' && isOwner(resource.data.ownerUid))
+          || isAdmin()
+        );
+    }
+
     // ===============================================================
     // Collection users/{uid} + sous-collections cloisonnées
     // ===============================================================
@@ -347,6 +389,31 @@ service cloud.firestore {
               || request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.adminUids
               || isAdmin());
       }
+    }
+
+    // ===============================================================
+    // Bibliothèque Clinique (Fichiers Publics Admin & Fichiers Perso)
+    // ===============================================================
+
+    match /library_files/{fileId} {
+      allow read: if isValidId(fileId) && isApproved() && (
+        resource.data.scope == 'public'
+        || resource.data.ownerUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow create: if isValidId(fileId)
+        && isApproved()
+        && isValidLibraryFileCreate(fileId);
+
+      allow update: if isValidId(fileId)
+        && isApproved()
+        && isValidLibraryFileUpdate(fileId);
+
+      allow delete: if isValidId(fileId) && isApproved() && (
+        (resource.data.scope == 'personal' && resource.data.ownerUid == request.auth.uid)
+        || isAdmin()
+      );
     }
 
     // Configuration sensible côté serveur uniquement (jamais accessible au client)

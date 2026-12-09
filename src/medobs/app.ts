@@ -16,6 +16,7 @@ import {
 } from './admin';
 import {
   db,
+  formatAccountNatureLabel,
   formatPseudoMatriculeLabel,
   getAccountProfile,
   getActiveUserId,
@@ -49,6 +50,12 @@ import {
   renderFriendsViewContent,
   syncPeersFromConversations,
 } from './friends';
+import {
+  bindLibrarySession,
+  initLibraryModule,
+  refreshObsLibraryStatusBar,
+  renderLibraryView,
+} from './library';
 import {
   bindMessengerUserSession,
   getMessengerGroups,
@@ -98,7 +105,9 @@ import {
   initSettingsModule,
   renderFormCustomizations,
   renderSettingsView,
+  setActiveSettingsCategory,
   syncObservationSettingsFromCloud,
+  type SettingsCategory,
 } from './settings';
 import {
   STAGE_CATALOG,
@@ -959,6 +968,7 @@ export function switchView(
     | 'stages'
     | 'calculators'
     | 'bilingual-od'
+    | 'library'
     | 'rooms'
     | 'list'
     | 'form'
@@ -970,6 +980,7 @@ export function switchView(
   setHidden('view-stages', view !== 'stages');
   setHidden('view-calculators', view !== 'calculators');
   setHidden('view-bilingual-od', view !== 'bilingual-od');
+  setHidden('view-library', view !== 'library');
   setHidden('view-rooms', view !== 'rooms');
   setHidden('view-list', view !== 'list');
   setHidden('view-form', view !== 'form');
@@ -977,13 +988,12 @@ export function switchView(
   setHidden('view-settings', view !== 'settings');
   setHidden('view-admin', view !== 'admin');
 
-  const navBtns: Record<'stages' | 'rooms' | 'list' | 'new' | 'friends' | 'settings', string> = {
+  const navBtns: Record<'stages' | 'rooms' | 'list' | 'new' | 'friends', string> = {
     stages: 'nav-btn-stages',
     rooms: 'nav-btn-rooms',
     list: 'nav-btn-list',
     new: 'nav-btn-new',
     friends: 'nav-btn-friends',
-    settings: 'nav-btn-settings',
   };
 
   Object.entries(navBtns).forEach(([key, id]) => {
@@ -994,8 +1004,7 @@ export function switchView(
       (key === 'rooms' && view === 'rooms') ||
       (key === 'list' && view === 'list') ||
       (key === 'new' && view === 'form') ||
-      (key === 'friends' && view === 'friends') ||
-      (key === 'settings' && view === 'settings');
+      (key === 'friends' && view === 'friends');
     el.className = isActive
       ? 'py-2 flex flex-col items-center text-medical-600 font-bold text-[10px] sm:text-xs rounded-xl bg-sky-50 relative min-w-0'
       : 'py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0';
@@ -1004,7 +1013,11 @@ export function switchView(
   const toolsBtn = $('header-tools-btn');
   if (toolsBtn) {
     toolsBtn.className =
-      view === 'calculators' || view === 'bilingual-od' || view === 'admin'
+      view === 'calculators' ||
+      view === 'bilingual-od' ||
+      view === 'library' ||
+      view === 'settings' ||
+      view === 'admin'
         ? 'w-10 h-10 rounded-xl bg-white text-medical-800 border border-white flex items-center justify-center font-bold transition touch-btn shadow-xs'
         : 'w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center font-bold transition touch-btn';
   }
@@ -1025,6 +1038,22 @@ export function switchView(
         : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition';
   }
 
+  const libraryHeaderBtn = $('header-library-btn');
+  if (libraryHeaderBtn) {
+    libraryHeaderBtn.className =
+      view === 'library'
+        ? 'w-full text-left px-3 py-2 bg-sky-50 text-medical-800 font-extrabold text-xs flex items-center justify-between gap-2 transition'
+        : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition';
+  }
+
+  const settingsHeaderBtn = $('header-settings-btn');
+  if (settingsHeaderBtn) {
+    settingsHeaderBtn.className =
+      view === 'settings'
+        ? 'w-full text-left px-3 py-2 bg-sky-50 text-medical-800 font-extrabold text-xs flex items-center gap-2.5 transition'
+        : 'w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center gap-2.5 transition';
+  }
+
   updateHeaderStagePill();
   if (view === 'stages') renderStagesView();
   if (view === 'calculators') {
@@ -1035,14 +1064,19 @@ export function switchView(
     setHidden('bilingual-od-return-obs-btn', !state.currentPatientId);
     renderBilingualInterrogatoire();
   }
+  if (view === 'library') {
+    renderLibraryView();
+  }
   if (view === 'form') {
     syncQuickDraftField();
+    refreshObsLibraryStatusBar();
   }
   if (view === 'rooms') renderRoomsView();
   if (view === 'list') renderPatientsList();
   if (view === 'friends') renderFriendsViewContent();
   if (view === 'settings') {
     setHidden('settings-return-patient-btn', !settingsReturnToForm);
+    syncSettingsAccountPanel();
     renderSettingsView();
     renderSettingsStageSection();
     renderAdminGeminiSettingsCard();
@@ -1056,6 +1090,11 @@ export function switchView(
       void fetchAdminGeminiConfigStatus();
     }
   }
+}
+
+export function openLibraryView(): void {
+  switchView('library');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 export function openAdminView(): void {
@@ -1091,8 +1130,38 @@ export function returnFromBilingualOdView(): void {
   switchView('stages');
 }
 
-export function openSettingsView(fromForm = false): void {
+export function syncSettingsAccountPanel(): void {
+  const profile = getAccountProfile();
+  const isAdmin = isCurrentUserApprovedAdmin();
+  const nature = getCurrentAccountNature();
+  const natureLabel = formatAccountNatureLabel(nature);
+  const roleLabel = isAdmin ? 'Administrateur MedObs' : 'Utilisateur simple';
+  const statusLabel = isOfflineMode()
+    ? 'Mode Local (Hors-ligne)'
+    : isCurrentUserApprovedClinical()
+    ? 'Approuvé'
+    : isCurrentUserInterpreterPortalAllowed()
+    ? 'Interprète approuvé'
+    : 'En attente de validation';
+  const pseudoText = profile.pseudo || profile.displayName || 'Non défini';
+  const matText = profile.matricule ? `${profile.matricule} · ` : '';
+
+  setText('settings-account-role', roleLabel);
+  setText('settings-account-nature', natureLabel);
+  setText('settings-account-status', statusLabel);
+  setText('settings-account-pseudo', `${matText}${pseudoText}`);
+  setText('settings-account-origin', getCurrentStudentOrigin() === 'etranger' ? 'Étranger (MG ↔ FR)' : 'Malagasy');
+  setText('settings-menu-sub-account', `${roleLabel} · ${natureLabel}`);
+  setHidden('settings-account-interpreter-btn', !isCurrentUserInterpreterPortalAllowed());
+  setHidden('settings-account-admin-btn', !isAdmin);
+}
+
+export function openSettingsView(
+  fromForm = false,
+  category: SettingsCategory = 'menu'
+): void {
   settingsReturnToForm = fromForm;
+  setActiveSettingsCategory(category);
   switchView('settings');
 }
 
@@ -1110,7 +1179,7 @@ export function returnFromSettingsView(): void {
 
 export function switchFormTab(tab: 'obs' | 'evo' | 'presentation' | 'settings'): void {
   if (tab === 'settings') {
-    openSettingsView(true);
+    openSettingsView(true, 'om');
     return;
   }
   state.currentTab = tab;
@@ -2564,6 +2633,8 @@ function applyTheme(dark: boolean): void {
       : 'fa-solid fa-moon text-amber-600 w-4 text-center';
   }
   setText('header-theme-label', dark ? 'Passer en thème clair' : 'Thème Obsidian & Or');
+  setText('settings-menu-sub-app', dark ? 'Thème Obsidian & Or · Sauvegarde' : 'Thème clair · Sauvegarde');
+  setText('settings-theme-status-label', dark ? 'Actif : Obsidian & Or (Sombre)' : 'Actif : Clair');
 }
 
 export function toggleThemeMode(): void {
@@ -2626,6 +2697,7 @@ export function initMedObsApp(): void {
   $input('openrouter-model')?.addEventListener('change', (e) => {
     localStorage.setItem(STORAGE_KEYS.apiModel, (e.target as HTMLSelectElement).value);
     syncAIKeyBarUI();
+    renderSettingsView();
   });
 
   $('toggle-external-key-editor-btn')?.addEventListener('click', () => {
@@ -2877,6 +2949,29 @@ export function initMedObsApp(): void {
     getIdToken: getFirebaseIdToken,
   });
 
+  initLibraryModule({
+    db,
+    getActiveUid: getActiveUserId,
+    getUserPseudo: getCurrentUserPseudoOnly,
+    isOffline: isOfflineMode,
+    isAdmin: isCurrentUserApprovedAdmin,
+    isApproved: () => isCurrentUserApprovedClinical() || isCurrentUserInterpreterPortalAllowed() || isCurrentUserApprovedAdmin(),
+    onReturnHome: () => switchView('stages'),
+    onReturnToObservation: () => {
+      if (state.currentPatientId) {
+        switchView('form');
+        switchFormTab('obs');
+      } else {
+        switchView('stages');
+      }
+    },
+    hasActiveObservation: () => Boolean(state.currentPatientId),
+    onLibraryChanged: () => {
+      refreshObsLibraryStatusBar();
+      renderBilingualInterrogatoire();
+    },
+  });
+
   initFirebaseAuth({
     onPatientsMerged: (merged) => {
       state.patients = merged;
@@ -2893,11 +2988,17 @@ export function initMedObsApp(): void {
       renderFriendsViewContent();
       refreshMessengerDirectoryUI();
       renderUserTemplatesUI();
+      syncSettingsAccountPanel();
       renderBilingualInterrogatoire();
     },
     onAccessGateChanged: () => {
       bindAdminSession();
+      bindLibrarySession();
       renderAdminGeminiSettingsCard();
+      syncSettingsAccountPanel();
+      if (isCurrentUserApprovedClinical()) {
+        bindBilingualInterpreterTasksSession();
+      }
       renderBilingualInterrogatoire();
     },
     onAuthReady: (user) => {
@@ -2905,6 +3006,8 @@ export function initMedObsApp(): void {
         bindMessengerUserSession();
         bindFriendsSession();
         bindAdminSession();
+        bindLibrarySession();
+        syncSettingsAccountPanel();
         return;
       }
       bindStagesUserSession();
@@ -2912,6 +3015,8 @@ export function initMedObsApp(): void {
       bindFriendsSession();
       bindBilingualInterpreterTasksSession();
       bindAdminSession();
+      bindLibrarySession();
+      syncSettingsAccountPanel();
       void syncUserTemplatesFromCloud();
       void syncObservationSettingsFromCloud();
       if (user) {
@@ -2934,6 +3039,8 @@ export function initMedObsApp(): void {
     void syncUserTemplatesFromCloud();
     void syncObservationSettingsFromCloud();
   }
+  bindLibrarySession();
+  syncSettingsAccountPanel();
   refreshSharedGroupSelect();
   renderAll();
 }

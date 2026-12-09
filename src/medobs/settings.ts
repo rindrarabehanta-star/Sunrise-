@@ -7,7 +7,9 @@ import type {
   StageId,
   UserObservationSettings,
 } from './types';
-import { $, $input, escapeHtml, safeJsonParse, setText, showToast } from './utils';
+import { $, $input, escapeHtml, safeJsonParse, setHidden, setText, showToast } from './utils';
+
+export type SettingsCategory = 'menu' | 'account' | 'ai' | 'om' | 'stage' | 'app';
 
 const LOCAL_SETTINGS_PREFIX = 'medobs_obs_settings_v1_';
 const LOCAL_PERSONALIZED_STAGES_PREFIX = 'medobs_personalized_stages_v1_';
@@ -90,9 +92,41 @@ const settingsState = {
   onPersonalizedStagesChanged: undefined as ((stages: StageId[]) => void) | undefined,
   current: null as UserObservationSettings | null,
   currentStageId: 'psychiatrie' as StageId,
+  activeCategory: 'menu' as SettingsCategory,
   pendingReset: false,
   resetTimer: undefined as ReturnType<typeof setTimeout> | undefined,
 };
+
+export function getActiveSettingsCategory(): SettingsCategory {
+  return settingsState.activeCategory;
+}
+
+export function syncSettingsCategoryUI(): void {
+  const cat = settingsState.activeCategory;
+  setHidden('settings-menu-overview', cat !== 'menu');
+  setHidden('settings-subnav-bar', cat === 'menu');
+  setHidden('settings-menu-back-btn', cat === 'menu');
+
+  const panels: Array<Exclude<SettingsCategory, 'menu'>> = ['account', 'ai', 'om', 'stage', 'app'];
+  panels.forEach((p) => {
+    setHidden(`settings-panel-${p}`, cat !== p);
+    const pill = $(`settings-subnav-${p}`);
+    if (pill) {
+      pill.className =
+        cat === p
+          ? 'px-3 py-1.5 rounded-xl bg-medical-600 text-white font-bold text-xs whitespace-nowrap shrink-0 shadow-xs transition touch-btn'
+          : 'px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn';
+    }
+  });
+}
+
+export function setActiveSettingsCategory(cat: SettingsCategory): void {
+  settingsState.activeCategory = cat;
+  syncSettingsCategoryUI();
+  if (cat !== 'menu') {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+}
 
 function getDefaultTitleForStage(stageId: StageId): string {
   if (stageId === 'psychiatrie') return "L'observation en psychiatrie";
@@ -448,9 +482,21 @@ function getTargetFieldLabel(targetId: string, cfg: UserObservationSettings): st
 
 export function renderSettingsView(): void {
   const cfg = getUserObservationSettings();
+  syncSettingsCategoryUI();
 
   setText('settings-owner-badge', `Profil actif : ${settingsState.getUserLabel()}`);
   setText('settings-stage-badge', `Service : ${settingsState.getActiveStageName()}`);
+
+  const activeSectionsCount = cfg.sections.filter((s) => s.enabled).length;
+  setText(
+    'settings-menu-sub-om',
+    `${activeSectionsCount} rubriques · ${cfg.customZones.length} zone(s) · ${cfg.blueButtons.length} bouton(s)`
+  );
+  setText('settings-menu-sub-stage', `${settingsState.getActiveStageName()} (actif & historique)`);
+  const activeModelSel = $input('openrouter-model') as HTMLSelectElement | null;
+  const activeModelText =
+    activeModelSel?.selectedOptions?.[0]?.textContent?.split('(')[0]?.trim() || 'Gemini 4 Hydrogen';
+  setText('settings-menu-sub-ai', `Modèle : ${activeModelText}`);
 
   const titleEl = $input('settings-obs-title');
   if (titleEl && document.activeElement !== titleEl) {

@@ -463,6 +463,9 @@ function subscribeToTasks(): void {
         })
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTaskId = activeEl?.dataset?.draftTask || '';
+
       next.forEach((task) => {
         if (!state.drafts[task.id]) {
           state.drafts[task.id] = {
@@ -470,7 +473,7 @@ function subscribeToTasks(): void {
             translation: task.translation,
             nuanceNotes: task.nuanceNotes,
           };
-        } else if (task.status === 'completed') {
+        } else if (task.status === 'completed' && activeTaskId !== task.id) {
           state.drafts[task.id] = {
             rawTranscript: task.rawTranscript,
             translation: task.translation,

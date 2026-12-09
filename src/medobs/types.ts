@@ -486,3 +486,25 @@ export interface FriendUser {
   stageEndDate?: string;
 }
 
+export type LibraryScope = 'personal' | 'public';
+
+export type LibraryFileCategory = 'od_json' | 'referentiel' | 'modele' | 'autre';
+
+export interface LibraryFileRecord {
+  id: string;
+  ownerUid: string;
+  ownerPseudo: string;
+  scope: LibraryScope;
+  category: LibraryFileCategory;
+  title: string;
+  description: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentText: string;
+  dataUrl: string;
+  useForAi: boolean;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}

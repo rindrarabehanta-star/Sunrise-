@@ -125,7 +125,8 @@ html.dark .bg-rose-100 {
 html.dark .bg-emerald-50,
 html.dark .bg-emerald-50\/30,
 html.dark .bg-emerald-50\/60,
-html.dark .bg-emerald-100 {
+html.dark .bg-emerald-100,
+html.dark .bg-teal-50 {
   background-color: #0c261f !important;
   color: #d1fae5 !important;
 }
@@ -137,6 +138,11 @@ html.dark .bg-amber-100 {
   color: #fde68a !important;
 }
 
+html.dark .bg-purple-50 {
+  background-color: #1f1433 !important;
+  color: #f3e8ff !important;
+}
+
 html.dark .border-slate-100,
 html.dark .border-slate-200,
 html.dark .border-slate-200\/80,
@@ -146,7 +152,9 @@ html.dark .border-sky-200,
 html.dark .border-blue-200,
 html.dark .border-indigo-200,
 html.dark .border-rose-200,
-html.dark .border-emerald-200 {
+html.dark .border-emerald-200,
+html.dark .border-teal-200,
+html.dark .border-purple-200 {
   border-color: #272e40 !important;
 }
 
@@ -181,12 +189,15 @@ html.dark .text-medical-600 {
 
 html.dark .text-indigo-900,
 html.dark .text-indigo-700,
-html.dark .text-indigo-600 {
+html.dark .text-indigo-600,
+html.dark .text-purple-700 {
   color: #a5b4fc !important;
 }
 
 html.dark .text-emerald-900,
-html.dark .text-emerald-800 {
+html.dark .text-emerald-800,
+html.dark .text-emerald-700,
+html.dark .text-teal-700 {
   color: #6ee7b7 !important;
 }
 

@@ -154,6 +154,30 @@
         "updatedBy": { "type": "string" }
       },
       "required": ["apiKey", "updatedAt"]
+    },
+    "LibraryFile": {
+      "title": "LibraryFile",
+      "description": "Fichiers cliniques et orientations diagnostiques JSON (personnels ou publics administrateurs) téléchargeables et exploitables par l'IA",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "ownerPseudo": { "type": "string" },
+        "scope": { "type": "string", "enum": ["personal", "public"] },
+        "category": { "type": "string", "enum": ["od_json", "referentiel", "modele", "autre"] },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "number" },
+        "contentText": { "type": "string" },
+        "dataUrl": { "type": "string" },
+        "useForAi": { "type": "boolean" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "scope", "category", "title", "fileName", "mimeType", "sizeBytes", "useForAi", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -204,6 +228,10 @@
     "/server_config/{docId}": {
       "schema": "ServerGeminiConfig",
       "description": "Stockage dynamique de la clé API Gemini côté serveur uniquement"
+    },
+    "/library_files/{fileId}": {
+      "schema": "LibraryFile",
+      "description": "Bibliothèque de fichiers téléchargeables et orientations diagnostiques JSON (publics admin & personnels)"
     }
   }
 }

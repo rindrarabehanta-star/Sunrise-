@@ -653,6 +653,11 @@ export async function executeGeminiOdTriage(
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
     const model = resolveChosenModel(rawModel, defaultModel);
 
+    const diagnosticGuidance =
+      typeof payload.diagnosticGuidance === 'string'
+        ? payload.diagnosticGuidance.trim().slice(0, 5000)
+        : '';
+
     if (!rawText) {
       return { status: 400, body: { error: 'Texte à trier vide.' } };
     }
@@ -665,6 +670,7 @@ export async function executeGeminiOdTriage(
         contents: [
           `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
           activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
+          diagnosticGuidance,
           MG_FR_CLINICAL_GLOSSARY,
           `Propos / notes à trier :\n${rawText}`,
         ]
@@ -739,6 +745,10 @@ export async function executeGeminiOdInject(
 
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
     const model = resolveChosenModel(rawModel, defaultModel);
+    const diagnosticGuidance =
+      typeof payload.diagnosticGuidance === 'string'
+        ? payload.diagnosticGuidance.trim().slice(0, 5000)
+        : '';
 
     const { response, modelUsed } = await generateWithFallbackModel(
       ai,
@@ -759,6 +769,7 @@ export async function executeGeminiOdInject(
             notesSecondaires: Array.isArray(payload.notesSecondaires)
               ? payload.notesSecondaires
               : [],
+            ...(diagnosticGuidance ? { orientationsDiagnostiquesBibliotheque: diagnosticGuidance } : {}),
           },
           null,
           2
@@ -768,7 +779,7 @@ export async function executeGeminiOdInject(
 RÈGLES ABSOLUES :
 1. ZÉRO INVENTION : N'invente aucune donnée, aucune constante, aucun symptôme, aucun "Non" ni "RAS" pour ce qui n'est pas mentionné dans les données validées.
 2. MODE PARTIEL PAR DÉFAUT : Si une rubrique n'a pas d'élément fourni, retourne impérativement une chaîne vide "" pour cette rubrique.
-3. HDM : Rédige l'Histoire de la Maladie (hdmClean) de façon chronologique et factuelle en français clair à partir du brouillon relu et des réponses ponctuelles notées.
+3. HDM : Rédige l'Histoire de la Maladie (hdmClean) de façon chronologique et factuelle en français clair à partir du brouillon relu et des réponses ponctuelles notées, en suivant si pertinent la structure de l'orientation diagnostique fournie sans jamais inventer de fait.
 4. ATCD : Répartis uniquement les antécédents validés dans atcdMed (médicaux, chirurgicaux, traitements récents/fanafody, allergies), atcdPsy (psychiatriques si mentionnés), et atcdTox (tabac, alcool, cannabis, toxiques si mentionnés).`,
           responseMimeType: 'application/json',
           responseSchema: {

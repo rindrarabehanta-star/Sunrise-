@@ -1,5 +1,9 @@
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, TextRun } from 'docx';
 import { saveAs } from 'file-saver';
+import {
+  getActiveDiagnosticOrientationsContext,
+  getDynamicOdProtocolsFromLibrary,
+} from './library';
 import { collectCustomZoneValues, getUserObservationSettings } from './settings';
 import type { CustomPlacement, ObservationSectionKey, PatientRecord } from './types';
 import {
@@ -661,9 +665,22 @@ export function generateDiagnosticHypothesesSection(): void {
   const data = collectFormDataForSkeleton();
   const psyParts = [data.psyPres, data.psyInst, data.psySoc, data.psyPens, data.psyAff].filter(Boolean).join(' / ');
 
+  const lowerMotif = motif.toLowerCase();
+  const matchingLibProto = getDynamicOdProtocolsFromLibrary().find(
+    (p) =>
+      p.motif.toLowerCase().includes(lowerMotif) ||
+      lowerMotif.includes(p.motif.toLowerCase()) ||
+      p.motsClesMg.some((k) => lowerMotif.includes(k.toLowerCase()))
+  );
+  const libEtiologies = matchingLibProto?.aide_memoire?.diagnostics_etiologiques?.length
+    ? matchingLibProto.aide_memoire.diagnostics_etiologiques.join(', ')
+    : '';
+
   const diagEl = $input('field-hypothese-diag');
   if (diagEl && !diagEl.value.trim()) {
-    diagEl.value = `Hypothèse principale à discuter selon l'évolution et les explorations : trouble en lien avec "${motif}" (diagnostics différentiels : cause organique/toxique ou autre trouble psychiatrique).`;
+    diagEl.value = libEtiologies
+      ? `Hypothèse principale à discuter selon l'orientation diagnostique (${matchingLibProto?.motif}) : ${libEtiologies}.`
+      : `Hypothèse principale à discuter selon l'évolution et les explorations : trouble en lien avec "${motif}" (diagnostics différentiels : cause organique/toxique ou autre trouble psychiatrique).`;
   }
 
   const pourEl = $input('field-hypothese-pour');
@@ -677,7 +694,11 @@ export function generateDiagnosticHypothesesSection(): void {
       "À l'inverse, il convient de rester prudent tant que les explorations paracliniques complémentaires, l'anamnèse complète et l'évolution longitudinale ne sont pas consolidées. Une étiologie toxique, iatrogène, métabolique, infectieuse ou neurologique ne peut être formellement écartée sur la seule évaluation initiale.";
   }
 
-  showToast('Hypothèses diagnostiques générées');
+  showToast(
+    matchingLibProto
+      ? `Hypothèses générées (avec OD Bibliothèque : ${matchingLibProto.motif})`
+      : 'Hypothèses diagnostiques générées'
+  );
 }
 
 export function getSelectedAIProviderInfo(): {
@@ -811,9 +832,15 @@ export async function generateObservationWithAI(): Promise<void> {
     .map((s) => `- ${s.title} ${s.instruction}`)
     .join('\n');
 
+  const odContext = getActiveDiagnosticOrientationsContext(
+    formData.motif,
+    `${formData.hdm} ${formData.hypotheseDiag} ${formData.psyPres} ${formData.psyPens}`
+  );
+
   const extraRules = [
     cfg.draftingStylePrompt.trim() ? `CONSIGNES PERSONNALISÉES DE L'UTILISATEUR :\n${cfg.draftingStylePrompt.trim()}` : '',
     sectionInstr ? `PRÉCISIONS PAR RUBRIQUE :\n${sectionInstr}` : '',
+    odContext.summaryPrompt ? odContext.summaryPrompt : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -822,14 +849,22 @@ export async function generateObservationWithAI(): Promise<void> {
     ? `${AI_PROMPTS_CONFIG.observation.system}\n\n${extraRules}`
     : AI_PROMPTS_CONFIG.observation.system;
 
-  showToast('Génération IA en cours...');
+  showToast(
+    odContext.matchedTitles.length > 0
+      ? `Génération IA avec OD (${odContext.matchedTitles[0]})...`
+      : 'Génération IA en cours...'
+  );
   try {
     const aiText = await callSelectedAIProvider(
       systemPrompt,
       AI_PROMPTS_CONFIG.observation.buildUserPrompt(formData, filledSkeleton)
     );
     setValue('field-obs-medicale', aiText);
-    showToast('Observation complète générée via IA');
+    showToast(
+      odContext.matchedTitles.length > 0
+        ? `Observation générée via IA (OD : ${odContext.matchedTitles.join(', ')})`
+        : 'Observation complète générée via IA'
+    );
   } catch (err: unknown) {
     console.error('AI Error:', err);
     setValue('field-obs-medicale', filledSkeleton);
@@ -890,10 +925,21 @@ export async function generateEvolutionWithAI(): Promise<void> {
     return;
   }
 
+  const odContext = getActiveDiagnosticOrientationsContext(
+    getValue('field-motif') || resume,
+    `${currentPres} ${cat}`
+  );
+  const evoSystemPrompt = [
+    'Tu es un assistant clinicien senior en psychiatrie et neurologie. Rédige une évolution journalière hospitalière concise, claire et structurée en français à partir des notes fournies.',
+    odContext.summaryPrompt ? odContext.summaryPrompt : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
   showToast("Rédaction de l'évolution par l'IA...");
   try {
     const aiEvo = await callSelectedAIProvider(
-      'Tu es un assistant clinicien senior en psychiatrie et neurologie. Rédige une évolution journalière hospitalière concise, claire et structurée en français à partir des notes fournies.',
+      evoSystemPrompt,
       `Jour : ${jour || 'Non précisé'}\nRésumé : ${resume || 'Non précisé'}\nNotes : ${currentPres || resume}\nCAT : ${cat || 'À préciser'}`
     );
     setValue('evo-presentation-text', aiEvo);

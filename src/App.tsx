@@ -24,6 +24,7 @@ import {
   loadCurrentFormAsNewTemplate,
   openAdminView,
   openBilingualOdView,
+  openLibraryView,
   openSettingsView,
   refreshPresentationTab,
   renderPatientsList,
@@ -57,6 +58,7 @@ import {
   addCustomTextZoneFromUI,
   resetObservationSettingsToDefault,
   saveGeneralSettingsFromUI,
+  setActiveSettingsCategory,
 } from './medobs/settings';
 import {
   bypassAuth,
@@ -528,8 +530,31 @@ export default function App() {
                       <i className="fa-solid fa-microphone-lines text-rose-600 w-4 text-center shrink-0" />
                       <span className="truncate">Interrogatoire Bilingue &amp; Micro</span>
                     </span>
-                    <span className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-extrabold shrink-0">
-                      MG ↔ FR
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        id="header-bilingual-interp-badge"
+                        className="hidden px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold"
+                      />
+                      <span className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-extrabold">
+                        MG ↔ FR
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    id="header-library-btn"
+                    onClick={() => {
+                      toggleHeaderToolsMenu(false);
+                      openLibraryView();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-bold text-xs flex items-center justify-between gap-2 transition"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <i className="fa-solid fa-book-bookmark text-emerald-600 w-4 text-center shrink-0" />
+                      <span className="truncate">Bibliothèque &amp; OD JSON</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold shrink-0">
+                      Public / Perso
                     </span>
                   </button>
 
@@ -637,14 +662,15 @@ export default function App() {
                   </div>
                   <button
                     type="button"
+                    id="header-settings-btn"
                     onClick={() => {
                       toggleHeaderToolsMenu(false);
-                      openSettingsView();
+                      openSettingsView(false, 'menu');
                     }}
                     className="w-full text-left px-3 py-2 hover:bg-slate-50 text-slate-800 font-semibold text-xs flex items-center gap-2.5 transition"
                   >
                     <i className="fa-solid fa-sliders text-blue-600 w-4 text-center shrink-0" />
-                    <span>Paramètres &amp; Modèles IA</span>
+                    <span>Paramètres</span>
                   </button>
                   <button
                     type="button"
@@ -760,7 +786,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => openSettingsView(false)}
+                  onClick={() => openSettingsView(false, 'stage')}
                   className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] shrink-0 touch-btn"
                 >
                   <i className="fa-solid fa-sliders mr-1" /> Retrait dans Paramètres
@@ -1733,7 +1759,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-200/80 p-1 rounded-2xl text-xs font-bold">
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-200/80 p-1 rounded-2xl text-xs font-bold">
               <button
                 type="button"
                 onClick={() => switchFormTab('obs')}
@@ -1763,15 +1789,6 @@ export default function App() {
                 <i className="fa-solid fa-display" />
                 <span>Présentation</span>
               </button>
-              <button
-                type="button"
-                onClick={() => switchFormTab('settings')}
-                id="tab-btn-settings"
-                className="py-2.5 px-2 rounded-xl text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1.5 transition leading-normal"
-              >
-                <i className="fa-solid fa-sliders" />
-                <span>Paramètres</span>
-              </button>
             </div>
 
             {/* TAB 1: OBSERVATION MÉDICALE */}
@@ -1783,7 +1800,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => openSettingsView(true)}
+                    onClick={() => openSettingsView(true, 'om')}
                     className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg font-bold text-[11px] flex items-center gap-1.5 touch-btn"
                   >
                     <i className="fa-solid fa-sliders" /> Personnaliser structure &amp; boutons
@@ -1854,7 +1871,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => openSettingsView(true)}
+                    onClick={() => openSettingsView(true, 'om')}
                     className="text-[11px] font-bold text-blue-700 hover:underline"
                   >
                     + Ajouter / Modifier
@@ -2577,6 +2594,10 @@ export default function App() {
                   >
                     <i className="fa-solid fa-microphone" />
                     <span>Micro &amp; Traductions (MG ↔ FR)</span>
+                    <span
+                      id="obs-bilingual-interp-badge"
+                      className="hidden px-1.5 py-0.5 rounded-full bg-emerald-300 text-slate-950 text-[10px] font-extrabold"
+                    />
                   </button>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <button
@@ -2628,6 +2649,18 @@ export default function App() {
                       <i className="fa-solid fa-file-word" /> Word
                     </button>
                   </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white/90 border border-indigo-100 text-[11px]">
+                  <div id="obs-library-od-status" className="text-slate-600">
+                    Aucune orientation JSON active dans la Bibliothèque
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openLibraryView()}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold whitespace-nowrap shrink-0"
+                  >
+                    <i className="fa-solid fa-book-bookmark mr-1" /> Bibliothèque JSON
+                  </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-white/90 border border-indigo-100 text-xs">
                   <span className="font-bold text-indigo-800 flex items-center gap-1.5">
@@ -3063,20 +3096,28 @@ export default function App() {
             <div id="friends-list-container" className="space-y-2.5" />
           </section>
 
-          {/* VUE 4 : PARAMÈTRES D'OBSERVATION & PERSONNALISATION UTILISATEUR */}
+          {/* VUE 4 : PARAMÈTRES ORGANISÉS PAR MENUS */}
           <section id="view-settings" className="hidden space-y-4">
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <h2 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
                     <i className="fa-solid fa-sliders text-blue-600" />
-                    <span>Paramètres de l&apos;Observation &amp; Rédaction</span>
+                    <span>Paramètres</span>
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Personnalisez la structure, les consignes de rédaction, vos zones de texte et vos boutons bleus d&apos;auto-remplissage.
+                    Choisissez une rubrique pour modifier votre compte, les configurations IA, l&apos;observation ou le stage.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    id="settings-menu-back-btn"
+                    onClick={() => setActiveSettingsCategory('menu')}
+                    className="hidden px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap touch-btn"
+                  >
+                    <i className="fa-solid fa-table-cells" /> Tous les menus
+                  </button>
                   <span
                     id="settings-stage-badge"
                     className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200"
@@ -3093,350 +3134,622 @@ export default function App() {
                     type="button"
                     id="settings-return-patient-btn"
                     onClick={() => returnFromSettingsView()}
-                    className="hidden px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 touch-btn"
+                    className="hidden px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap touch-btn"
                   >
                     <i className="fa-solid fa-arrow-left" /> Retour à l&apos;observation
                   </button>
                 </div>
               </div>
-            </div>
 
-            {/* CONFIGURATION MODÈLES IA (GEMINI GRATUIT, GAMMES & CLÉ API EXTERNE) */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
-                  <i className="fa-solid fa-robot text-medical-600" /> Modèles IA (Gemini gratuit, Gammes &amp; Clé API externe)
-                </h3>
-                <div
-                  id="gemini-free-badge"
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]"
+              {/* BARRE DE NAVIGATION RAPIDE QUAND UN MENU EST OUVERT */}
+              <div id="settings-subnav-bar" className="hidden flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  id="settings-subnav-account"
+                  onClick={() => setActiveSettingsCategory('account')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn"
                 >
-                  <i className="fa-solid fa-circle-check text-emerald-600" />
-                  <span>Gemini via serveur (GEMINI_API_KEY)</span>
-                </div>
+                  <i className="fa-solid fa-user-gear mr-1" /> Compte
+                </button>
+                <button
+                  type="button"
+                  id="settings-subnav-ai"
+                  onClick={() => setActiveSettingsCategory('ai')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn"
+                >
+                  <i className="fa-solid fa-robot mr-1" /> Configurations IA
+                </button>
+                <button
+                  type="button"
+                  id="settings-subnav-om"
+                  onClick={() => setActiveSettingsCategory('om')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn"
+                >
+                  <i className="fa-solid fa-file-medical mr-1" /> Personnalisation OM
+                </button>
+                <button
+                  type="button"
+                  id="settings-subnav-stage"
+                  onClick={() => setActiveSettingsCategory('stage')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn"
+                >
+                  <i className="fa-solid fa-hospital-user mr-1" /> Stages
+                </button>
+                <button
+                  type="button"
+                  id="settings-subnav-app"
+                  onClick={() => setActiveSettingsCategory('app')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs whitespace-nowrap shrink-0 transition touch-btn"
+                >
+                  <i className="fa-solid fa-palette mr-1" /> Apparence &amp; Sauvegarde
+                </button>
               </div>
+            </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 flex-1 min-w-[230px]">
-                  <label htmlFor="openrouter-model" className="text-slate-700 font-bold shrink-0">
-                    Modèle actif :
-                  </label>
-                  <select
-                    id="openrouter-model"
-                    defaultValue="google|gemini-4-hydrogen"
-                    className="flex-1 sm:max-w-md bg-slate-50 text-slate-800 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold outline-none focus:ring-2 focus:ring-medical-500"
-                  >
-                    <optgroup label="Gamme Flash (Google Gemini)">
-                      <option value="google|gemini-3.8-flash">Gemini 3.8 Flash (gemini-3.8-flash)</option>
-                      <option value="google|gemini-3.6-flash">Gemini 3.6 Flash (gemini-3.6-flash)</option>
-                      <option value="google|gemini-3-flash-preview">Gemini 3 Flash Preview (gemini-3-flash-preview)</option>
-                    </optgroup>
-                    <optgroup label="Gamme Flash-Lite (Google Gemini)">
-                      <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
-                      <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
-                      <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
-                    </optgroup>
-                    <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
-                      <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
-                      <option value="google|gemini-4-carbon">Gemini 4 Carbon — Clé payante (gemini-4-carbon)</option>
-                      <option value="google|gemini-4-neon">Gemini 4 Neon — Clé payante (gemini-4-neon)</option>
-                      <option value="google|gemini-3.1-pro-preview">Gemini 3.1 Pro (gemini-3.1-pro-preview)</option>
-                    </optgroup>
-                    <optgroup label="OpenRouter (API Gratuite :free · Clé externe)">
-                      <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
-                      <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
-                      <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
-                      <option value="openrouter|qwen/qwen-2.5-72b-instruct:free">OpenRouter · Qwen 2.5 72B (:free)</option>
-                      <option value="openrouter|mistralai/mistral-small-3.1-24b-instruct:free">OpenRouter · Mistral Small 3.1 (:free)</option>
-                    </optgroup>
-                    <optgroup label="Groq &amp; Mistral (API Gratuite · Clé externe)">
-                      <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B Versatile</option>
-                      <option value="groq|llama-3.1-8b-instant">Groq · Llama 3.1 8B Instant</option>
-                      <option value="mistral|open-mistral-nemo">Mistral · Open Mistral Nemo</option>
-                    </optgroup>
-                  </select>
+            {/* SOMMAIRE EN CARTES CLIQUABLES */}
+            <div id="settings-menu-overview" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveSettingsCategory('account')}
+                className="bg-white hover:border-sky-400 p-4 rounded-2xl shadow-xs border border-slate-200 text-left flex items-center justify-between gap-3 transition touch-btn"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-xl bg-sky-50 border border-sky-200 text-sky-700 flex items-center justify-center text-lg shrink-0">
+                    <i className="fa-solid fa-user-gear" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-slate-900">Compte &amp; Sécurité</div>
+                    <div id="settings-menu-sub-account" className="text-[11px] text-slate-500 truncate">
+                      Rôle, nature, mot de passe &amp; templates
+                    </div>
+                  </div>
                 </div>
+                <i className="fa-solid fa-chevron-right text-slate-400 shrink-0" />
+              </button>
 
-                <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setActiveSettingsCategory('ai')}
+                className="bg-white hover:border-emerald-400 p-4 rounded-2xl shadow-xs border border-slate-200 text-left flex items-center justify-between gap-3 transition touch-btn"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center text-lg shrink-0">
+                    <i className="fa-solid fa-robot" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-slate-900">Configurations IA &amp; Clés</div>
+                    <div id="settings-menu-sub-ai" className="text-[11px] text-slate-500 truncate">
+                      Gemini serveur, OpenRouter, Groq &amp; Mistral
+                    </div>
+                  </div>
+                </div>
+                <i className="fa-solid fa-chevron-right text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSettingsCategory('om')}
+                className="bg-white hover:border-indigo-400 p-4 rounded-2xl shadow-xs border border-slate-200 text-left flex items-center justify-between gap-3 transition touch-btn"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center text-lg shrink-0">
+                    <i className="fa-solid fa-list-check" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-slate-900">Personnalisation OM &amp; Rédaction</div>
+                    <div id="settings-menu-sub-om" className="text-[11px] text-slate-500 truncate">
+                      Rubriques, zones perso &amp; boutons bleus
+                    </div>
+                  </div>
+                </div>
+                <i className="fa-solid fa-chevron-right text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSettingsCategory('stage')}
+                className="bg-white hover:border-teal-400 p-4 rounded-2xl shadow-xs border border-slate-200 text-left flex items-center justify-between gap-3 transition touch-btn"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-xl bg-teal-50 border border-teal-200 text-teal-700 flex items-center justify-center text-lg shrink-0">
+                    <i className="fa-solid fa-hospital-user" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-slate-900">Stage Actif &amp; Historique</div>
+                    <div id="settings-menu-sub-stage" className="text-[11px] text-slate-500 truncate">
+                      Validation, retrait &amp; périodes archivées
+                    </div>
+                  </div>
+                </div>
+                <i className="fa-solid fa-chevron-right text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSettingsCategory('app')}
+                className="sm:col-span-2 bg-white hover:border-amber-400 p-4 rounded-2xl shadow-xs border border-slate-200 text-left flex items-center justify-between gap-3 transition touch-btn"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center text-lg shrink-0">
+                    <i className="fa-solid fa-palette" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-slate-900">Apparence, Bibliothèque &amp; Sauvegarde</div>
+                    <div id="settings-menu-sub-app" className="text-[11px] text-slate-500 truncate">
+                      Thème Obsidian &amp; Or · Export JSON complet
+                    </div>
+                  </div>
+                </div>
+                <i className="fa-solid fa-chevron-right text-slate-400 shrink-0" />
+              </button>
+            </div>
+
+            {/* PANNEAU 1 : COMPTE & SÉCURITÉ */}
+            <div id="settings-panel-account" className="hidden space-y-4">
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                  <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-user-doctor text-medical-600" /> Mon Compte, Rôle &amp; Sécurité
+                  </h3>
                   <button
                     type="button"
-                    id="gemini-ranges-toggle-btn"
-                    className="px-3 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-medical-700 border border-sky-200 font-bold flex items-center gap-1.5 transition"
-                    title="Voir les gammes et variantes spécialisées Gemini"
+                    onClick={() => openAccountModal()}
+                    className="px-3.5 py-2 rounded-xl bg-medical-600 hover:bg-medical-700 text-white font-bold whitespace-nowrap touch-btn"
                   >
-                    <i className="fa-solid fa-layer-group text-medical-600" />
-                    <span>Gammes Gemini</span>
+                    <i className="fa-solid fa-pen-to-square mr-1" /> Modifier compte / mot de passe
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <div className="text-[11px] text-slate-500">Type de compte</div>
+                    <div id="settings-account-role" className="font-bold text-slate-900">Utilisateur simple</div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500">Nature du compte</div>
+                    <div id="settings-account-nature" className="font-bold text-slate-900">Étudiant / Praticien</div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500">Matricule &amp; Pseudonyme</div>
+                    <div id="settings-account-pseudo" className="font-bold text-slate-900">—</div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500">Statut &amp; Profil</div>
+                    <div className="font-bold text-slate-900">
+                      <span id="settings-account-status">Approuvé</span> · <span id="settings-account-origin">Malagasy</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <a
+                    id="settings-account-interpreter-btn"
+                    href="/interprete.html"
+                    className="hidden px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold whitespace-nowrap touch-btn"
+                  >
+                    <i className="fa-solid fa-headset mr-1" /> Espace Interprète MG ↔ FR
+                  </a>
+                  <button
+                    type="button"
+                    id="settings-account-admin-btn"
+                    onClick={() => openAdminView()}
+                    className="hidden px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold whitespace-nowrap touch-btn"
+                  >
+                    <i className="fa-solid fa-user-shield mr-1" /> Gérer les comptes (Admin)
                   </button>
                   <button
                     type="button"
-                    id="toggle-external-key-editor-btn"
-                    aria-expanded="false"
-                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1.5 transition"
-                    title="Éditer votre clé API externe (OpenRouter, Groq, Mistral)"
+                    onClick={() => void handleLogout()}
+                    className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold whitespace-nowrap touch-btn ml-auto"
                   >
-                    <span id="external-key-status-dot" className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                    <i className="fa-solid fa-right-from-bracket mr-1" /> Déconnexion
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* PANNEAU 2 : CONFIGURATIONS IA & CLÉS */}
+            <div id="settings-panel-ai" className="hidden space-y-4">
+              {/* CONFIGURATION MODÈLES IA (GEMINI GRATUIT, GAMMES & CLÉ API EXTERNE) */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                  <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-robot text-medical-600" /> Modèles IA (Gemini gratuit, Gammes &amp; Clé API externe)
+                  </h3>
+                  <div
+                    id="gemini-free-badge"
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]"
+                  >
+                    <i className="fa-solid fa-circle-check text-emerald-600" />
+                    <span>Gemini via serveur (GEMINI_API_KEY)</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-1 min-w-[230px]">
+                    <label htmlFor="openrouter-model" className="text-slate-700 font-bold shrink-0">
+                      Modèle actif :
+                    </label>
+                    <select
+                      id="openrouter-model"
+                      defaultValue="google|gemini-4-hydrogen"
+                      className="flex-1 sm:max-w-md bg-slate-50 text-slate-800 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold outline-none focus:ring-2 focus:ring-medical-500"
+                    >
+                      <optgroup label="Gamme Flash (Google Gemini)">
+                        <option value="google|gemini-3.8-flash">Gemini 3.8 Flash (gemini-3.8-flash)</option>
+                        <option value="google|gemini-3.6-flash">Gemini 3.6 Flash (gemini-3.6-flash)</option>
+                        <option value="google|gemini-3-flash-preview">Gemini 3 Flash Preview (gemini-3-flash-preview)</option>
+                      </optgroup>
+                      <optgroup label="Gamme Flash-Lite (Google Gemini)">
+                        <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
+                        <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
+                        <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
+                      </optgroup>
+                      <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
+                        <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
+                        <option value="google|gemini-4-carbon">Gemini 4 Carbon — Clé payante (gemini-4-carbon)</option>
+                        <option value="google|gemini-4-neon">Gemini 4 Neon — Clé payante (gemini-4-neon)</option>
+                        <option value="google|gemini-3.1-pro-preview">Gemini 3.1 Pro (gemini-3.1-pro-preview)</option>
+                      </optgroup>
+                      <optgroup label="OpenRouter (API Gratuite :free · Clé externe)">
+                        <option value="openrouter|meta-llama/llama-3.3-70b-instruct:free">OpenRouter · Llama 3.3 70B (:free)</option>
+                        <option value="openrouter|google/gemma-3-27b-it:free">OpenRouter · Gemma 3 27B (:free)</option>
+                        <option value="openrouter|deepseek/deepseek-r1:free">OpenRouter · DeepSeek R1 (:free)</option>
+                        <option value="openrouter|qwen/qwen-2.5-72b-instruct:free">OpenRouter · Qwen 2.5 72B (:free)</option>
+                        <option value="openrouter|mistralai/mistral-small-3.1-24b-instruct:free">OpenRouter · Mistral Small 3.1 (:free)</option>
+                      </optgroup>
+                      <optgroup label="Groq &amp; Mistral (API Gratuite · Clé externe)">
+                        <option value="groq|llama-3.3-70b-versatile">Groq · Llama 3.3 70B Versatile</option>
+                        <option value="groq|llama-3.1-8b-instant">Groq · Llama 3.1 8B Instant</option>
+                        <option value="mistral|open-mistral-nemo">Mistral · Open Mistral Nemo</option>
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      id="gemini-ranges-toggle-btn"
+                      className="px-3 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-medical-700 border border-sky-200 font-bold flex items-center gap-1.5 transition"
+                      title="Voir les gammes et variantes spécialisées Gemini"
+                    >
+                      <i className="fa-solid fa-layer-group text-medical-600" />
+                      <span>Gammes Gemini</span>
+                    </button>
+                    <button
+                      type="button"
+                      id="toggle-external-key-editor-btn"
+                      aria-expanded="false"
+                      className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1.5 transition"
+                      title="Éditer votre clé API externe (OpenRouter, Groq, Mistral)"
+                    >
+                      <span id="external-key-status-dot" className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                      <i className="fa-solid fa-key text-amber-600" />
+                      <span>Éditeur clé API externe</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  id="openrouter-api-key-wrap"
+                  className="hidden p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex flex-wrap items-center gap-2 text-xs"
+                >
+                  <span className="text-amber-900 font-bold shrink-0 flex items-center gap-1.5">
                     <i className="fa-solid fa-key text-amber-600" />
-                    <span>Éditeur clé API externe</span>
+                    Clé API externe (OpenRouter / Groq / Mistral) :
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+                    <input
+                      type="password"
+                      id="openrouter-api-key"
+                      placeholder="Coller votre clé API OpenRouter, Groq ou Mistral..."
+                      className="w-full bg-white text-slate-800 placeholder-slate-400 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-medical-500 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      id="toggle-external-key-vis-btn"
+                      className="px-2.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
+                      title="Afficher / masquer la clé"
+                    >
+                      <i id="toggle-external-key-vis-icon" className="fa-solid fa-eye" />
+                    </button>
+                    <button
+                      type="button"
+                      id="save-external-key-btn"
+                      className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                    >
+                      Enregistrer
+                    </button>
+                    <button
+                      type="button"
+                      id="clear-external-key-btn"
+                      className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold"
+                      title="Effacer la clé"
+                    >
+                      Effacer
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  id="gemini-ranges-drawer"
+                  className="hidden p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5"
+                >
+                  <div>
+                    <strong className="text-slate-900">Gamme Flash :</strong> gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview ·{' '}
+                    <span className="text-slate-600">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}
+                    <span className="text-slate-600">Ouverts &amp; spécialisés : Gemma 4, Gemini 3.5 Transcribe, Gemini 4 Live / Live Translate, Genie 4</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-600">
+                    Gérez vos fichiers JSON d&apos;orientation diagnostique utilisés par l&apos;IA lors de la rédaction :
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openLibraryView()}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold whitespace-nowrap"
+                  >
+                    <i className="fa-solid fa-book-bookmark mr-1" /> Ouvrir la Bibliothèque JSON
                   </button>
                 </div>
               </div>
 
-              <div
-                id="openrouter-api-key-wrap"
-                className="hidden p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex flex-wrap items-center gap-2 text-xs"
-              >
-                <span className="text-amber-900 font-bold shrink-0 flex items-center gap-1.5">
-                  <i className="fa-solid fa-key text-amber-600" />
-                  Clé API externe (OpenRouter / Groq / Mistral) :
-                </span>
-                <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
-                  <input
-                    type="password"
-                    id="openrouter-api-key"
-                    placeholder="Coller votre clé API OpenRouter, Groq ou Mistral..."
-                    className="w-full bg-white text-slate-800 placeholder-slate-400 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-medical-500 text-xs font-mono"
+              {/* SECTION ADMIN UNIQUEMENT : CONFIGURATION DYNAMIQUE CLÉ API GEMINI (SERVEUR) */}
+              <div id="settings-admin-gemini-container" className="hidden" />
+            </div>
+
+            {/* PANNEAU 3 : PERSONNALISATION OM & RÉDACTION */}
+            <div id="settings-panel-om" className="hidden space-y-4">
+              {/* STRUCTURE & RÉDACTION */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                  <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-list-check text-medical-600" /> 1. Structure et ordre de l&apos;observation
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => void saveGeneralSettingsFromUI()}
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                  >
+                    <i className="fa-solid fa-floppy-disk mr-1" /> Enregistrer mes paramètres
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Titre général de l&apos;observation</label>
+                    <input
+                      type="text"
+                      id="settings-obs-title"
+                      placeholder="ex: L'observation en psychiatrie"
+                      className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white font-semibold outline-none focus:ring-2 focus:ring-medical-500"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer w-full font-semibold text-slate-700">
+                      <input type="checkbox" id="settings-include-hyphens" className="rounded text-medical-600" defaultChecked />
+                      <span>Afficher &laquo; - &raquo; pour les champs non renseignés</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">
+                    Consignes personnalisées de rédaction (pour IA &amp; style clinique)
+                  </label>
+                  <textarea
+                    id="settings-drafting-prompt"
+                    rows={3}
+                    placeholder="Ex: Toujours rédiger en phrases complètes, insister sur la tolérance du traitement et le contexte socio-familial..."
+                    className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-medical-500 leading-relaxed"
                   />
-                  <button
-                    type="button"
-                    id="toggle-external-key-vis-btn"
-                    className="px-2.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
-                    title="Afficher / masquer la clé"
-                  >
-                    <i id="toggle-external-key-vis-icon" className="fa-solid fa-eye" />
-                  </button>
-                  <button
-                    type="button"
-                    id="save-external-key-btn"
-                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
-                  >
-                    Enregistrer
-                  </button>
-                  <button
-                    type="button"
-                    id="clear-external-key-btn"
-                    className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold"
-                    title="Effacer la clé"
-                  >
-                    Effacer
-                  </button>
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <div className="font-bold text-slate-700">Rubriques actives, libellés et ordre d&apos;affichage :</div>
+                  <div id="settings-sections-list" className="space-y-2" />
                 </div>
               </div>
 
-              <div
-                id="gemini-ranges-drawer"
-                className="hidden p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5"
-              >
-                <div>
-                  <strong className="text-slate-900">Gamme Flash :</strong> gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview ·{' '}
-                  <span className="text-slate-600">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
-                </div>
-                <div>
-                  <strong className="text-slate-900">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
-                </div>
-                <div>
-                  <strong className="text-slate-900">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}
-                  <span className="text-slate-600">Ouverts &amp; spécialisés : Gemma 4, Gemini 3.5 Transcribe, Gemini 4 Live / Live Translate, Genie 4</span>
-                </div>
-              </div>
-            </div>
-
-            {/* SECTION ADMIN UNIQUEMENT : CONFIGURATION DYNAMIQUE CLÉ API GEMINI (SERVEUR) */}
-            <div id="settings-admin-gemini-container" className="hidden" />
-
-            {/* GESTION DU STAGE VALIDÉ, RETRAIT & HISTORIQUE DES PÉRIODES */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
-                  <i className="fa-solid fa-hospital-user text-emerald-600" /> Stage validé, retrait &amp; historique des périodes
+              {/* ZONES DE TEXTE PERSONNALISÉES */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
+                  <i className="fa-solid fa-square-plus text-blue-600" /> 2. Ajouter des zones de texte personnalisées
                 </h3>
-              </div>
-              <div id="settings-stage-membership-body" />
-              <div className="space-y-1.5 pt-1">
-                <div className="font-bold text-slate-700">
-                  Historique de mes stages &amp; cas conservés par période :
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Titre de la zone</label>
+                    <input
+                      type="text"
+                      id="new-zone-title"
+                      placeholder="ex: Examens antérieurs / Contexte familial"
+                      className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Emplacement dans la fiche</label>
+                    <select id="new-zone-placement" defaultValue="conclusion" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
+                      <option value="form_top">Haut de la fiche</option>
+                      <option value="atcd">Section ATCD</option>
+                      <option value="hdm">Section Histoire de la maladie</option>
+                      <option value="examen_phy">Section Examen physique</option>
+                      <option value="examen_psy">Section Examen psychiatrique</option>
+                      <option value="conclusion">Section Conclusion / CAT</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Texte pré-rempli par défaut (optionnel)</label>
+                    <input
+                      type="text"
+                      id="new-zone-default"
+                      placeholder="Texte inséré automatiquement..."
+                      className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Indication (placeholder)</label>
+                    <input
+                      type="text"
+                      id="new-zone-placeholder"
+                      placeholder="ex: Saisir ici..."
+                      className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                    />
+                  </div>
                 </div>
-                <div id="settings-stage-history-list" className="space-y-2" />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                    <input type="checkbox" id="new-zone-include" defaultChecked className="rounded text-blue-600" />
+                    <span>Inclure automatiquement cette zone dans l&apos;observation générée et Word</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void addCustomTextZoneFromUI()}
+                    className="px-4 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn"
+                  >
+                    <i className="fa-solid fa-plus mr-1" /> Ajouter la zone de texte
+                  </button>
+                </div>
+                <div id="settings-custom-zones-list" className="space-y-2 pt-1" />
               </div>
-            </div>
 
-            {/* STRUCTURE & RÉDACTION */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
-                  <i className="fa-solid fa-list-check text-medical-600" /> 1. Structure et ordre de l&apos;observation
+              {/* BOUTONS BLEUS AVEC AUTO-REMPLISSAGE */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
+                  <i className="fa-solid fa-wand-magic-sparkles text-blue-600" /> 3. Boutons bleus avec auto-remplissage
                 </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Libellé du bouton bleu</label>
+                    <input
+                      type="text"
+                      id="new-blue-label"
+                      placeholder="ex: + Patient calme et coopérant"
+                      className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Champ cible à remplir</label>
+                    <select id="new-blue-target" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none" />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="font-bold text-slate-600 block mb-1">Texte inséré automatiquement au clic</label>
+                    <textarea
+                      id="new-blue-text"
+                      rows={2}
+                      placeholder="Texte complet qui sera ajouté ou remplacé dans le champ choisi..."
+                      className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="font-bold text-slate-600">Action :</label>
+                    <select id="new-blue-mode" defaultValue="append" className="p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
+                      <option value="append">Ajouter à la suite du texte</option>
+                      <option value="replace">Remplacer le contenu du champ</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void addCustomBlueButtonFromUI()}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                  >
+                    <i className="fa-solid fa-plus mr-1" /> Créer le bouton bleu
+                  </button>
+                </div>
+                <div id="settings-blue-buttons-list" className="space-y-2 pt-1" />
+              </div>
+
+              {/* ACTIONS GLOBALES OM */}
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3.5 rounded-2xl border border-slate-200">
+                <button
+                  type="button"
+                  id="settings-reset-btn"
+                  onClick={() => void resetObservationSettingsToDefault()}
+                  className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold touch-btn"
+                >
+                  Réinitialiser par défaut
+                </button>
                 <button
                   type="button"
                   onClick={() => void saveGeneralSettingsFromUI()}
-                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-xs touch-btn"
+                  className="px-5 py-2.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl text-xs font-bold shadow touch-btn"
                 >
-                  <i className="fa-solid fa-floppy-disk mr-1" /> Enregistrer mes paramètres
+                  <i className="fa-solid fa-check mr-1" /> Tout enregistrer pour mon compte
                 </button>
               </div>
+            </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Titre général de l&apos;observation</label>
-                  <input
-                    type="text"
-                    id="settings-obs-title"
-                    placeholder="ex: L'observation en psychiatrie"
-                    className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white font-semibold outline-none focus:ring-2 focus:ring-medical-500"
-                  />
+            {/* PANNEAU 4 : STAGE VALIDÉ & HISTORIQUE */}
+            <div id="settings-panel-stage" className="hidden space-y-4">
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                  <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                    <i className="fa-solid fa-hospital-user text-emerald-600" /> Stage validé, retrait &amp; historique des périodes
+                  </h3>
                 </div>
-                <div className="flex items-end">
-                  <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer w-full font-semibold text-slate-700">
-                    <input type="checkbox" id="settings-include-hyphens" className="rounded text-medical-600" defaultChecked />
-                    <span>Afficher &laquo; - &raquo; pour les champs non renseignés</span>
-                  </label>
+                <div id="settings-stage-membership-body" />
+                <div className="space-y-1.5 pt-1">
+                  <div className="font-bold text-slate-700">
+                    Historique de mes stages &amp; cas conservés par période :
+                  </div>
+                  <div id="settings-stage-history-list" className="space-y-2" />
                 </div>
-              </div>
-
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">
-                  Consignes personnalisées de rédaction (pour IA &amp; style clinique)
-                </label>
-                <textarea
-                  id="settings-drafting-prompt"
-                  rows={3}
-                  placeholder="Ex: Toujours rédiger en phrases complètes, insister sur la tolérance du traitement et le contexte socio-familial..."
-                  className="w-full p-2.5 border rounded-xl bg-slate-50 focus:bg-white outline-none focus:ring-2 focus:ring-medical-500 leading-relaxed"
-                />
-              </div>
-
-              <div className="space-y-2 pt-1">
-                <div className="font-bold text-slate-700">Rubriques actives, libellés et ordre d&apos;affichage :</div>
-                <div id="settings-sections-list" className="space-y-2" />
               </div>
             </div>
 
-            {/* ZONES DE TEXTE PERSONNALISÉES */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
-              <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
-                <i className="fa-solid fa-square-plus text-blue-600" /> 2. Ajouter des zones de texte personnalisées
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Titre de la zone</label>
-                  <input
-                    type="text"
-                    id="new-zone-title"
-                    placeholder="ex: Examens antérieurs / Contexte familial"
-                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
-                  />
+            {/* PANNEAU 5 : APPARENCE & SAUVEGARDE */}
+            <div id="settings-panel-app" className="hidden space-y-4">
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
+                <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
+                  <i className="fa-solid fa-palette text-amber-600" /> Apparence, Bibliothèque &amp; Sauvegarde
+                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <div className="font-bold text-slate-900">Thème visuel de l&apos;application</div>
+                    <div id="settings-theme-status-label" className="text-[11px] text-slate-500">Actif : Clair</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleThemeMode()}
+                    className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold whitespace-nowrap touch-btn"
+                  >
+                    <i className="fa-solid fa-circle-half-stroke mr-1" /> Changer de thème
+                  </button>
                 </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Emplacement dans la fiche</label>
-                  <select id="new-zone-placement" defaultValue="conclusion" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
-                    <option value="form_top">Haut de la fiche</option>
-                    <option value="atcd">Section ATCD</option>
-                    <option value="hdm">Section Histoire de la maladie</option>
-                    <option value="examen_phy">Section Examen physique</option>
-                    <option value="examen_psy">Section Examen psychiatrique</option>
-                    <option value="conclusion">Section Conclusion / CAT</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Texte pré-rempli par défaut (optionnel)</label>
-                  <input
-                    type="text"
-                    id="new-zone-default"
-                    placeholder="Texte inséré automatiquement..."
-                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Indication (placeholder)</label>
-                  <input
-                    type="text"
-                    id="new-zone-placeholder"
-                    placeholder="ex: Saisir ici..."
-                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => openLibraryView()}
+                    className="p-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 font-bold text-left flex items-center justify-between gap-2 touch-btn"
+                  >
+                    <span><i className="fa-solid fa-book-bookmark mr-1.5" /> Ouvrir la Bibliothèque</span>
+                    <i className="fa-solid fa-chevron-right text-[10px]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportLocalBackupJSON()}
+                    className="p-3 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-200 font-bold text-left flex items-center justify-between gap-2 touch-btn"
+                  >
+                    <span><i className="fa-solid fa-download mr-1.5" /> Exporter sauvegarde JSON</span>
+                    <i className="fa-solid fa-chevron-right text-[10px]" />
+                  </button>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
-                  <input type="checkbox" id="new-zone-include" defaultChecked className="rounded text-blue-600" />
-                  <span>Inclure automatiquement cette zone dans l&apos;observation générée et Word</span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void addCustomTextZoneFromUI()}
-                  className="px-4 py-2 bg-medical-600 hover:bg-medical-700 text-white rounded-xl font-bold touch-btn"
-                >
-                  <i className="fa-solid fa-plus mr-1" /> Ajouter la zone de texte
-                </button>
-              </div>
-              <div id="settings-custom-zones-list" className="space-y-2 pt-1" />
             </div>
+          </section>
 
-            {/* BOUTONS BLEUS AVEC AUTO-REMPLISSAGE */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3 text-xs">
-              <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
-                <i className="fa-solid fa-wand-magic-sparkles text-blue-600" /> 3. Boutons bleus avec auto-remplissage
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Libellé du bouton bleu</label>
-                  <input
-                    type="text"
-                    id="new-blue-label"
-                    placeholder="ex: + Patient calme et coopérant"
-                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">Champ cible à remplir</label>
-                  <select id="new-blue-target" className="w-full p-2 border rounded-xl bg-slate-50 font-semibold outline-none" />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="font-bold text-slate-600 block mb-1">Texte inséré automatiquement au clic</label>
-                  <textarea
-                    id="new-blue-text"
-                    rows={2}
-                    placeholder="Texte complet qui sera ajouté ou remplacé dans le champ choisi..."
-                    className="w-full p-2 border rounded-xl bg-slate-50 focus:bg-white outline-none"
-                  />
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <label className="font-bold text-slate-600">Action :</label>
-                  <select id="new-blue-mode" defaultValue="append" className="p-2 border rounded-xl bg-slate-50 font-semibold outline-none">
-                    <option value="append">Ajouter à la suite du texte</option>
-                    <option value="replace">Remplacer le contenu du champ</option>
-                  </select>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void addCustomBlueButtonFromUI()}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-xs touch-btn"
-                >
-                  <i className="fa-solid fa-plus mr-1" /> Créer le bouton bleu
-                </button>
-              </div>
-              <div id="settings-blue-buttons-list" className="space-y-2 pt-1" />
-            </div>
-
-            {/* ACTIONS GLOBALES PARAMÈTRES */}
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3.5 rounded-2xl border border-slate-200">
-              <button
-                type="button"
-                id="settings-reset-btn"
-                onClick={() => void resetObservationSettingsToDefault()}
-                className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold touch-btn"
-              >
-                Réinitialiser par défaut
-              </button>
-              <button
-                type="button"
-                onClick={() => void saveGeneralSettingsFromUI()}
-                className="px-5 py-2.5 bg-medical-600 hover:bg-medical-700 text-white rounded-xl text-xs font-bold shadow touch-btn"
-              >
-                <i className="fa-solid fa-check mr-1" /> Tout enregistrer pour mon compte
-              </button>
-            </div>
+          {/* VUE 4B : BIBLIOTHÈQUE CLINIQUE & ORIENTATIONS DIAGNOSTIQUES JSON */}
+          <section id="view-library" className="hidden space-y-4">
+            <div id="library-view-content" className="space-y-4" />
           </section>
 
           {/* VUE 5 : ADMINISTRATION & DEMANDES D'ACCÈS */}
@@ -3447,7 +3760,7 @@ export default function App() {
 
         {/* Bottom Navigation */}
         <footer className="bg-white border-t border-slate-200 fixed bottom-0 left-0 right-0 z-30">
-          <div className="max-w-5xl mx-auto grid grid-cols-6 p-1.5 gap-1">
+          <div className="max-w-5xl mx-auto grid grid-cols-5 p-1.5 gap-1">
             <button
               type="button"
               onClick={() => switchView('stages')}
@@ -3498,15 +3811,6 @@ export default function App() {
               >
                 0
               </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openSettingsView(false)}
-              id="nav-btn-settings"
-              className="py-2 flex flex-col items-center text-slate-500 font-medium text-[10px] sm:text-xs rounded-xl hover:bg-slate-50 relative min-w-0"
-            >
-              <i className="fa-solid fa-sliders text-base" />
-              <span className="truncate max-w-full">Param.</span>
             </button>
           </div>
         </footer>

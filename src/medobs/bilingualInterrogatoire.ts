@@ -17,6 +17,10 @@ import {
   getSelectedAIProviderInfo,
   isServerSideGeminiSelected,
 } from './observation';
+import {
+  getActiveDiagnosticOrientationsContext,
+  getDynamicOdProtocolsFromLibrary,
+} from './library';
 import odProtocolsJson from './od_protocols.json';
 import type {
   AccountNature,
@@ -122,6 +126,7 @@ interface EphemeralVoiceCapture {
   retryInfo?: string;
   interpreterTaskId?: string;
   interpreterStatus?: 'sending' | 'pending' | 'in_progress' | 'completed';
+  interpreterSyncedAt?: string;
 }
 
 interface VoiceBufferState {
@@ -444,9 +449,24 @@ function normalizeText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+export function getAllAvailableOdProtocols(): OdProtocol[] {
+  const builtin = REFERENTIAL.protocols || [];
+  const custom = getDynamicOdProtocolsFromLibrary();
+  if (custom.length === 0) return builtin;
+  const seen = new Set(builtin.map((p) => p.id));
+  const merged = [...builtin];
+  custom.forEach((p) => {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      merged.push(p);
+    }
+  });
+  return merged;
+}
+
 export function getActiveProtocol(): OdProtocol | null {
   if (!runtime.data.odActiveId) return null;
-  return REFERENTIAL.protocols.find((p) => p.id === runtime.data.odActiveId) || null;
+  return getAllAvailableOdProtocols().find((p) => p.id === runtime.data.odActiveId) || null;
 }
 
 function getSelectedQuestion(): OdQuestionItem | null {
@@ -727,7 +747,7 @@ function selectOdProtocol(newOdId: string): void {
 function matchMotifKeywordToProtocol(query: string): OdProtocol | null {
   const q = query.trim().toLowerCase();
   if (!q) return null;
-  for (const proto of REFERENTIAL.protocols) {
+  for (const proto of getAllAvailableOdProtocols()) {
     if (proto.motif.toLowerCase().includes(q)) return proto;
     if (proto.motsClesMg.some((kw) => q.includes(kw.toLowerCase()) || kw.toLowerCase().includes(q))) {
       return proto;
@@ -985,9 +1005,20 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         ? preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || ''
         : '';
 
-    const recorder = mimeType
-      ? new MediaRecorder(stream, { mimeType })
-      : new MediaRecorder(stream);
+    let recorder: MediaRecorder;
+    if (mimeType) {
+      try {
+        recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 });
+      } catch {
+        recorder = new MediaRecorder(stream, { mimeType });
+      }
+    } else {
+      try {
+        recorder = new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+    }
 
     voiceBuffer.chunks = [];
     voiceBuffer.mediaRecorder = recorder;
@@ -1573,6 +1604,20 @@ async function sendCaptureToDeferredInterpreter(captureId: string): Promise<void
   renderBilingualInterrogatoire();
 }
 
+function updateInterpreterReturnBadges(tasks: InterpretationTask[]): void {
+  const completedCount = tasks.filter((t) => t.status === 'completed').length;
+  const obsBadge = $('obs-bilingual-interp-badge');
+  if (obsBadge) {
+    obsBadge.textContent = `${completedCount} prêt${completedCount > 1 ? 's' : ''}`;
+    obsBadge.classList.toggle('hidden', completedCount === 0);
+  }
+  const headerBadge = $('header-bilingual-interp-badge');
+  if (headerBadge) {
+    headerBadge.textContent = `${completedCount} prêt${completedCount > 1 ? 's' : ''}`;
+    headerBadge.classList.toggle('hidden', completedCount === 0);
+  }
+}
+
 export function bindBilingualInterpreterTasksSession(): void {
   if (unsubscribeInterpreterTasks) {
     unsubscribeInterpreterTasks();
@@ -1583,9 +1628,11 @@ export function bindBilingualInterpreterTasksSession(): void {
   const uid = cloudBridge.getActiveUid();
   if (!db || cloudBridge.isOffline() || !uid || uid === 'local_user') {
     runtime.interpreterTasks = [];
+    updateInterpreterReturnBadges([]);
     return;
   }
 
+  let initialSnapshotDone = false;
   const qTasks = query(
     collection(db, 'interpretation_tasks'),
     where('createdBy', '==', uid),
@@ -1594,29 +1641,52 @@ export function bindBilingualInterpreterTasksSession(): void {
   unsubscribeInterpreterTasks = onSnapshot(
     qTasks,
     (snap) => {
+      const prevStatusById = new Map(runtime.interpreterTasks.map((t) => [t.id, t.status]));
       const tasks: InterpretationTask[] = snap.docs
         .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<InterpretationTask, 'id'>),
         }))
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+      if (initialSnapshotDone) {
+        const newlyCompleted = tasks.some(
+          (t) => t.status === 'completed' && prevStatusById.get(t.id) !== 'completed'
+        );
+        if (newlyCompleted) {
+          showToast('🎧 Nouvelle traduction humaine reçue de l’interprète !');
+        }
+      }
+      initialSnapshotDone = true;
+
       runtime.interpreterTasks = tasks;
+      updateInterpreterReturnBadges(tasks);
       syncTaskMessageSubscriptions(tasks);
-      // Sync local capture statuses
+      // Sync local capture statuses & validated human interpretation back onto capture cards
       voiceBuffer.captures.forEach((cap) => {
         if (!cap.interpreterTaskId) return;
         const found = tasks.find((t) => t.id === cap.interpreterTaskId);
         if (found) {
           cap.interpreterStatus = found.status;
           if (found.status === 'completed') {
-            if (found.rawTranscript && !cap.rawTranscript.trim()) {
-              cap.rawTranscript = found.rawTranscript;
-            }
-            if (found.translation && !cap.clinicalSummaryFr.trim()) {
-              cap.frenchTranslation = found.translation;
-              cap.clinicalSummaryFr = found.translation;
+            const syncMarker = found.completedAt || 'completed';
+            const shouldApplyHumanUpdate = cap.interpreterSyncedAt !== syncMarker;
+            if (shouldApplyHumanUpdate || !cap.clinicalSummaryFr.trim()) {
+              if (found.rawTranscript) {
+                cap.rawTranscript = found.rawTranscript;
+              }
+              if (found.translation) {
+                const fullFr = found.nuanceNotes?.trim()
+                  ? `${found.translation.trim()} [Nuance interprète : ${found.nuanceNotes.trim()}]`
+                  : found.translation.trim();
+                cap.frenchTranslation = fullFr;
+                cap.clinicalSummaryFr = fullFr;
+              }
               cap.status = 'ready';
               cap.errorMsg = undefined;
+              cap.humanReviewed = true;
+              cap.interpreterSyncedAt = syncMarker;
+              void saveCaptureToIndexedDB(cap);
             }
           }
         }
@@ -1643,6 +1713,10 @@ async function importCompletedInterpreterTask(taskId: string): Promise<void> {
     return;
   }
   appendToBrouillon(textToImport || task.rawTranscript);
+  const matchingCap = voiceBuffer.captures.find((c) => c.interpreterTaskId === taskId);
+  if (matchingCap) {
+    matchingCap.humanReviewed = true;
+  }
   const db = cloudBridge.getDb();
   if (db && !cloudBridge.isOffline() && task.audioDataUrl) {
     try {
@@ -1820,6 +1894,11 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
       bruitEcarteCount?: number;
     };
 
+    const odGuidanceCtx = getActiveDiagnosticOrientationsContext(
+      runtime.data.motifEntree || proto?.motif || '',
+      clean,
+      runtime.data.odActiveId
+    );
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
       const idToken = await cloudBridge.getIdToken();
@@ -1838,6 +1917,7 @@ async function triageTextWithAI(sourceText: string): Promise<void> {
           rawText: clean,
           activeMotif: runtime.data.motifEntree || proto?.motif || '',
           activeQuestionFr: activeQ?.texte_fr || '',
+          diagnosticGuidance: odGuidanceCtx.summaryPrompt,
           model: getSelectedGeminiModel(),
         }),
       });
@@ -1854,7 +1934,7 @@ Réponds UNIQUEMENT par un objet JSON valide avec ces clés exactes sans rien in
 {"hdmPertinent":"...","antecedentsSuggeres":[{"categorie":"medicaux|chirurgicaux_hospitalisations|traitements_recents|allergies_intolerances|terrain_mode_de_vie","libelleFr":"..."}],"notesSecondaires":["..."],"bruitEcarteCount":0}`,
         `Motif / OD active : ${runtime.data.motifEntree || proto?.motif || 'Brouillon libre général'}\n${
           activeQ?.texte_fr ? `Question active : ${activeQ.texte_fr}\n` : ''
-        }Propos à trier :\n${clean}`
+        }${odGuidanceCtx.summaryPrompt ? `${odGuidanceCtx.summaryPrompt}\n\n` : ''}Propos à trier :\n${clean}`
       );
       const parsed = extractJsonObjectFromText<typeof result>(rawOut);
       if (!parsed) {
@@ -2064,6 +2144,11 @@ async function structureAndInject(useAI: boolean): Promise<void> {
       notesSecondairesClean?: string;
     };
 
+    const odGuidanceCtx = getActiveDiagnosticOrientationsContext(
+      runtime.data.motifEntree,
+      correctedHdm,
+      runtime.data.odActiveId
+    );
     const providerInfo = getSelectedAIProviderInfo();
     if (isServerSideGeminiSelected()) {
       const idToken = await cloudBridge.getIdToken();
@@ -2085,6 +2170,7 @@ async function structureAndInject(useAI: boolean): Promise<void> {
           questionsNoted: notedQs,
           validatedAntecedents: validatedAtcds,
           notesSecondaires: validNotes,
+          diagnosticGuidance: odGuidanceCtx.summaryPrompt,
           model: getSelectedGeminiModel(),
         }),
       });
@@ -2093,7 +2179,9 @@ async function structureAndInject(useAI: boolean): Promise<void> {
       const rawOut = await callSelectedAIProvider(
         `Tu es un assistant médical MedObs. Retourne UNIQUEMENT un JSON valide :
 {"motifClean":"","hdmClean":"","atcdMed":"","atcdPsy":"","atcdTox":"","notesSecondairesClean":""}
-ZÉRO INVENTION : laisse "" si une rubrique n'a pas de donnée fournie.`,
+ZÉRO INVENTION : laisse "" si une rubrique n'a pas de donnée fournie.${
+          odGuidanceCtx.summaryPrompt ? `\n\n${odGuidanceCtx.summaryPrompt}` : ''
+        }`,
         JSON.stringify({
           motifEntree: runtime.data.motifEntree,
           brouillonLibre: runtime.data.brouillonLibre,
@@ -2314,12 +2402,13 @@ export function renderBilingualInterrogatoire(): void {
   ).length;
   const captureCount = voiceBuffer.captures.length;
 
-  const protocolOptionsHtml = REFERENTIAL.protocols
+  const allProtocols = getAllAvailableOdProtocols();
+  const protocolOptionsHtml = allProtocols
     .map(
       (p) =>
         `<option value="${escapeHtml(p.id)}" ${
           runtime.data.odActiveId === p.id ? 'selected' : ''
-        }>${escapeHtml(p.motif)} (${p.questions.length} Q bilingues)</option>`
+        }>${p.id.startsWith('lib_') ? '📚 ' : ''}${escapeHtml(p.motif)} (${p.questions.length} Q bilingues)</option>`
     )
     .join('');
 
@@ -2686,7 +2775,7 @@ export function renderBilingualInterrogatoire(): void {
               <span>OD précédentes consultées :</span>
               ${runtime.data.historiqueOdIds
                 .map((hid) => {
-                  const hp = REFERENTIAL.protocols.find((p) => p.id === hid);
+                  const hp = getAllAvailableOdProtocols().find((p) => p.id === hid);
                   return `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">${escapeHtml(hp?.motif || hid)}</span>`;
                 })
                 .join('')}
@@ -3322,6 +3411,39 @@ export function renderBilingualInterrogatoire(): void {
         ${buildLiveInterpretersBarHtml()}
       </div>
 
+      ${(() => {
+        const completed = runtime.interpreterTasks.filter((t) => t.status === 'completed');
+        if (!shouldShowInterpreterTools() || completed.length === 0) return '';
+        const latest = completed[0];
+        return `<div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="font-bold flex items-center gap-1.5">
+              <i class="fa-solid fa-circle-check text-emerald-600"></i>
+              <span>${completed.length} interprétation(s) humaine(s) prête(s)</span>
+            </div>
+            <div class="text-[11px] text-emerald-900 truncate mt-0.5">
+              Dernière reçue : « ${escapeHtml(latest.translation || latest.rawTranscript)} »
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-interp-import="${escapeHtml(latest.id)}"
+              class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+            >
+              <i class="fa-solid fa-file-import mr-1"></i> Importer dans le brouillon
+            </button>
+            ${
+              runtime.activeTab !== 'vocale'
+                ? `<button type="button" data-od-tab="vocale" class="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-bold text-[11px]">
+                    Voir la file (${completed.length})
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>`;
+      })()}
+
       ${runtime.activeTab === 'texte' ? textTabHtml : voiceTabHtml}
     </div>
   `;
@@ -3607,8 +3729,9 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
           showToast('Aucune fiche OD correspondante trouvée (utilisez le sélecteur ou le brouillon libre)');
         }
       } else if (action === 'toggle-questions') {
-        if (!runtime.data.odActiveId && REFERENTIAL.protocols.length) {
-          selectOdProtocol(REFERENTIAL.protocols[0].id);
+        const available = getAllAvailableOdProtocols();
+        if (!runtime.data.odActiveId && available.length) {
+          selectOdProtocol(available[0].id);
           runtime.showQuestionsDrawer = true;
         } else {
           runtime.showQuestionsDrawer = !runtime.showQuestionsDrawer;
