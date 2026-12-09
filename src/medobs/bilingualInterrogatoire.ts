@@ -91,6 +91,13 @@ const ATCD_CATEGORIES: Array<{ id: AntecedentCategorie; label: string; icon: str
 
 const MAX_RECORDING_SECONDS = 20;
 
+interface VoiceTranscriptSegment {
+  sourceSegment: string;
+  frenchSegment: string;
+  certainty: 'clair' | 'ambigu' | 'inaudible' | 'terme_local';
+  note?: string;
+}
+
 interface EphemeralVoiceCapture {
   id: string;
   blob: Blob;
@@ -102,6 +109,11 @@ interface EphemeralVoiceCapture {
   frenchTranslation: string;
   clinicalSummaryFr: string;
   detectedLanguage?: string;
+  segments?: VoiceTranscriptSegment[];
+  ambiguities?: string[];
+  hasUncertainty?: boolean;
+  humanReviewed?: boolean;
+  showSegments?: boolean;
   browserTranscript?: string;
   usedBrowserFallback?: boolean;
   createdAtLabel: string;
@@ -255,6 +267,10 @@ interface StoredVoiceCaptureRecord {
   frenchTranslation: string;
   clinicalSummaryFr: string;
   detectedLanguage?: string;
+  segments?: VoiceTranscriptSegment[];
+  ambiguities?: string[];
+  hasUncertainty?: boolean;
+  humanReviewed?: boolean;
   browserTranscript?: string;
   usedBrowserFallback?: boolean;
   createdAtLabel: string;
@@ -300,6 +316,10 @@ async function saveCaptureToIndexedDB(cap: EphemeralVoiceCapture): Promise<void>
       frenchTranslation: cap.frenchTranslation,
       clinicalSummaryFr: cap.clinicalSummaryFr,
       detectedLanguage: cap.detectedLanguage,
+      segments: cap.segments,
+      ambiguities: cap.ambiguities,
+      hasUncertainty: cap.hasUncertainty,
+      humanReviewed: cap.humanReviewed,
       browserTranscript: cap.browserTranscript,
       usedBrowserFallback: cap.usedBrowserFallback,
       createdAtLabel: cap.createdAtLabel,
@@ -373,6 +393,11 @@ async function restoreCapturesFromIndexedDB(): Promise<void> {
         frenchTranslation: r.frenchTranslation || '',
         clinicalSummaryFr: r.clinicalSummaryFr || '',
         detectedLanguage: r.detectedLanguage,
+        segments: Array.isArray(r.segments) ? r.segments : undefined,
+        ambiguities: Array.isArray(r.ambiguities) ? r.ambiguities : undefined,
+        hasUncertainty: Boolean(r.hasUncertainty),
+        humanReviewed: Boolean(r.humanReviewed),
+        showSegments: Boolean(r.hasUncertainty),
         browserTranscript: r.browserTranscript,
         usedBrowserFallback: r.usedBrowserFallback,
         createdAtLabel: r.createdAtLabel || '',
@@ -1115,10 +1140,33 @@ async function fetchWithTransientRetry(
   throw lastErr instanceof Error ? lastErr : new Error('Requête réseau échouée');
 }
 
+function hasUncertaintyMarkerText(text: string | undefined): boolean {
+  if (!text) return false;
+  return /\[(inaudible|ambigu|terme original)/i.test(text);
+}
+
+function computeCaptureHasUncertainty(cap: EphemeralVoiceCapture): boolean {
+  return Boolean(
+    cap.hasUncertainty ||
+      (cap.ambiguities && cap.ambiguities.length > 0) ||
+      hasUncertaintyMarkerText(cap.rawTranscript) ||
+      hasUncertaintyMarkerText(cap.frenchTranslation) ||
+      hasUncertaintyMarkerText(cap.clinicalSummaryFr) ||
+      (cap.segments && cap.segments.some((s) => s.certainty !== 'clair'))
+  );
+}
+
 async function transcribeCaptureViaGroq(
   capture: EphemeralVoiceCapture,
   apiKey: string
-): Promise<{ rawTranscript: string; frenchTranslation: string; clinicalSummaryFr: string }> {
+): Promise<{
+  rawTranscript: string;
+  frenchTranslation: string;
+  clinicalSummaryFr: string;
+  segments: VoiceTranscriptSegment[];
+  ambiguities: string[];
+  hasUncertainty: boolean;
+}> {
   const ext = capture.mimeType.includes('mp4')
     ? 'mp4'
     : capture.mimeType.includes('ogg')
@@ -1148,22 +1196,40 @@ async function transcribeCaptureViaGroq(
 
   let frenchTranslation = rawTranscript;
   let clinicalSummaryFr = rawTranscript;
+  let segments: VoiceTranscriptSegment[] = [];
+  let ambiguities: string[] = [];
   try {
     const translated = await callSelectedAIProvider(
-      'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français. Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"..."} sans rien inventer.',
+      [
+        'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français strictement anti-hallucination.',
+        'RÈGLES : Zéro invention ; conserve négations et chronologie ; utilise [inaudible], [ambigu : sens A / sens B], [terme original : "..."] en cas de doute.',
+        'Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"...","segments":[{"sourceSegment":"...","frenchSegment":"...","certainty":"clair|ambigu|inaudible|terme_local","note":""}],"ambiguities":[]}.',
+      ].join('\n'),
       `Transcription brute : ${rawTranscript}`
     );
     const parsed = extractJsonObjectFromText<{
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
+      segments?: VoiceTranscriptSegment[];
+      ambiguities?: string[];
     }>(translated);
     if (parsed?.frenchTranslation) frenchTranslation = normalizeText(parsed.frenchTranslation);
     if (parsed?.clinicalSummaryFr) clinicalSummaryFr = normalizeText(parsed.clinicalSummaryFr);
+    if (Array.isArray(parsed?.segments)) segments = parsed.segments;
+    if (Array.isArray(parsed?.ambiguities)) {
+      ambiguities = parsed.ambiguities.map((a) => String(a || '').trim()).filter(Boolean);
+    }
   } catch {
     // Keep rawTranscript if summary formatting fails
   }
 
-  return { rawTranscript, frenchTranslation, clinicalSummaryFr };
+  const hasUncertainty =
+    ambiguities.length > 0 ||
+    hasUncertaintyMarkerText(rawTranscript) ||
+    hasUncertaintyMarkerText(frenchTranslation) ||
+    segments.some((s) => s.certainty !== 'clair');
+
+  return { rawTranscript, frenchTranslation, clinicalSummaryFr, segments, ambiguities, hasUncertainty };
 }
 
 async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
@@ -1179,6 +1245,11 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       capture.rawTranscript = groqRes.rawTranscript;
       capture.frenchTranslation = groqRes.frenchTranslation;
       capture.clinicalSummaryFr = groqRes.clinicalSummaryFr;
+      capture.segments = groqRes.segments;
+      capture.ambiguities = groqRes.ambiguities;
+      capture.hasUncertainty = groqRes.hasUncertainty;
+      capture.humanReviewed = !groqRes.hasUncertainty;
+      capture.showSegments = groqRes.hasUncertainty;
       capture.detectedLanguage = runtime.voiceLanguageMode === 'auto' ? 'mg/fr' : runtime.voiceLanguageMode;
       capture.usedBrowserFallback = false;
       capture.status = 'ready';
@@ -1231,6 +1302,9 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
       detectedLanguage?: string;
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
+      segments?: VoiceTranscriptSegment[];
+      ambiguities?: string[];
+      hasUncertainty?: boolean;
     }>(response, 'transcription');
 
     const rawText = normalizeText(data.rawTranscript);
@@ -1244,6 +1318,14 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
     capture.detectedLanguage = normalizeText(data.detectedLanguage) || 'mg/fr';
     capture.frenchTranslation = frText;
     capture.clinicalSummaryFr = summaryText;
+    capture.segments = Array.isArray(data.segments) ? data.segments : [];
+    capture.ambiguities = Array.isArray(data.ambiguities)
+      ? data.ambiguities.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    const uncertain = Boolean(data.hasUncertainty) || computeCaptureHasUncertainty(capture);
+    capture.hasUncertainty = uncertain;
+    capture.humanReviewed = !uncertain;
+    capture.showSegments = uncertain;
     capture.usedBrowserFallback = false;
     capture.status = 'ready';
     capture.errorMsg = undefined;
@@ -1575,9 +1657,22 @@ async function importCompletedInterpreterTask(taskId: string): Promise<void> {
   showToast('Traduction de l’interprète ajoutée au brouillon libre');
 }
 
+function ensureCaptureHumanReviewed(cap: EphemeralVoiceCapture): boolean {
+  if (!computeCaptureHasUncertainty(cap) || cap.humanReviewed) {
+    return true;
+  }
+  cap.showSegments = true;
+  renderBilingualInterrogatoire();
+  showToast(
+    'Passage [ambigu] ou [inaudible] détecté : vérifiez les segments et cochez « Relecture humaine confirmée » avant insertion.'
+  );
+  return false;
+}
+
 function acceptVoiceCaptureToDraft(captureId: string): void {
   const cap = voiceBuffer.captures.find((c) => c.id === captureId);
   if (!cap) return;
+  if (!ensureCaptureHumanReviewed(cap)) return;
   const textToAdd =
     cap.clinicalSummaryFr.trim() || cap.frenchTranslation.trim() || cap.rawTranscript.trim();
   if (!textToAdd) {
@@ -2844,8 +2939,12 @@ export function renderBilingualInterrogatoire(): void {
                 Aucune capture vocale en mémoire. Cliquez sur un bouton d'enregistrement explicite pour démarrer.
               </div>`
             : voiceBuffer.captures
-                .map(
-                  (cap) => `<div class="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                .map((cap) => {
+                  const capUncertain = computeCaptureHasUncertainty(cap);
+                  const segs = cap.segments || [];
+                  return `<div class="p-3 rounded-xl bg-white border ${
+                    capUncertain && !cap.humanReviewed ? 'border-amber-400 ring-1 ring-amber-300' : 'border-slate-200'
+                  } space-y-2">
                     <div class="flex items-center justify-between gap-2 flex-wrap">
                       <span class="font-bold text-slate-800">
                         Audio ${escapeHtml(cap.createdAtLabel)} · ${cap.durationSec}s
@@ -2867,6 +2966,11 @@ export function renderBilingualInterrogatoire(): void {
                                   ? '🇫🇷 Français'
                                   : escapeHtml(cap.detectedLanguage)
                               }</span>`
+                            : ''
+                        }
+                        ${
+                          capUncertain
+                            ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold"><i class="fa-solid fa-triangle-exclamation mr-0.5"></i> Ambiguïté / [inaudible]</span>`
                             : ''
                         }
                         ${
@@ -2896,6 +3000,27 @@ export function renderBilingualInterrogatoire(): void {
                           </div>`
                         : ''
                     }
+                    ${
+                      capUncertain
+                        ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-[11px] space-y-1.5">
+                            <div class="font-bold flex items-center gap-1.5">
+                              <i class="fa-solid fa-shield-halved text-amber-700"></i>
+                              Relecture humaine obligatoire détectée (marqueurs [ambigu] / [inaudible] / [terme original])
+                            </div>
+                            ${
+                              cap.ambiguities && cap.ambiguities.length > 0
+                                ? `<ul class="list-disc pl-4 space-y-0.5 text-[10px] text-amber-900">
+                                    ${cap.ambiguities.map((amb) => `<li>${escapeHtml(amb)}</li>`).join('')}
+                                  </ul>`
+                                : ''
+                            }
+                            <label class="inline-flex items-center gap-2 font-bold text-[11px] cursor-pointer pt-0.5">
+                              <input type="checkbox" data-cap-reviewed="${escapeHtml(cap.id)}" ${cap.humanReviewed ? 'checked' : ''} class="rounded border-amber-500 text-amber-600 focus:ring-amber-500" />
+                              <span>Relecture humaine confirmée (audio / segments vérifiés avant insertion)</span>
+                            </label>
+                          </div>`
+                        : ''
+                    }
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
                       <div>
                         <label class="text-[10px] font-bold uppercase text-slate-500">Transcription brute (MG/FR)</label>
@@ -2906,6 +3031,56 @@ export function renderBilingualInterrogatoire(): void {
                         <textarea data-cap-fr="${escapeHtml(cap.id)}" rows="2" class="w-full p-2 border rounded-lg bg-white text-xs">${escapeHtml(cap.clinicalSummaryFr || cap.frenchTranslation)}</textarea>
                       </div>
                     </div>
+                    ${
+                      segs.length > 0
+                        ? `<div class="space-y-1.5">
+                            <button
+                              type="button"
+                              data-cap-toggle-segments="${escapeHtml(cap.id)}"
+                              class="text-[11px] font-bold text-medical-700 hover:underline flex items-center gap-1"
+                            >
+                              <i class="fa-solid ${cap.showSegments ? 'fa-chevron-down' : 'fa-chevron-right'} text-[10px]"></i>
+                              Alignement segment par segment (${segs.length})
+                            </button>
+                            ${
+                              cap.showSegments
+                                ? `<div class="rounded-lg border border-slate-200 overflow-hidden text-[11px]">
+                                    <table class="w-full text-left border-collapse">
+                                      <thead class="bg-slate-100 text-slate-600 text-[10px] uppercase">
+                                        <tr>
+                                          <th class="p-1.5 border-b border-slate-200">Source (MG/FR)</th>
+                                          <th class="p-1.5 border-b border-slate-200">Traduction FR &amp; statut</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody class="divide-y divide-slate-100">
+                                        ${segs
+                                          .map(
+                                            (seg) => `<tr class="${seg.certainty !== 'clair' ? 'bg-amber-50/50' : ''}">
+                                              <td class="p-1.5 align-top font-medium text-slate-800">${escapeHtml(seg.sourceSegment)}</td>
+                                              <td class="p-1.5 align-top text-slate-700">
+                                                <span>${escapeHtml(seg.frenchSegment)}</span>
+                                                ${
+                                                  seg.certainty !== 'clair'
+                                                    ? `<span class="ml-1 inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[9px] font-bold uppercase">${escapeHtml(seg.certainty)}</span>`
+                                                    : ''
+                                                }
+                                                ${
+                                                  seg.note
+                                                    ? `<div class="text-[10px] text-amber-800 mt-0.5">${escapeHtml(seg.note)}</div>`
+                                                    : ''
+                                                }
+                                              </td>
+                                            </tr>`
+                                          )
+                                          .join('')}
+                                      </tbody>
+                                    </table>
+                                  </div>`
+                                : ''
+                            }
+                          </div>`
+                        : ''
+                    }
                     <div class="flex flex-wrap gap-1.5">
                       <button type="button" data-cap-accept="${escapeHtml(cap.id)}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">
                         Noter dans le brouillon
@@ -2939,8 +3114,8 @@ export function renderBilingualInterrogatoire(): void {
                         Écarter cet audio
                       </button>
                     </div>
-                  </div>`
-                )
+                  </div>`;
+                })
                 .join('')
         }
       </div>
@@ -3289,6 +3464,7 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       const cap = voiceBuffer.captures.find((c) => c.id === ta.dataset.capRaw);
       if (cap) {
         cap.rawTranscript = ta.value;
+        cap.humanReviewed = true;
         void saveCaptureToIndexedDB(cap);
       }
     };
@@ -3300,7 +3476,29 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       if (cap) {
         cap.frenchTranslation = ta.value;
         cap.clinicalSummaryFr = ta.value;
+        cap.humanReviewed = true;
         void saveCaptureToIndexedDB(cap);
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLInputElement>('[data-cap-reviewed]').forEach((cb) => {
+    cb.onchange = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === cb.dataset.capReviewed);
+      if (cap) {
+        cap.humanReviewed = cb.checked;
+        void saveCaptureToIndexedDB(cap);
+        renderBilingualInterrogatoire();
+      }
+    };
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-cap-toggle-segments]').forEach((btn) => {
+    btn.onclick = () => {
+      const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capToggleSegments);
+      if (cap) {
+        cap.showSegments = !cap.showSegments;
+        renderBilingualInterrogatoire();
       }
     };
   });
@@ -3315,6 +3513,7 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
     btn.onclick = () => {
       const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capTriage);
       if (!cap) return;
+      if (!ensureCaptureHumanReviewed(cap)) return;
       const text = cap.clinicalSummaryFr || cap.frenchTranslation || cap.rawTranscript;
       void triageTextWithAI(text);
     };
@@ -3324,6 +3523,7 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
     btn.onclick = () => {
       const cap = voiceBuffer.captures.find((c) => c.id === btn.dataset.capLocalTriage);
       if (!cap) return;
+      if (!ensureCaptureHumanReviewed(cap)) return;
       const text = cap.clinicalSummaryFr || cap.frenchTranslation || cap.rawTranscript;
       runLocalTriageWithoutAI(text);
     };

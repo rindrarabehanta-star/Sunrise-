@@ -144,17 +144,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function supportsTemperatureParam(model: string): boolean {
+  const lower = String(model || '').trim().toLowerCase();
+  return !lower.startsWith('gemini-4-');
+}
+
 async function callModelWithRetry(
   ai: GoogleGenAI,
   model: string,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
-  maxAttempts = 3
+  maxAttempts = 3,
+  options?: { deterministic?: boolean }
 ) {
   let lastError: unknown;
+  const effectiveParams =
+    options?.deterministic && supportsTemperatureParam(model)
+      ? {
+          ...params,
+          config: {
+            ...(params.config ?? {}),
+            temperature: 0.1,
+          },
+        }
+      : params;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return await ai.models.generateContent({
-        ...params,
+        ...effectiveParams,
         model,
       });
     } catch (err: unknown) {
@@ -174,18 +190,19 @@ async function generateWithFallbackModel(
   ai: GoogleGenAI,
   primaryModel: string,
   fallbackModel: string,
-  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  options?: { deterministic?: boolean }
 ) {
   try {
     return {
       modelUsed: primaryModel,
-      response: await callModelWithRetry(ai, primaryModel, params, 3),
+      response: await callModelWithRetry(ai, primaryModel, params, 3, options),
     };
   } catch (err: unknown) {
     if (primaryModel !== fallbackModel && isModelNotFoundError(err)) {
       return {
         modelUsed: fallbackModel,
-        response: await callModelWithRetry(ai, fallbackModel, params, 2),
+        response: await callModelWithRetry(ai, fallbackModel, params, 2, options),
       };
     }
     throw err;
@@ -306,6 +323,24 @@ function containsNonLatinScript(text: string | undefined): boolean {
   return Boolean(text && NON_LATIN_SCRIPT_REGEX.test(text));
 }
 
+const MG_FR_CLINICAL_GLOSSARY = `LEXIQUE MÉDICAL DE RÉFÉRENCE MALGACHE (TENY GASY) ↔ FRANÇAIS :
+- Salutations / temps / négations / incertitude : Salama / Salama tompoko / Salama daholo (bonjour) ; Tsy / tsy misy / tsy nisy / tsy mahazo (négation strictement conservée : ne...pas / aucun) ; Efa / hatramin'ny / vao / omaly / afak'omaly / herinandro / volana / taona (déjà / depuis / récemment / hier / avant-hier / semaine / mois / an) ; Maraina / atoandro / hariva / alina (matin / midi / soir / nuit) ; Angamba / tsy tadidy (incertitude : peut-être / ne se souvient pas).
+- Localisations anatomiques : Loha (tête) ; Maso (yeux) ; Sofina (oreille) ; Orona (nez) ; Vava / tenda (bouche / gorge) ; Tratra / fo (thorax-poitrine / cœur) ; Kibo / vavony (ventre-abdomen / estomac) ; Lamosina / valahana (dos / région lombaire-hanches) ; Tanana / sandry (main / bras) ; Tongotra / ranjo (pied-jambe / mollet) ; Hoditra (peau).
+- Symptômes & signes : Marary (douloureux / avoir mal) ; Fanaviana / mafana (fièvre / sensation de chaleur) ; Mangatsiaka / mangovitra (frissons / tremblements) ; Kohaka (toux) ; Sempotra (dyspnée / essoufflement) ; Mandoa / maloiloy (vomissements / nausées) ; Mivalana / mitohana (diarrhée / constipation) ; Tsy mahita tory / tsy matory (insomnie) ; Fanina / mihodina ny loha (vertiges / étourdissements) ; Torana / fanintona (perte de connaissance-syncope / convulsion) ; Vizaka / reraka (asthénie / fatigue) ; Tsy mazoto homana / tsy misakafo (anorexie / perte d'appétit) ; Tezitra / miteny irery / matahotra / malahelo (irritabilité / soliloquie / peur-anxiété / tristesse).
+- Traitements & posologies : Fanafody (médicament) ; Pilina / tsindrona / sirop (comprimé / injection / sirop) ; Intelo / indray mandeha / isa-maraina / isan'alina (3x/j / 1x / chaque matin / chaque soir) ; Najanona / tsy mihinana (arrêté / ne prend pas) ; Tambavy / ody gasy / tromba / mosavy (conserver le sens littéral + [terme original : "..."]).`;
+
+interface TranscribeSegmentItem {
+  sourceSegment: string;
+  frenchSegment: string;
+  certainty: 'clair' | 'ambigu' | 'inaudible' | 'terme_local';
+  note?: string;
+}
+
+function textHasUncertaintyMarker(text: string | undefined): boolean {
+  if (!text) return false;
+  return /\[(inaudible|ambigu|terme original)/i.test(text);
+}
+
 export async function executeGeminiTranscribe(
   payload: Record<string, unknown>,
   authHeader?: string
@@ -363,11 +398,12 @@ export async function executeGeminiTranscribe(
         : 'Langues possibles uniquement : MALGACHE (Teny Gasy, Madagascar) ou FRANÇAIS (ou mélange malgache-français).';
 
     const transcribePrompt = [
-      'Transcris fidèlement cet audio de consultation médicale à Madagascar.',
+      'Étape 1 — Transcription brute fidèle d’une consultation médicale à Madagascar.',
       langRuleText,
-      'RÈGLE STRICTE : écris EXCLUSIVEMENT en alphabet latin (orthographe malgache officielle ou française).',
-      'N’utilise JAMAIS d’alphabet devanagari/hindi, arabe, cyrillique ou asiatique, et ne confonds jamais le malgache avec le hindi/arabe/indonésien (ex. « Salama », « Salama tompoko », « Salama daholo » sont du malgache en alphabet latin).',
-      'Retourne uniquement les mots prononcés sans rien inventer.',
+      'RÈGLES STRICTES :',
+      '1) Écris EXCLUSIVEMENT en alphabet latin (orthographe malgache officielle ou française), y compris les tournures familiales, dialectales ou abréviations courantes.',
+      '2) N’utilise JAMAIS d’alphabet devanagari/hindi, arabe, cyrillique ou asiatique (ex. « Salama », « Salama tompoko », « Salama daholo » sont du malgache en alphabet latin).',
+      '3) ZÉRO correction ni interprétation médicale, ZÉRO mot inventé. Si un passage est coupé, bruité ou incompréhensible, écris exactement [inaudible] à cet endroit.',
     ].join(' ');
 
     let candidateTranscript = '';
@@ -380,7 +416,8 @@ export async function executeGeminiTranscribe(
           contents: {
             parts: [audioPart, { text: transcribePrompt }],
           },
-        }
+        },
+        { deterministic: true }
       );
       const rawStep1 = (transcribeResponse.text || '').trim();
       if (rawStep1 && !containsNonLatinScript(rawStep1)) {
@@ -396,19 +433,33 @@ export async function executeGeminiTranscribe(
       `Motif clinique actif : ${motif || 'Non précisé'}`,
       questionMg ? `Question posée (MG) : ${questionMg}` : '',
       questionFr ? `Question posée (FR) : ${questionFr}` : '',
+      MG_FR_CLINICAL_GLOSSARY,
       candidateTranscript
-        ? `Pré-transcription ASR indicative (à vérifier et corriger si besoin d'après l'audio) : ${candidateTranscript}`
-        : `Aucune pré-transcription valide retenue : transcris directement depuis l'audio ci-joint en malgache (teny gasy) ou français (alphabet latin uniquement).`,
+        ? `Pré-transcription brute de l'étape 1 (vérifier contre l'audio et segmenter fidèlement) : ${candidateTranscript}`
+        : `Aucune pré-transcription valide retenue à l'étape 1 : transcris directement depuis l'audio ci-joint en malgache (teny gasy) ou français (alphabet latin uniquement), puis traduis segment par segment.`,
     ]
       .filter(Boolean)
-      .join('\n');
+      .join('\n\n');
 
     const step2SystemInstruction = [
-      'Tu es un transcripteur et traducteur médical expert de Madagascar (Malgache / Teny Gasy officiel & dialectes malgaches ↔ Français clinique).',
-      'Écoute directement l’audio ci-joint. Le locuteur parle EXCLUSIVEMENT en malgache (teny gasy) ou en français — jamais en hindi, arabe, ourdou, indonésien ou swahili.',
-      '1) Dans correctedRawTranscript : écris exactement ce qui est prononcé dans l’audio, STRICTEMENT en alphabet latin (ex. « Salama daholo », « Salama tompoko », « Marary ny lohako », « Tsy mahita tory »). Si la pré-transcription indicative a confondu la langue ou utilisé un autre script, corrige-la entièrement d’après l’audio.',
-      '2) Dans detectedLanguage : indique "mg" (malgache), "fr" (français) ou "mg/fr" (bilingue).',
-      '3) Dans frenchTranslation et clinicalSummaryFr : traduis fidèlement en français clinique clair sans JAMAIS inventer de symptôme, d’antécédent ou de négation absent de l’audio.',
+      'Tu es un transcripteur et traducteur médical clinique rigoureux à Madagascar (Malgache / Teny Gasy & dialectes ↔ Français médical).',
+      'Écoute directement l’audio ci-joint. Le locuteur parle EXCLUSIVEMENT en malgache ou en français (jamais en hindi, arabe, ourdou, indonésien ou swahili).',
+      'RÈGLES ANTI-HALLUCINATION OBLIGATOIRES :',
+      '- ZÉRO INVENTION : ne déduis JAMAIS un symptôme, une durée, une localisation anatomique, une posologie ou un antécédent absent de la source.',
+      '- INTERDICTION d’interprétation diagnostique, de complétion logique ou de reformulation modifiant le sens clinique.',
+      '- RESPECT STRICT de la chronologie, des négations (« tsy », « tsy misy », « ne prend pas », « n’a pas eu ») et du degré d’incertitude (« angamba / peut-être », « tsy tadidy »).',
+      '- NE DEVINE JAMAIS un mot dialectal, une abréviation ou un passage coupé.',
+      'MARQUEURS OBLIGATOIRES D’INCERTITUDE (dans frenchTranslation, clinicalSummaryFr et les segments) :',
+      '- [inaudible] : segment audio coupé, bruité ou illisible.',
+      '- [ambigu : sens A / sens B] : mot ou tournure pouvant avoir plusieurs significations cliniques distinctes.',
+      '- [terme original : "..."] : expression locale sans équivalent exact (ex. tambavy, tromba, mosavy), conservée telle quelle entre crochets après une traduction littérale prudente.',
+      'SORTIE JSON STRICTE :',
+      '1) correctedRawTranscript : transcription brute exacte en alphabet latin uniquement (corrigée d’après l’audio si l’étape 1 contenait une erreur de langue).',
+      '2) detectedLanguage : "mg", "fr" ou "mg/fr".',
+      '3) segments : découpage segment par segment (sourceSegment exactement tel que prononcé ↔ frenchSegment traduit littéralement avec marqueurs si besoin, certainty parmi "clair" | "ambigu" | "inaudible" | "terme_local", note brève si ambigu/inaudible/terme_local).',
+      '4) frenchTranslation : assemblage fidèle des segments traduits en français clinique (avec les marqueurs [inaudible] / [ambigu : ...] / [terme original : "..."]).',
+      '5) clinicalSummaryFr : synthèse courte strictement factuelle reprenant uniquement les faits présents et conservant les marqueurs d’incertitude.',
+      '6) ambiguities : liste des passages ambigus, inaudibles ou termes locaux relevés (tableau vide [] si tout est clair).',
     ].join('\n');
 
     const step2Schema = {
@@ -416,14 +467,33 @@ export async function executeGeminiTranscribe(
       properties: {
         correctedRawTranscript: { type: Type.STRING },
         detectedLanguage: { type: Type.STRING },
+        segments: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              sourceSegment: { type: Type.STRING },
+              frenchSegment: { type: Type.STRING },
+              certainty: { type: Type.STRING },
+              note: { type: Type.STRING },
+            },
+            required: ['sourceSegment', 'frenchSegment', 'certainty'],
+          },
+        },
         frenchTranslation: { type: Type.STRING },
         clinicalSummaryFr: { type: Type.STRING },
+        ambiguities: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
       },
       required: [
         'correctedRawTranscript',
         'detectedLanguage',
+        'segments',
         'frenchTranslation',
         'clinicalSummaryFr',
+        'ambiguities',
       ],
     };
 
@@ -443,7 +513,8 @@ export async function executeGeminiTranscribe(
             responseMimeType: 'application/json',
             responseSchema: step2Schema,
           },
-        }
+        },
+        { deterministic: true }
       );
       translateResponse = res.response;
       modelUsed = res.modelUsed;
@@ -462,7 +533,8 @@ export async function executeGeminiTranscribe(
             responseMimeType: 'application/json',
             responseSchema: step2Schema,
           },
-        }
+        },
+        { deterministic: true }
       );
       translateResponse = resTextOnly.response;
       modelUsed = resTextOnly.modelUsed;
@@ -471,8 +543,15 @@ export async function executeGeminiTranscribe(
     const parsed = safeParseModelJson<{
       correctedRawTranscript?: string;
       detectedLanguage?: string;
+      segments?: Array<{
+        sourceSegment?: string;
+        frenchSegment?: string;
+        certainty?: string;
+        note?: string;
+      }>;
       frenchTranslation?: string;
       clinicalSummaryFr?: string;
+      ambiguities?: string[];
     }>(translateResponse.text);
     if (!parsed) {
       return {
@@ -499,14 +578,50 @@ export async function executeGeminiTranscribe(
       };
     }
 
+    const normalizedSegments: TranscribeSegmentItem[] = Array.isArray(parsed.segments)
+      ? parsed.segments
+          .filter((s) => s && (s.sourceSegment || s.frenchSegment))
+          .map((s) => {
+            const rawCertainty = String(s.certainty || '').toLowerCase();
+            const certainty: TranscribeSegmentItem['certainty'] =
+              rawCertainty === 'ambigu' ||
+              rawCertainty === 'inaudible' ||
+              rawCertainty === 'terme_local'
+                ? rawCertainty
+                : 'clair';
+            return {
+              sourceSegment: String(s.sourceSegment || '').trim(),
+              frenchSegment: String(s.frenchSegment || '').trim(),
+              certainty,
+              ...(s.note ? { note: String(s.note).trim() } : {}),
+            };
+          })
+      : [];
+
+    const ambiguities = Array.isArray(parsed.ambiguities)
+      ? parsed.ambiguities.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+
+    const frenchTranslation = (parsed.frenchTranslation || rawTranscript).trim();
+    const clinicalSummaryFr = (parsed.clinicalSummaryFr || frenchTranslation).trim();
+    const hasUncertainty =
+      ambiguities.length > 0 ||
+      textHasUncertaintyMarker(rawTranscript) ||
+      textHasUncertaintyMarker(frenchTranslation) ||
+      textHasUncertaintyMarker(clinicalSummaryFr) ||
+      normalizedSegments.some((s) => s.certainty !== 'clair');
+
     return {
       status: 200,
       body: {
         rawTranscript,
-        detectedLanguage: parsed.detectedLanguage || (preferredLanguage === 'auto' ? 'mg/fr' : preferredLanguage),
-        frenchTranslation: parsed.frenchTranslation || rawTranscript,
-        clinicalSummaryFr:
-          parsed.clinicalSummaryFr || parsed.frenchTranslation || rawTranscript,
+        detectedLanguage:
+          parsed.detectedLanguage || (preferredLanguage === 'auto' ? 'mg/fr' : preferredLanguage),
+        frenchTranslation,
+        clinicalSummaryFr,
+        segments: normalizedSegments,
+        ambiguities,
+        hasUncertainty,
         model: modelUsed,
       },
     };
@@ -550,14 +665,15 @@ export async function executeGeminiOdTriage(
         contents: [
           `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
           activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
+          MG_FR_CLINICAL_GLOSSARY,
           `Propos / notes à trier :\n${rawText}`,
         ]
           .filter(Boolean)
-          .join('\n'),
+          .join('\n\n'),
         config: {
           systemInstruction: `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
 Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
-1. hdmPertinent : éléments cliniques directement utiles à l'Histoire de la Maladie (HDM) ou au motif actif, traduits/formulés en français factuel. Laisse vide "" si aucun élément pertinent HDM.
+1. hdmPertinent : éléments cliniques directement utiles à l'Histoire de la Maladie (HDM) ou au motif actif, traduits/formulés en français factuel en conservant chronologie, négations et marqueurs [inaudible]/[ambigu]/[terme original] s'ils sont présents. Laisse vide "" si aucun élément pertinent HDM.
 2. antecedentsSuggeres : liste d'antécédents médicaux, chirurgicaux/hospitalisations, traitements récents (y compris fanafody/plantes), allergies ou terrain/mode de vie détectés dans les propos (statut à confirmer ultérieurement par le clinicien). Utilise uniquement les catégories exactes : 'medicaux', 'chirurgicaux_hospitalisations', 'traitements_recents', 'allergies_intolerances', 'terrain_mode_de_vie'. N'invente aucun antécédent ni aucune négation ("Pas de...").
 3. notesSecondaires : autres données cliniques utiles mais hors du sujet de la question courante.
 4. bruitEcarteCount : nombre approximatif d'anecdotes ou phrases sans intérêt clinique écartées.`,
@@ -591,7 +707,8 @@ Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
             ],
           },
         },
-      }
+      },
+      { deterministic: true }
     );
 
     const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
