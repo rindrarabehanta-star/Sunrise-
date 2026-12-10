@@ -3499,7 +3499,6 @@ export default function App() {
                       <optgroup label="Gamme Flash-Lite (Google Gemini)">
                         <option value="google|gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)</option>
                         <option value="google|gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (gemini-3.1-flash-lite)</option>
-                        <option value="google|gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)</option>
                       </optgroup>
                       <optgroup label="Autres modèles Gemini 4 &amp; Série Pro">
                         <option value="google|gemini-4-hydrogen">Gemini 4 Hydrogen — Gratuit recommandé (gemini-4-hydrogen)</option>
@@ -3596,7 +3595,7 @@ export default function App() {
                     <span className="text-slate-600">Variantes spécialisées : Gemini 3.8 Flash TTS, Flash-Lite TTS, 3.8 Live / Extended Thinking, Omni Flash, Nano Banana 2.1 / 2 / 2 Lite / Pro</span>
                   </div>
                   <div>
-                    <strong className="text-slate-900">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite
+                    <strong className="text-slate-900">Gamme Flash-Lite :</strong> gemini-3.5-flash-lite, gemini-3.1-flash-lite
                   </div>
                   <div>
                     <strong className="text-slate-900">Autres modèles :</strong> gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon (Gemini 4 Argon déprécié), gemini-3.1-pro-preview ·{' '}

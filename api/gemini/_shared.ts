@@ -17,15 +17,11 @@ export const ALLOWED_GEMINI_MODELS = new Set([
   // Gamme Flash-Lite
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash-lite',
   // Gamme Gemini 4 & Série Pro
   'gemini-4-hydrogen',
   'gemini-4-carbon',
   'gemini-4-neon',
   'gemini-3.1-pro-preview',
-  // Compatibilité modèles existants
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
 ]);
 
 export interface HandlerResult {
@@ -95,11 +91,19 @@ async function authorizeAndGetGeminiClient(authHeader?: string): Promise<
 }
 
 function resolveChosenModel(rawModel: string, defaultModel: string): string {
-  if (rawModel && ALLOWED_GEMINI_MODELS.has(rawModel)) {
-    return rawModel;
+  const migrateDeprecated = (m: string): string => {
+    if (m === 'gemini-2.5-flash-lite') return 'gemini-3.5-flash-lite';
+    if (m === 'gemini-2.5-flash') return 'gemini-3.8-flash';
+    if (m === 'gemini-2.5-pro') return 'gemini-3.1-pro-preview';
+    return m;
+  };
+  const normRaw = migrateDeprecated(rawModel);
+  const normDefault = migrateDeprecated(defaultModel);
+  if (normRaw && ALLOWED_GEMINI_MODELS.has(normRaw)) {
+    return normRaw;
   }
-  if (defaultModel && ALLOWED_GEMINI_MODELS.has(defaultModel)) {
-    return defaultModel;
+  if (normDefault && ALLOWED_GEMINI_MODELS.has(normDefault)) {
+    return normDefault;
   }
   return 'gemini-4-hydrogen';
 }
@@ -193,7 +197,11 @@ async function generateWithFallbackModel(
   options?: { deterministic?: boolean }
 ) {
   const candidates = Array.from(
-    new Set([primaryModel, fallbackModel, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'].filter(Boolean))
+    new Set(
+      [primaryModel, fallbackModel, 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'].filter(
+        Boolean
+      )
+    )
   );
   let lastError: unknown;
   for (let idx = 0; idx < candidates.length; idx += 1) {
@@ -237,7 +245,7 @@ async function generateJsonWithPlainFallback<T extends Record<string, unknown>>(
     const { response, modelUsed } = await generateWithFallbackModel(
       ai,
       primaryModel,
-      'gemini-2.5-flash',
+      'gemini-3.8-flash',
       {
         contents: params.contents,
         config: {
@@ -259,8 +267,8 @@ async function generateJsonWithPlainFallback<T extends Record<string, unknown>>(
   // Tentative 2 : Repli texte brut (identique à /api/gemini/generate, sans responseSchema)
   const { response, modelUsed } = await generateWithFallbackModel(
     ai,
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
+    primaryModel || 'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
     {
       contents: params.contents,
       config: {
@@ -358,7 +366,7 @@ export async function executeGeminiGenerate(
     const { response, modelUsed } = await generateWithFallbackModel(
       ai,
       model,
-      'gemini-2.5-flash',
+      'gemini-3.8-flash',
       {
         contents: promptUser,
         config: promptSystem ? { systemInstruction: promptSystem } : undefined,
@@ -475,7 +483,7 @@ export async function executeGeminiTranscribe(
       const { response: transcribeResponse } = await generateWithFallbackModel(
         ai,
         'gemini-3.5-transcribe',
-        'gemini-2.5-flash',
+        'gemini-3.8-flash',
         {
           contents: {
             parts: [audioPart, { text: transcribePrompt }],
@@ -567,7 +575,7 @@ export async function executeGeminiTranscribe(
       const res = await generateWithFallbackModel(
         ai,
         translationModel,
-        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
         {
           contents: {
             parts: [audioPart, { text: step2ContextPrompt }],
@@ -589,7 +597,7 @@ export async function executeGeminiTranscribe(
       const resTextOnly = await generateWithFallbackModel(
         ai,
         translationModel,
-        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
         {
           contents: step2ContextPrompt,
           config: {
