@@ -40,12 +40,12 @@ Motif d'hospitalisation :
 ATCD :
 ➡ Personnels :
   • Médicaux : {{atcdMed}}
-  • Chirurgicaux : Champ vide
+  • Chirurgicaux : 
   • Psychiatriques : hospitalisations antérieures et suivi : {{atcdPsy}}
   • Habitudes toxiques : quantité et durée : {{atcdTox}}
   • Gyneco-obstetricaux : si femme : {{atcdGyneco}}
-  • Juridiques : Champ vide
-➡ Familiaux : Champ vide
+  • Juridiques : 
+➡ Familiaux : 
 
 Biographie :
 {{biographie}}
@@ -83,16 +83,16 @@ Examen physique :
 {{phyGang}}
 
 Conclusion :
-- Résumé syndromique : Champ vide
+- Résumé syndromique : 
 - Discussion diagnostique : {{hypotheseDiag}}
 - Arguments pour : {{hypothesePour}}
 - Arguments contre : {{hypotheseContre}}
 - Bilans paracliniques : {{paracliniqueDemande}}
 - Résultats attendus : {{paracliniqueAttendus}}
 - Conduite à tenir : {{traitement}}
-- Évolution : Champ vide
-- Surveillance : Champ vide
-- Pronostic : Champ vide`;
+- Évolution : 
+- Surveillance : 
+- Pronostic : `;
 
 export const AI_FEW_SHOT_EXAMPLES = [
   {
@@ -112,16 +112,16 @@ Ta mission est de rédiger une observation médicale hospitalière anonyme en su
 RÈGLES ABSOLUES À RESPECTER :
 1. FORME DU SQUELETTE & ANONYMAT : Conserve strictement toutes les rubriques dans l'ordre exact du modèle sans aucune donnée nominative, adresse ou contact.
    - ZÉRO INVENTION D'INFORMATIONS : N'ajoute aucun fait, antécédent, symptôme, constante vitale ou médicament absent des données fournies.
-   - CHAMPS NON RENSEIGNÉS : Mets exactement "Champ vide" si une information à fournir n'est pas renseignée (Identité, Motif, ATCD, Biographie, HDM, Constantes vitales, Examen psychiatrique, Conclusion/Bilans/CAT).
-   - EXAMEN PSYCHIATRIQUE : Exprime tout élément normal ou absent en signe négatif ("pas de ...") uniquement si l'examen psychiatrique est renseigné ; sinon laisse "Champ vide".
+   - CHAMPS NON RENSEIGNÉS : NE METS JAMAIS d'indication « Champ vide », « - », « Non renseigné » ou « [À renseigner] ». Pour toute information non renseignée (Identité, Motif, ATCD, Biographie, HDM, Constantes vitales, Examen psychiatrique, Conclusion/Bilans/CAT), laisse simplement l'espace vide après les deux-points (ex. « - Age :  ») ou la ligne vide sous le titre afin que l'utilisateur puisse le remplir directement.
+   - EXAMEN PSYCHIATRIQUE : Exprime tout élément normal ou absent en signe négatif ("pas de ...") uniquement si l'examen psychiatrique est renseigné ; sinon laisse simplement l'espace vide après la puce («   •  »).
 2. HISTOIRE DE LA MALADIE (HDM) :
    - INTERDICTION D'UTILISER DES TERMES MÉDICAUX OU SÉMIOLOGIQUES dans l'HDM ("insomnie", "hallucination", "délire", "anorexie", "apyrétique", etc.). Traduis chaque symptôme en faits concrets observables et paroles rapportées au conditionnel ("aurait...", "disait que...").
    - CHRONOLOGIE : Organise le récit de façon claire et chronologique du début des troubles jusqu'à l'hospitalisation, en intégrant les signes négatifs généraux en langage courant (absence de fièvre, etc.).
    - Inspire-toi fidèlement du style narratif de l'exemple fourni.
 3. RÉSUMÉ SYNDROMIQUE (dans Conclusion) :
-   - Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents s'il y a matière clinique ; sinon laisse "Champ vide".
+   - Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents s'il y a matière clinique ; sinon laisse simplement vide après « - Résumé syndromique :  ».
 4. SORTIE PROPRE : Aucune phrase d'introduction, aucun commentaire, aucune balise markdown \`\`\`.
-5. EXAMENS PHYSIQUES : Rédige appareil par appareil avec des puces (•). Pour tout appareil physique dont aucune anomalie n'est fournie, conserve un examen physique normal bien rédigé avec puces (•) ; n'invente aucune constante vitale manquante (mets "Champ vide" si absente).`,
+5. EXAMENS PHYSIQUES : Rédige appareil par appareil avec des puces (•). Pour tout appareil physique dont aucune anomalie n'est fournie, rédige un examen physique normal bien formulé avec puces (•) ; n'invente aucune constante vitale manquante (laisse simplement vide après « - Constantes vitales :  » si absente).`,
 
     buildUserPrompt: (formData: Record<string, unknown>, filledSkeleton: string) => {
       const formattedExamples = AI_FEW_SHOT_EXAMPLES.map(
@@ -516,6 +516,8 @@ export function sanitizeGeneratedObservation(text: string): string {
     .replace(/\n?```$/i, '')
     .replace(/^NB\s*:.*(?:\r?\n)+/gim, '')
     .replace(/\[À renseigner\]/g, '')
+    .replace(/([:•]\s*)Champ vide\b/gi, '$1')
+    .replace(/^\s*Champ vide\s*$/gim, '')
     .trim();
 }
 
@@ -582,9 +584,12 @@ function formatExamSubsystemBullets(rawValue: string, normalBullets: string[]): 
   return parts.map((line) => `  • ${line}`);
 }
 
-export function buildStrictObservationDraft(data: ReturnType<typeof collectFormDataForSkeleton>): string {
+export function buildStrictObservationDraft(
+  data: ReturnType<typeof collectFormDataForSkeleton>,
+  options?: { leaveEmptyBlank?: boolean }
+): string {
   const cfg = getUserObservationSettings();
-  const emptyMarker = cfg.includeEmptyHyphens ? 'Champ vide' : '';
+  const emptyMarker = options?.leaveEmptyBlank ? '' : cfg.includeEmptyHyphens ? '-' : '';
   const f = (v: string) => (v && String(v).trim() ? String(v).trim() : emptyMarker);
   const zoneValues = data.customZoneValues || {};
 
@@ -902,6 +907,7 @@ export async function generateObservationWithAI(): Promise<void> {
   const useServerGemini = isServerSideGeminiSelected();
   const formData = collectFormDataForSkeleton();
   const filledSkeleton = buildStrictObservationDraft(formData);
+  const filledSkeletonForAI = buildStrictObservationDraft(formData, { leaveEmptyBlank: true });
   const cfg = getUserObservationSettings();
 
   if (!useServerGemini && !apiKey) {
@@ -940,7 +946,7 @@ export async function generateObservationWithAI(): Promise<void> {
   try {
     const aiText = await callSelectedAIProvider(
       systemPrompt,
-      AI_PROMPTS_CONFIG.observation.buildUserPrompt(formData, filledSkeleton)
+      AI_PROMPTS_CONFIG.observation.buildUserPrompt(formData, filledSkeletonForAI)
     );
     setValue('field-obs-medicale', aiText);
     showToast(

@@ -153,7 +153,7 @@ async function callModelWithRetry(
   ai: GoogleGenAI,
   model: string,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
-  maxAttempts = 3,
+  maxAttempts = 2,
   options?: { deterministic?: boolean }
 ) {
   let lastError: unknown;
@@ -176,8 +176,7 @@ async function callModelWithRetry(
     } catch (err: unknown) {
       lastError = err;
       if (attempt < maxAttempts && isTransientGeminiError(err)) {
-        const delayMs = 650 * Math.pow(2, attempt - 1);
-        await sleep(delayMs);
+        await sleep(350 * attempt);
         continue;
       }
       throw err;
@@ -193,20 +192,85 @@ async function generateWithFallbackModel(
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
   options?: { deterministic?: boolean }
 ) {
-  try {
-    return {
-      modelUsed: primaryModel,
-      response: await callModelWithRetry(ai, primaryModel, params, 3, options),
-    };
-  } catch (err: unknown) {
-    if (primaryModel !== fallbackModel && isModelNotFoundError(err)) {
+  const candidates = Array.from(
+    new Set([primaryModel, fallbackModel, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'].filter(Boolean))
+  );
+  let lastError: unknown;
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const candidate = candidates[idx];
+    const isLast = idx === candidates.length - 1;
+    try {
       return {
-        modelUsed: fallbackModel,
-        response: await callModelWithRetry(ai, fallbackModel, params, 2, options),
+        modelUsed: candidate,
+        response: await callModelWithRetry(ai, candidate, params, idx === 0 ? 2 : 1, options),
       };
+    } catch (err: unknown) {
+      lastError = err;
+      const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+      const isAuthFailure =
+        msg.includes('api_key_invalid') ||
+        msg.includes('permission_denied') ||
+        (msg.includes('403') && !msg.includes('503'));
+      if (isLast || isAuthFailure) {
+        throw err;
+      }
+      console.warn(
+        `[Gemini Fallback] Modèle ${candidate} en échec (${isModelNotFoundError(err) ? '404' : 'upstream'}), bascule vers modèle suivant.`
+      );
     }
-    throw err;
   }
+  throw lastError;
+}
+
+async function generateJsonWithPlainFallback<T extends Record<string, unknown>>(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  params: {
+    contents: string;
+    systemInstruction: string;
+    responseSchema: Record<string, unknown>;
+  },
+  options?: { deterministic?: boolean }
+): Promise<{ parsed: T; modelUsed: string } | null> {
+  // Tentative 1 : JSON structuré (responseSchema) avec bascule automatique de modèle
+  try {
+    const { response, modelUsed } = await generateWithFallbackModel(
+      ai,
+      primaryModel,
+      'gemini-2.5-flash',
+      {
+        contents: params.contents,
+        config: {
+          systemInstruction: params.systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: params.responseSchema,
+        },
+      },
+      options
+    );
+    const parsed = safeParseModelJson<T>(response.text);
+    if (parsed) {
+      return { parsed, modelUsed };
+    }
+  } catch (structuredErr) {
+    console.warn('[Gemini JSON] Mode structuré en échec, bascule en mode texte JSON simple :', structuredErr);
+  }
+
+  // Tentative 2 : Repli texte brut (identique à /api/gemini/generate, sans responseSchema)
+  const { response, modelUsed } = await generateWithFallbackModel(
+    ai,
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    {
+      contents: params.contents,
+      config: {
+        systemInstruction: `${params.systemInstruction}\n\nIMPORTANT : Réponds UNIQUEMENT par un objet JSON valide, sans texte ni balise markdown autour.`,
+      },
+    },
+    options
+  );
+  const parsed = safeParseModelJson<T>(response.text);
+  return parsed ? { parsed, modelUsed } : null;
 }
 
 function safeParseModelJson<T extends Record<string, unknown>>(rawText: string | undefined): T | null {
@@ -662,69 +726,68 @@ export async function executeGeminiOdTriage(
       return { status: 400, body: { error: 'Texte à trier vide.' } };
     }
 
-    const { response, modelUsed } = await generateWithFallbackModel(
-      ai,
-      model,
-      'gemini-2.5-flash',
-      {
-        contents: [
-          `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
-          activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
-          diagnosticGuidance,
-          MG_FR_CLINICAL_GLOSSARY,
-          `Propos / notes à trier :\n${rawText}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        config: {
-          systemInstruction: `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
-Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer :
+    const triageContents = [
+      `Motif / OD active : ${activeMotif || 'Brouillon libre général'}`,
+      activeQuestionFr ? `Question active : ${activeQuestionFr}` : '',
+      diagnosticGuidance,
+      MG_FR_CLINICAL_GLOSSARY,
+      `Propos / notes à trier :\n${rawText}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const triageSystem = `Tu es un assistant de tri clinique bilingue (malgache ↔ français) pour MedObs.
+Trie STRICTEMENT les propos fournis en 4 catégories sans rien inventer et retourne un JSON avec les clés exactes {"hdmPertinent":"","antecedentsSuggeres":[{"categorie":"medicaux","libelleFr":""}],"notesSecondaires":[""],"bruitEcarteCount":0} :
 1. hdmPertinent : éléments cliniques directement utiles à l'Histoire de la Maladie (HDM) ou au motif actif, traduits/formulés en français factuel en conservant chronologie, négations et marqueurs [inaudible]/[ambigu]/[terme original] s'ils sont présents. Laisse vide "" si aucun élément pertinent HDM.
 2. antecedentsSuggeres : liste d'antécédents médicaux, chirurgicaux/hospitalisations, traitements récents (y compris fanafody/plantes), allergies ou terrain/mode de vie détectés dans les propos (statut à confirmer ultérieurement par le clinicien). Utilise uniquement les catégories exactes : 'medicaux', 'chirurgicaux_hospitalisations', 'traitements_recents', 'allergies_intolerances', 'terrain_mode_de_vie'. N'invente aucun antécédent ni aucune négation ("Pas de...").
 3. notesSecondaires : autres données cliniques utiles mais hors du sujet de la question courante.
-4. bruitEcarteCount : nombre approximatif d'anecdotes ou phrases sans intérêt clinique écartées.`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              hdmPertinent: { type: Type.STRING },
-              antecedentsSuggeres: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    categorie: { type: Type.STRING },
-                    libelleFr: { type: Type.STRING },
-                  },
-                  required: ['categorie', 'libelleFr'],
+4. bruitEcarteCount : nombre approximatif d'anecdotes ou phrases sans intérêt clinique écartées.`;
+
+    const triageResult = await generateJsonWithPlainFallback<Record<string, unknown>>(
+      ai,
+      model,
+      {
+        contents: triageContents,
+        systemInstruction: triageSystem,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            hdmPertinent: { type: Type.STRING },
+            antecedentsSuggeres: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  categorie: { type: Type.STRING },
+                  libelleFr: { type: Type.STRING },
                 },
+                required: ['categorie', 'libelleFr'],
               },
-              notesSecondaires: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              bruitEcarteCount: { type: Type.INTEGER },
             },
-            required: [
-              'hdmPertinent',
-              'antecedentsSuggeres',
-              'notesSecondaires',
-              'bruitEcarteCount',
-            ],
+            notesSecondaires: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            bruitEcarteCount: { type: Type.INTEGER },
           },
+          required: [
+            'hdmPertinent',
+            'antecedentsSuggeres',
+            'notesSecondaires',
+            'bruitEcarteCount',
+          ],
         },
       },
       { deterministic: true }
     );
 
-    const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
-    if (!parsed) {
+    if (!triageResult) {
       return {
         status: 502,
         body: { error: 'Format JSON invalide retourné par Gemini lors du tri clinique.' },
       };
     }
-    return { status: 200, body: { ...parsed, model: modelUsed } };
+    return { status: 200, body: { ...triageResult.parsed, model: triageResult.modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
     const lower = msg.toLowerCase();
@@ -750,69 +813,58 @@ export async function executeGeminiOdInject(
         ? payload.diagnosticGuidance.trim().slice(0, 5000)
         : '';
 
-    const { response, modelUsed } = await generateWithFallbackModel(
-      ai,
-      model,
-      'gemini-2.5-flash',
-      {
-        contents: JSON.stringify(
-          {
-            motifEntree: payload.motifEntree || '',
-            brouillonLibre: payload.brouillonLibre || '',
-            hdmCorrigee: payload.hdmCorrigee || '',
-            questionsNoted: Array.isArray(payload.questionsNoted)
-              ? payload.questionsNoted
-              : [],
-            validatedAntecedents: Array.isArray(payload.validatedAntecedents)
-              ? payload.validatedAntecedents
-              : [],
-            notesSecondaires: Array.isArray(payload.notesSecondaires)
-              ? payload.notesSecondaires
-              : [],
-            ...(diagnosticGuidance ? { orientationsDiagnostiquesBibliotheque: diagnosticGuidance } : {}),
-          },
-          null,
-          2
-        ),
-        config: {
-          systemInstruction: `Tu es un assistant médical chargé d'injecter PROPREMENT et PARTIELLEMENT des notes d'interrogatoire relues et validées dans les rubriques du modèle d'observation MedObs.
+    const injectInput = {
+      motifEntree: payload.motifEntree || '',
+      brouillonLibre: payload.brouillonLibre || '',
+      hdmCorrigee: payload.hdmCorrigee || '',
+      questionsNoted: Array.isArray(payload.questionsNoted) ? payload.questionsNoted : [],
+      validatedAntecedents: Array.isArray(payload.validatedAntecedents)
+        ? payload.validatedAntecedents
+        : [],
+      notesSecondaires: Array.isArray(payload.notesSecondaires) ? payload.notesSecondaires : [],
+      ...(diagnosticGuidance ? { orientationsDiagnostiquesBibliotheque: diagnosticGuidance } : {}),
+    };
+
+    const injectSystem = `Tu es un assistant médical chargé d'injecter PROPREMENT et PARTIELLEMENT des notes d'interrogatoire relues et validées dans les rubriques du modèle d'observation MedObs.
+Retourne UNIQUEMENT un objet JSON avec les clés exactes :
+{"motifClean":"","hdmClean":"","atcdMed":"","atcdPsy":"","atcdTox":"","notesSecondairesClean":""}
 RÈGLES ABSOLUES :
 1. ZÉRO INVENTION : N'invente aucune donnée, aucune constante, aucun symptôme, aucun "Non" ni "RAS" pour ce qui n'est pas mentionné dans les données validées.
-2. MODE PARTIEL PAR DÉFAUT : Si une rubrique n'a pas d'élément fourni, retourne impérativement une chaîne vide "" pour cette rubrique.
+2. MODE PARTIEL PAR DÉFAUT : Si une rubrique n'a pas d'élément fourni, retourne impérativement une chaîne vide "" (ne mets jamais "Champ vide" ni "-").
 3. HDM : Rédige l'Histoire de la Maladie (hdmClean) de façon chronologique et factuelle en français clair à partir du brouillon relu et des réponses ponctuelles notées, en suivant si pertinent la structure de l'orientation diagnostique fournie sans jamais inventer de fait.
-4. ATCD : Répartis uniquement les antécédents validés dans atcdMed (médicaux, chirurgicaux, traitements récents/fanafody, allergies), atcdPsy (psychiatriques si mentionnés), et atcdTox (tabac, alcool, cannabis, toxiques si mentionnés).`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              motifClean: { type: Type.STRING },
-              hdmClean: { type: Type.STRING },
-              atcdMed: { type: Type.STRING },
-              atcdPsy: { type: Type.STRING },
-              atcdTox: { type: Type.STRING },
-              notesSecondairesClean: { type: Type.STRING },
-            },
-            required: [
-              'motifClean',
-              'hdmClean',
-              'atcdMed',
-              'atcdPsy',
-              'atcdTox',
-              'notesSecondairesClean',
-            ],
-          },
-        },
-      }
-    );
+4. ATCD : Répartis uniquement les antécédents validés dans atcdMed (médicaux, chirurgicaux, traitements récents/fanafody, allergies), atcdPsy (psychiatriques si mentionnés), et atcdTox (tabac, alcool, cannabis, toxiques si mentionnés).`;
 
-    const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
-    if (!parsed) {
+    const injectResult = await generateJsonWithPlainFallback<Record<string, unknown>>(ai, model, {
+      contents: `Analyse et structure ces notes cliniques MedObs en JSON :\n\n${JSON.stringify(injectInput, null, 2)}`,
+      systemInstruction: injectSystem,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          motifClean: { type: Type.STRING },
+          hdmClean: { type: Type.STRING },
+          atcdMed: { type: Type.STRING },
+          atcdPsy: { type: Type.STRING },
+          atcdTox: { type: Type.STRING },
+          notesSecondairesClean: { type: Type.STRING },
+        },
+        required: [
+          'motifClean',
+          'hdmClean',
+          'atcdMed',
+          'atcdPsy',
+          'atcdTox',
+          'notesSecondairesClean',
+        ],
+      },
+    });
+
+    if (!injectResult) {
       return {
         status: 502,
         body: { error: 'Format JSON invalide retourné par Gemini lors de la structuration.' },
       };
     }
-    return { status: 200, body: { ...parsed, model: modelUsed } };
+    return { status: 200, body: { ...injectResult.parsed, model: injectResult.modelUsed } };
   } catch (err: unknown) {
     const msg = formatGeminiError(err);
     const lower = msg.toLowerCase();

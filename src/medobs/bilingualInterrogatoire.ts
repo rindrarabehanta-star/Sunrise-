@@ -2199,27 +2199,58 @@ async function structureAndInject(useAI: boolean): Promise<void> {
       const idToken = await cloudBridge.getIdToken();
       if (!idToken) {
         throw new Error(
-          "Votre compte n'a pas encore l'autorisation IA. Contactez l'administrateur ou utilisez « Injecter directement (Hors-ligne) »."
+          "Votre compte n'a pas encore l'autorisation IA. Contactez l'administrateur ou utilisez « Injecter (Local) »."
         );
       }
-      const response = await fetchWithTransientRetry('/api/gemini/od-inject', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          motifEntree: runtime.data.motifEntree,
-          brouillonLibre: runtime.data.brouillonLibre,
-          hdmCorrigee: correctedHdm,
-          questionsNoted: notedQs,
-          validatedAntecedents: validatedAtcds,
-          notesSecondaires: validNotes,
-          diagnosticGuidance: odGuidanceCtx.summaryPrompt,
-          model: getSelectedGeminiModel(),
-        }),
-      });
-      data = await parseApiJsonResponse<typeof data>(response, 'injection IA');
+      const injectPayload = {
+        motifEntree: runtime.data.motifEntree,
+        brouillonLibre: runtime.data.brouillonLibre,
+        hdmCorrigee: correctedHdm,
+        questionsNoted: notedQs,
+        validatedAntecedents: validatedAtcds,
+        notesSecondaires: validNotes,
+        diagnosticGuidance: odGuidanceCtx.summaryPrompt,
+        model: getSelectedGeminiModel(),
+      };
+      try {
+        const response = await fetchWithTransientRetry(
+          '/api/gemini/od-inject',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify(injectPayload),
+          },
+          undefined,
+          2
+        );
+        data = await parseApiJsonResponse<typeof data>(response, 'injection IA');
+      } catch (primaryInjectErr) {
+        // Repli direct via /api/gemini/generate (même route fiable que la génération complète)
+        const fallbackPromptSystem = `Tu es un assistant médical MedObs. Retourne UNIQUEMENT un objet JSON valide sans texte ni markdown :
+{"motifClean":"","hdmClean":"","atcdMed":"","atcdPsy":"","atcdTox":"","notesSecondairesClean":""}
+ZÉRO INVENTION : laisse "" si une rubrique n'a pas de donnée fournie (jamais "Champ vide" ni "-"). Rédige hdmClean en français chronologique et factuel.${
+          odGuidanceCtx.summaryPrompt ? `\n\n${odGuidanceCtx.summaryPrompt}` : ''
+        }`;
+        const rawOut = await callSelectedAIProvider(
+          fallbackPromptSystem,
+          JSON.stringify({
+            motifEntree: runtime.data.motifEntree,
+            brouillonLibre: runtime.data.brouillonLibre,
+            hdmCorrigee: correctedHdm,
+            questionsNoted: notedQs,
+            validatedAntecedents: validatedAtcds,
+            notesSecondaires: validNotes,
+          })
+        );
+        const parsed = extractJsonObjectFromText<typeof data>(rawOut);
+        if (!parsed) {
+          throw primaryInjectErr;
+        }
+        data = parsed;
+      }
     } else if (providerInfo.externalApiKey) {
       const rawOut = await callSelectedAIProvider(
         `Tu es un assistant médical MedObs. Retourne UNIQUEMENT un JSON valide :

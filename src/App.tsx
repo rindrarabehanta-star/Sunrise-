@@ -3651,8 +3651,8 @@ export default function App() {
                   </div>
                   <div className="flex items-end">
                     <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer w-full font-semibold text-slate-700">
-                      <input type="checkbox" id="settings-include-hyphens" className="rounded text-medical-600" defaultChecked />
-                      <span>Afficher &laquo; Champ vide &raquo; pour les champs non renseignés</span>
+                      <input type="checkbox" id="settings-include-hyphens" className="rounded text-medical-600" />
+                      <span>Afficher un tiret &laquo; - &raquo; sur les champs vides (sinon laisser vide)</span>
                     </label>
                   </div>
                 </div>

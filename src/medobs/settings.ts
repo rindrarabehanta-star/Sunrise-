@@ -142,7 +142,7 @@ export function createDefaultObservationSettings(
     ownerUid: uid,
     observationTitle: getDefaultTitleForStage(stageId),
     draftingStylePrompt: '',
-    includeEmptyHyphens: true,
+    includeEmptyHyphens: false,
     sections: DEFAULT_SECTIONS.map((s) => ({ ...s })),
     customZones: [],
     blueButtons: [],
@@ -187,7 +187,7 @@ function normalizeSettings(
     ownerUid: uid,
     observationTitle: String(raw.observationTitle ?? def.observationTitle).trim() || def.observationTitle,
     draftingStylePrompt: String(raw.draftingStylePrompt ?? ''),
-    includeEmptyHyphens: raw.includeEmptyHyphens !== false,
+    includeEmptyHyphens: Boolean(raw.includeEmptyHyphens),
     sections: mergedSections,
     customZones: Array.isArray(raw.customZones)
       ? raw.customZones.map((z) => ({
