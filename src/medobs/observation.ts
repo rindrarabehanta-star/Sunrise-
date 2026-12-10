@@ -5,7 +5,12 @@ import {
   getDynamicOdProtocolsFromLibrary,
 } from './library';
 import { collectCustomZoneValues, getUserObservationSettings } from './settings';
-import type { CustomPlacement, ObservationSectionKey, PatientRecord } from './types';
+import type {
+  CustomPlacement,
+  HypothesisSeriesItem,
+  ObservationSectionKey,
+  PatientRecord,
+} from './types';
 import {
   $,
   $input,
@@ -118,8 +123,9 @@ RÈGLES ABSOLUES À RESPECTER :
    - INTERDICTION D'UTILISER DES TERMES MÉDICAUX OU SÉMIOLOGIQUES dans l'HDM ("insomnie", "hallucination", "délire", "anorexie", "apyrétique", etc.). Traduis chaque symptôme en faits concrets observables et paroles rapportées au conditionnel ("aurait...", "disait que...").
    - CHRONOLOGIE : Organise le récit de façon claire et chronologique du début des troubles jusqu'à l'hospitalisation, en intégrant les signes négatifs généraux en langage courant (absence de fièvre, etc.).
    - Inspire-toi fidèlement du style narratif de l'exemple fourni.
-3. RÉSUMÉ SYNDROMIQUE (dans Conclusion) :
-   - Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents s'il y a matière clinique ; sinon laisse simplement vide après « - Résumé syndromique :  ».
+3. RÉSUMÉ SYNDROMIQUE & DISCUSSION DIAGNOSTIQUE (dans Conclusion) :
+   - Résumé syndromique : Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents s'il y a matière clinique ; sinon laisse simplement vide après « - Résumé syndromique :  ».
+   - Discussion diagnostique / Arguments pour & contre : Limite la discussion aux diagnostics étiologiques les plus probables (jusqu'à 3 en série) d'après les signes cliniques ; Arguments pour = signes/critères du diagnostic positif présents ; Arguments contre = absence de signes/critères du diagnostic positif attendus.
 4. SORTIE PROPRE : Aucune phrase d'introduction, aucun commentaire, aucune balise markdown \`\`\`.
 5. EXAMENS PHYSIQUES : Rédige appareil par appareil avec des puces (•). Pour tout appareil physique dont aucune anomalie n'est fournie, rédige un examen physique normal bien formulé avec puces (•) ; n'invente aucune constante vitale manquante (laisse simplement vide après « - Constantes vitales :  » si absente).`,
 
@@ -424,10 +430,12 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
     ? "Pas d'ATCD médical"
     : fbMed.join(', ');
 
+  const series = collectHypothesesSeriesFromForm(fallbackPatient);
+  const formattedHyp = formatHypothesesSeriesStrings(series, fallbackPatient);
   const traitement = f('field-traitement', fallbackPatient?.traitement || '');
-  const hypotheseDiag = f('field-hypothese-diag', fallbackPatient?.hypotheseDiag || '');
-  const hypothesePour = f('field-hypothese-pour', fallbackPatient?.hypothesePour || '');
-  const hypotheseContre = f('field-hypothese-contre', fallbackPatient?.hypotheseContre || '');
+  const hypotheseDiag = formattedHyp.hypotheseDiag;
+  const hypothesePour = formattedHyp.hypothesePour;
+  const hypotheseContre = formattedHyp.hypotheseContre;
   const paracliniqueDemande = f('field-paraclinique-demande', fallbackPatient?.paracliniqueDemande || '');
   const paracliniqueAttendus = f('field-paraclinique-attendus', fallbackPatient?.paracliniqueAttendus || '');
 
@@ -720,10 +728,183 @@ export function generateObservationText(): void {
   showToast('Observation médicale générée selon le squelette');
 }
 
+function parseLegacySeriesText(raw: string): string[] {
+  const txt = (raw || '').trim();
+  if (!txt) return [];
+  const lines = txt
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const numbered = lines.filter((l) => /^[1-3][.)\s:-]/.test(l));
+  if (numbered.length >= 2) {
+    return numbered.slice(0, 3).map((l) => l.replace(/^[1-3][.)\s:-]+\s*/, '').trim());
+  }
+  return [txt];
+}
+
+export function collectHypothesesSeriesFromForm(
+  fallbackPatient: Partial<PatientRecord> | null = null
+): HypothesisSeriesItem[] {
+  const items: HypothesisSeriesItem[] = [1, 2, 3].map((idx) => ({
+    diag: getValue(`field-hypothese-diag-${idx}`),
+    pour: getValue(`field-hypothese-pour-${idx}`),
+    contre: getValue(`field-hypothese-contre-${idx}`),
+  }));
+
+  const hasDomContent = items.some((it) => it.diag || it.pour || it.contre);
+  if (hasDomContent || !fallbackPatient) {
+    return items;
+  }
+
+  const savedSeries = fallbackPatient.clinicalDetails?.hypothesesSeries;
+  if (Array.isArray(savedSeries) && savedSeries.some((s) => s?.diag || s?.pour || s?.contre)) {
+    return [0, 1, 2].map((i) => ({
+      diag: String(savedSeries[i]?.diag || '').trim(),
+      pour: String(savedSeries[i]?.pour || '').trim(),
+      contre: String(savedSeries[i]?.contre || '').trim(),
+    }));
+  }
+
+  const legDiag = parseLegacySeriesText(fallbackPatient.hypotheseDiag || '');
+  const legPour = parseLegacySeriesText(fallbackPatient.hypothesePour || '');
+  const legContre = parseLegacySeriesText(fallbackPatient.hypotheseContre || '');
+  return [0, 1, 2].map((i) => ({
+    diag: legDiag[i] || '',
+    pour: legPour[i] || '',
+    contre: legContre[i] || '',
+  }));
+}
+
+export function formatHypothesesSeriesStrings(
+  series: HypothesisSeriesItem[],
+  fallbackPatient: Partial<PatientRecord> | null = null
+): { hypotheseDiag: string; hypothesePour: string; hypotheseContre: string } {
+  const nonEmpty = series
+    .map((it, idx) => ({ ...it, rank: idx + 1 }))
+    .filter((it) => it.diag.trim() || it.pour.trim() || it.contre.trim());
+
+  if (nonEmpty.length === 0) {
+    return {
+      hypotheseDiag: fallbackPatient?.hypotheseDiag || '',
+      hypothesePour: fallbackPatient?.hypothesePour || '',
+      hypotheseContre: fallbackPatient?.hypotheseContre || '',
+    };
+  }
+
+  const hypotheseDiag = nonEmpty
+    .filter((it) => it.diag.trim())
+    .map((it) => `${it.rank}. ${it.diag.trim()}`)
+    .join('\n');
+
+  const hypothesePour = nonEmpty
+    .filter((it) => it.pour.trim())
+    .map((it) => `${it.rank}. ${it.diag.trim() ? `[${it.diag.trim()}] ` : ''}${it.pour.trim()}`)
+    .join('\n');
+
+  const hypotheseContre = nonEmpty
+    .filter((it) => it.contre.trim())
+    .map((it) => `${it.rank}. ${it.diag.trim() ? `[${it.diag.trim()}] ` : ''}${it.contre.trim()}`)
+    .join('\n');
+
+  return { hypotheseDiag, hypothesePour, hypotheseContre };
+}
+
+export function fillHypothesesSeriesIntoForm(
+  series: HypothesisSeriesItem[] = [],
+  legacy?: { diag?: string; pour?: string; contre?: string }
+): void {
+  const hasSeries = Array.isArray(series) && series.some((s) => s?.diag || s?.pour || s?.contre);
+  const legDiag = hasSeries ? [] : parseLegacySeriesText(legacy?.diag || '');
+  const legPour = hasSeries ? [] : parseLegacySeriesText(legacy?.pour || '');
+  const legContre = hasSeries ? [] : parseLegacySeriesText(legacy?.contre || '');
+
+  [0, 1, 2].forEach((i) => {
+    const slot = i + 1;
+    const item = hasSeries
+      ? series[i] || { diag: '', pour: '', contre: '' }
+      : {
+          diag: legDiag[i] || '',
+          pour: legPour[i] || '',
+          contre: legContre[i] || '',
+        };
+    setValue(`field-hypothese-diag-${slot}`, item.diag || '');
+    setValue(`field-hypothese-pour-${slot}`, item.pour || '');
+    setValue(`field-hypothese-contre-${slot}`, item.contre || '');
+  });
+}
+
+function parseJsonResponseSafely<T>(rawText: string): T | null {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function buildClinicalSummaryForReasoning(): {
+  data: ReturnType<typeof collectFormDataForSkeleton>;
+  summary: string;
+  hasAnyClinicalData: boolean;
+} {
+  const data = collectFormDataForSkeleton();
+  const psyParts = [data.psyPres, data.psyInst, data.psySoc, data.psyPens, data.psyAff]
+    .filter(Boolean)
+    .join(' ; ');
+  const phyParts = [
+    data.constantes ? `Constantes: ${data.constantes}` : '',
+    data.phyGen ? `État général: ${data.phyGen}` : '',
+    data.phyCardio ? `Cardiovasculaire: ${data.phyCardio}` : '',
+    data.phyPulmo ? `Pleuropulmonaire: ${data.phyPulmo}` : '',
+    data.phyAbdo ? `Abdominal: ${data.phyAbdo}` : '',
+    data.phyNeuro ? `Neurologique: ${data.phyNeuro}` : '',
+    data.phyGang ? `Ganglionnaire: ${data.phyGang}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  const summary = [
+    data.age || data.sexe ? `Terrain : ${data.age || 'âge non précisé'}, sexe ${data.sexe || 'non précisé'}` : '',
+    data.motif ? `Motif d'hospitalisation : ${data.motif}` : '',
+    data.hdm ? `Histoire de la maladie / notes cliniques : ${data.hdm}` : '',
+    data.atcdMed ? `ATCD médicaux : ${data.atcdMed}` : '',
+    data.atcdPsy ? `ATCD psychiatriques : ${data.atcdPsy}` : '',
+    data.atcdTox ? `Habitudes toxiques : ${data.atcdTox}` : '',
+    data.atcdGyneco ? `ATCD gynéco-obstétricaux : ${data.atcdGyneco}` : '',
+    psyParts ? `Examen psychiatrique : ${psyParts}` : '',
+    phyParts ? `Examen physique : ${phyParts}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const hasAnyClinicalData = Boolean(
+    data.motif.trim() || data.hdm.trim() || psyParts.trim() || phyParts.trim() || data.atcdMed.trim() || data.atcdPsy.trim()
+  );
+
+  return { data, summary, hasAnyClinicalData };
+}
+
 export function suggestParacliniqueFromCourses(): void {
   const motif = getValue('field-motif').toLowerCase();
   const hdm = getValue('field-hdm').toLowerCase();
-  const text = `${motif} ${hdm}`;
+  const hyp = collectHypothesesSeriesFromForm()
+    .map((h) => h.diag)
+    .join(' ')
+    .toLowerCase();
+  const text = `${motif} ${hdm} ${hyp}`;
 
   let bilans =
     'NFS, plaquettes, VS/CRP, glycémie à jeun, ionogramme sanguin, urée/créatininémie, bilan hépatique (ASAT, ALAT, Gamma-GT), TSH/T3/T4, sérologie TPHA-VDRL, bandelette/ECBU.';
@@ -744,49 +925,173 @@ export function suggestParacliniqueFromCourses(): void {
 
   setValue('field-paraclinique-demande', bilans);
   setValue('field-paraclinique-attendus', attendus);
-  showToast('Bilans paracliniques proposés');
+  showToast('Bilans paracliniques proposés (mode local)');
+}
+
+export async function generateParacliniqueWithAI(): Promise<void> {
+  const { data, summary, hasAnyClinicalData } = buildClinicalSummaryForReasoning();
+  const series = collectHypothesesSeriesFromForm().filter((h) => h.diag.trim());
+  if (!hasAnyClinicalData && series.length === 0) {
+    showToast("Renseignez d'abord des signes cliniques ou une hypothèse diagnostique");
+    return;
+  }
+
+  const apiKey = getValue('openrouter-api-key');
+  if (!isServerSideGeminiSelected() && !apiKey) {
+    suggestParacliniqueFromCourses();
+    return;
+  }
+
+  const btn = $('btn-ai-paraclinique') as HTMLButtonElement | null;
+  if (btn) btn.disabled = true;
+
+  const odContext = getActiveDiagnosticOrientationsContext(
+    data.motif,
+    `${data.hdm} ${series.map((s) => s.diag).join(' ')}`
+  );
+
+  const systemPrompt = [
+    'Tu es un clinicien senior expert en psychiatrie, neurologie et médecine interne.',
+    'À partir des signes cliniques du patient et des hypothèses diagnostiques étiologiques, propose les bilans paracliniques pertinents à demander et les résultats attendus.',
+    'Retourne UNIQUEMENT un objet JSON valide sans texte ni markdown : {"bilansDemande":"","bilansAttendus":""}',
+    'RÈGLES :',
+    '1. bilansDemande : liste claire et priorisée des examens biologiques, toxicologiques, électrophysiologiques ou d’imagerie pertinents pour confirmer ou éliminer les diagnostics étiologiques évoqués.',
+    '2. bilansAttendus : interprétation attendue pour chaque examen selon les hypothèses étiologiques (ce qui oriente vers chaque étiologie ou élimine une cause organique).',
+    '3. ZÉRO INVENTION : base-toi uniquement sur le tableau clinique fourni.',
+    odContext.summaryPrompt || '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const userPrompt = [
+    summary,
+    series.length
+      ? `Hypothèses diagnostiques étiologiques retenues :\n${series
+          .map((s, idx) => `${idx + 1}. ${s.diag}`)
+          .join('\n')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  showToast('Génération des bilans paracliniques par IA...');
+  try {
+    const raw = await callSelectedAIProvider(systemPrompt, userPrompt);
+    const parsed = parseJsonResponseSafely<{
+      bilansDemande?: string;
+      bilansAttendus?: string;
+    }>(raw);
+
+    if (!parsed || (!parsed.bilansDemande && !parsed.bilansAttendus)) {
+      throw new Error('Réponse JSON invalide pour les bilans');
+    }
+
+    if (parsed.bilansDemande) setValue('field-paraclinique-demande', String(parsed.bilansDemande).trim());
+    if (parsed.bilansAttendus) setValue('field-paraclinique-attendus', String(parsed.bilansAttendus).trim());
+    showToast('Bilans paracliniques et résultats attendus générés par IA');
+  } catch (err: unknown) {
+    console.warn('Bilans AI fallback:', err);
+    suggestParacliniqueFromCourses();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 export function generateDiagnosticHypothesesSection(): void {
-  const motif = getValue('field-motif') || 'trouble psychiatrique à préciser';
-  const hdm = getValue('field-hdm');
-  const data = collectFormDataForSkeleton();
-  const psyParts = [data.psyPres, data.psyInst, data.psySoc, data.psyPens, data.psyAff].filter(Boolean).join(' / ');
+  void generateDiagnosticHypothesesWithAI();
+}
 
-  const lowerMotif = motif.toLowerCase();
-  const matchingLibProto = getDynamicOdProtocolsFromLibrary().find(
-    (p) =>
-      p.motif.toLowerCase().includes(lowerMotif) ||
-      lowerMotif.includes(p.motif.toLowerCase()) ||
-      p.motsClesMg.some((k) => lowerMotif.includes(k.toLowerCase()))
+export async function generateDiagnosticHypothesesWithAI(): Promise<void> {
+  const { data, summary, hasAnyClinicalData } = buildClinicalSummaryForReasoning();
+  if (!hasAnyClinicalData) {
+    showToast("Renseignez d'abord le motif, l'HDM ou des signes cliniques");
+    return;
+  }
+
+  const odContext = getActiveDiagnosticOrientationsContext(
+    data.motif,
+    `${data.hdm} ${data.psyPres} ${data.psyPens}`
   );
-  const libEtiologies = matchingLibProto?.aide_memoire?.diagnostics_etiologiques?.length
-    ? matchingLibProto.aide_memoire.diagnostics_etiologiques.join(', ')
-    : '';
 
-  const diagEl = $input('field-hypothese-diag');
-  if (diagEl && !diagEl.value.trim()) {
-    diagEl.value = libEtiologies
-      ? `Hypothèse principale à discuter selon l'orientation diagnostique (${matchingLibProto?.motif}) : ${libEtiologies}.`
-      : `Hypothèse principale à discuter selon l'évolution et les explorations : trouble en lien avec "${motif}" (diagnostics différentiels : cause organique/toxique ou autre trouble psychiatrique).`;
+  const applyLocalFallback = () => {
+    const lowerMotif = (data.motif || '').toLowerCase();
+    const matchingLibProto = getDynamicOdProtocolsFromLibrary().find(
+      (p) =>
+        p.motif.toLowerCase().includes(lowerMotif) ||
+        lowerMotif.includes(p.motif.toLowerCase()) ||
+        p.motsClesMg.some((k) => lowerMotif.includes(k.toLowerCase()))
+    );
+    const etios = matchingLibProto?.aide_memoire?.diagnostics_etiologiques || [];
+    const fallbackSeries: HypothesisSeriesItem[] = [0, 1, 2].map((i) => ({
+      diag: etios[i] || '',
+      pour: i === 0 && summary ? `Signes positifs relevés : ${data.motif || data.hdm.slice(0, 140)}` : '',
+      contre: i === 0 ? "Absence d'éléments paracliniques ou d'autres critères positifs non retrouvés à ce stade." : '',
+    }));
+    fillHypothesesSeriesIntoForm(fallbackSeries);
+    showToast('Mode hors-ligne : hypothèses initialisées depuis le référentiel local');
+  };
+
+  const apiKey = getValue('openrouter-api-key');
+  if (!isServerSideGeminiSelected() && !apiKey) {
+    applyLocalFallback();
+    return;
   }
 
-  const pourEl = $input('field-hypothese-pour');
-  if (pourEl && !pourEl.value.trim()) {
-    pourEl.value = `En faveur de cette hypothèse, le tableau clinique associe le motif d'admission (${motif})${hdm ? `, une histoire de la maladie marquée par : ${hdm}` : ''}${psyParts ? `, ainsi que les éléments sémiologiques recueillis à l'examen initial (${psyParts})` : ''}.`;
-  }
+  const btn = $('btn-ai-hypotheses') as HTMLButtonElement | null;
+  if (btn) btn.disabled = true;
 
-  const contreEl = $input('field-hypothese-contre');
-  if (contreEl && !contreEl.value.trim()) {
-    contreEl.value =
-      "À l'inverse, il convient de rester prudent tant que les explorations paracliniques complémentaires, l'anamnèse complète et l'évolution longitudinale ne sont pas consolidées. Une étiologie toxique, iatrogène, métabolique, infectieuse ou neurologique ne peut être formellement écartée sur la seule évaluation initiale.";
-  }
+  const systemPrompt = [
+    'Tu es un clinicien senior expert en psychiatrie, neurologie et médecine interne.',
+    'Analyse les signes cliniques fournis et génère UNIQUEMENT un objet JSON valide sans texte ni markdown :',
+    '{"hypotheses":[{"diag":"","pour":"","contre":""},{"diag":"","pour":"","contre":""},{"diag":"","pour":"","contre":""}],"bilansDemande":"","bilansAttendus":""}',
+    'RÈGLES STRICTES :',
+    '1. HYPOTHÈSES EN SÉRIE (3 maximum, classées de la plus probable #1 à la #3) : Uniquement des diagnostics ÉTIOLOGIQUES précis selon les signes cliniques les plus probables (jamais de phrase vague ni de simple répétition du motif).',
+    '2. ARGUMENTS POUR (pour) : UNIQUEMENT les signes cliniques, évolutifs ou antécédents du DIAGNOSTIC POSITIF effectivement présents dans le dossier du patient.',
+    '3. ARGUMENTS CONTRE (contre) : UNIQUEMENT l’ABSENCE de signes ou critères du DIAGNOSTIC POSITIF attendus pour cette étiologie (ou éléments cliniques discordants/absents dans les données fournies).',
+    '4. BILANS PARACLINIQUES (bilansDemande & bilansAttendus) : Propose les examens complémentaires ciblés pour trancher entre ces 3 diagnostics étiologiques et les résultats attendus.',
+    '5. ZÉRO INVENTION DE SIGNES : Ne prétends jamais qu’un signe absent est présent.',
+    odContext.summaryPrompt || '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  showToast(
-    matchingLibProto
-      ? `Hypothèses générées (avec OD Bibliothèque : ${matchingLibProto.motif})`
-      : 'Hypothèses diagnostiques générées'
-  );
+  showToast('Génération IA des 3 hypothèses étiologiques & bilans...');
+  try {
+    const raw = await callSelectedAIProvider(systemPrompt, summary);
+    const parsed = parseJsonResponseSafely<{
+      hypotheses?: Array<{ diag?: string; pour?: string; contre?: string }>;
+      bilansDemande?: string;
+      bilansAttendus?: string;
+    }>(raw);
+
+    const list = Array.isArray(parsed?.hypotheses) ? parsed.hypotheses : [];
+    if (!parsed || list.length === 0) {
+      throw new Error('Réponse JSON invalide pour les hypothèses');
+    }
+
+    const normalizedSeries: HypothesisSeriesItem[] = [0, 1, 2].map((i) => ({
+      diag: String(list[i]?.diag || '').trim(),
+      pour: String(list[i]?.pour || '').trim(),
+      contre: String(list[i]?.contre || '').trim(),
+    }));
+    fillHypothesesSeriesIntoForm(normalizedSeries);
+
+    // Remplir les bilans paracliniques uniquement s'ils sont encore vides
+    if (!getValue('field-paraclinique-demande') && parsed.bilansDemande) {
+      setValue('field-paraclinique-demande', String(parsed.bilansDemande).trim());
+    }
+    if (!getValue('field-paraclinique-attendus') && parsed.bilansAttendus) {
+      setValue('field-paraclinique-attendus', String(parsed.bilansAttendus).trim());
+    }
+
+    showToast('3 hypothèses étiologiques générées par IA');
+  } catch (err: unknown) {
+    console.warn('Hypotheses AI error:', err);
+    const msg = err instanceof Error ? err.message : 'Erreur IA';
+    showToast(`Impossible de générer par IA (${msg})`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 export function getSelectedAIProviderInfo(): {

@@ -98,12 +98,12 @@ import {
   copyObservationForAI,
   exportToWordDocx,
   fillBioSectionField,
-  generateDiagnosticHypothesesSection,
+  generateDiagnosticHypothesesWithAI,
   generateEvolutionText,
   generateEvolutionWithAI,
   generateObservationText,
   generateObservationWithAI,
-  suggestParacliniqueFromCourses,
+  generateParacliniqueWithAI,
   toggleAutoPhyEvo,
   toggleAutoPsyEvo,
   toggleAutoPsyOM,
@@ -2389,10 +2389,11 @@ export default function App() {
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      onClick={() => suggestParacliniqueFromCourses()}
-                      className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-[11px] font-semibold touch-btn flex items-center gap-1.5"
+                      id="btn-ai-paraclinique"
+                      onClick={() => void generateParacliniqueWithAI()}
+                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-[11px] font-semibold touch-btn flex items-center gap-1.5"
                     >
-                      <i className="fa-solid fa-book-medical" /> Proposer selon les cours
+                      <i className="fa-solid fa-wand-magic-sparkles" /> Générer par IA
                     </button>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -2694,43 +2695,80 @@ export default function App() {
                 </div>
               </details>
 
-              {/* HYPOTHÈSES DIAGNOSTIQUES (ACCORDÉON) */}
+              {/* HYPOTHÈSES DIAGNOSTIQUES (3 EN SÉRIE — ÉTIOLOGIQUES + IA UNIQUE) */}
               <details className="med-accordion bg-white rounded-2xl border border-slate-200 overflow-hidden">
                 <summary className="px-4 py-3 flex items-center justify-between gap-2 hover:bg-slate-50/70 transition">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <i className="fa-solid fa-diagram-project text-medical-600 text-xs shrink-0" />
                     <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-800">Discussion &amp; Hypothèses Diagnostiques</div>
+                      <div className="text-xs font-bold text-slate-800">Discussion &amp; Hypothèses Diagnostiques (3 en série)</div>
                       <div className="text-[11px] text-slate-500 truncate">
-                        Hypothèse principale, arguments pour et diagnostics différentiels
+                        Diagnostics étiologiques probables, arguments positifs pour &amp; absence de signes contre
                       </div>
                     </div>
                   </div>
                   <i className="fa-solid fa-chevron-down text-[11px] text-slate-400 accordion-chevron shrink-0" />
                 </summary>
                 <div className="px-4 pb-4 pt-2 border-t border-slate-100 space-y-3 text-xs">
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] text-slate-500">
+                      Diagnostics étiologiques uniquement selon les signes cliniques recueillis
+                    </span>
                     <button
                       type="button"
-                      onClick={() => generateDiagnosticHypothesesSection()}
-                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold touch-btn flex items-center gap-1.5"
+                      id="btn-ai-hypotheses"
+                      onClick={() => void generateDiagnosticHypothesesWithAI()}
+                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-semibold touch-btn flex items-center gap-1.5 shrink-0"
                     >
-                      <i className="fa-solid fa-wand-magic-sparkles" /> Générer
+                      <i className="fa-solid fa-wand-magic-sparkles" /> Générer par IA
                     </button>
                   </div>
-                  <div className="space-y-2.5">
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Hypothèse diagnostique</label>
-                      <textarea id="field-hypothese-diag" rows={2} placeholder="Hypothèse diagnostique principale..." className="w-full p-2.5 border border-slate-200 rounded-xl bg-slate-50/60 focus:bg-white outline-none focus:ring-2 focus:ring-medical-500 leading-relaxed" />
-                    </div>
-                    <div>
-                      <label className="font-semibold text-emerald-700 block mb-1">Arguments pour</label>
-                      <textarea id="field-hypothese-pour" rows={4} placeholder="Paragraphe argumenté en faveur de l'hypothèse..." className="w-full p-2.5 border border-emerald-200 rounded-xl bg-emerald-50/30 focus:bg-white outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed" />
-                    </div>
-                    <div>
-                      <label className="font-semibold text-rose-700 block mb-1">Arguments contre</label>
-                      <textarea id="field-hypothese-contre" rows={4} placeholder="Paragraphe sur les diagnostics différentiels / limites..." className="w-full p-2.5 border border-rose-200 rounded-xl bg-rose-50/30 focus:bg-white outline-none focus:ring-2 focus:ring-rose-500 leading-relaxed" />
-                    </div>
+
+                  <div className="space-y-3">
+                    {[
+                      { num: 1, title: '1re Hypothèse étiologique (la plus probable)' },
+                      { num: 2, title: '2e Hypothèse étiologique' },
+                      { num: 3, title: '3e Hypothèse étiologique' },
+                    ].map(({ num, title }) => (
+                      <div
+                        key={num}
+                        className="p-3 rounded-xl border border-slate-200 bg-slate-50/40 space-y-2"
+                      >
+                        <div>
+                          <label className="font-bold text-slate-800 block mb-1">{title}</label>
+                          <input
+                            type="text"
+                            id={`field-hypothese-diag-${num}`}
+                            placeholder={`Diagnostic étiologique #${num}...`}
+                            className="w-full p-2 border border-slate-200 rounded-lg bg-white font-semibold outline-none focus:ring-2 focus:ring-medical-500"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          <div>
+                            <label className="font-semibold text-emerald-700 block mb-1 text-[11px]">
+                              Arguments pour (diagnostic positif présent)
+                            </label>
+                            <textarea
+                              id={`field-hypothese-pour-${num}`}
+                              rows={2}
+                              placeholder="Signes positifs présents chez ce patient..."
+                              className="w-full p-2 border border-emerald-200 rounded-lg bg-emerald-50/30 focus:bg-white outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
+                            />
+                          </div>
+                          <div>
+                            <label className="font-semibold text-rose-700 block mb-1 text-[11px]">
+                              Arguments contre (absence de diagnostic positif)
+                            </label>
+                            <textarea
+                              id={`field-hypothese-contre-${num}`}
+                              rows={2}
+                              placeholder="Absence de signes attendus / critères manquants..."
+                              className="w-full p-2 border border-rose-200 rounded-lg bg-rose-50/30 focus:bg-white outline-none focus:ring-2 focus:ring-rose-500 leading-relaxed"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                     <div id="custom-zones-conclusion" className="hidden space-y-2.5 pt-1" />
                   </div>
                 </div>

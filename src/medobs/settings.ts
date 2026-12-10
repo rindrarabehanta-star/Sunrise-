@@ -46,9 +46,9 @@ export const STANDARD_TARGET_FIELDS: Array<{ id: string; label: string }> = [
   { id: 'field-paraclinique-demande', label: 'Bilans paracliniques demandés' },
   { id: 'field-paraclinique-attendus', label: 'Résultats attendus' },
   { id: 'field-traitement', label: 'Traitement / Conduite à tenir (CAT)' },
-  { id: 'field-hypothese-diag', label: 'Hypothèse diagnostique' },
-  { id: 'field-hypothese-pour', label: 'Arguments pour' },
-  { id: 'field-hypothese-contre', label: 'Arguments contre' },
+  { id: 'field-hypothese-diag-1', label: 'Hypothèse diagnostique #1 (étiologie)' },
+  { id: 'field-hypothese-pour-1', label: 'Arguments pour #1 (diag. positif)' },
+  { id: 'field-hypothese-contre-1', label: 'Arguments contre #1 (absence diag. positif)' },
   { id: 'field-obs-medicale', label: 'Observation médicale complète (finale)' },
 ];
 
@@ -704,9 +704,14 @@ export function renderSettingsView(): void {
 }
 
 export function triggerCustomBlueButton(btn: CustomBlueButton): void {
+  const legacyMap: Record<string, string> = {
+    'field-hypothese-diag': 'field-hypothese-diag-1',
+    'field-hypothese-pour': 'field-hypothese-pour-1',
+    'field-hypothese-contre': 'field-hypothese-contre-1',
+  };
   const domId = btn.targetFieldId.startsWith('custom_zone:')
     ? `custom-zone-input-${btn.targetFieldId.slice('custom_zone:'.length)}`
-    : btn.targetFieldId;
+    : legacyMap[btn.targetFieldId] || btn.targetFieldId;
 
   const el = $input(domId);
   if (!el) {

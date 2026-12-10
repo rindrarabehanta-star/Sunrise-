@@ -65,8 +65,15 @@ export interface PatientClinicalDetails {
   omPensFree?: string;
   omAffFree?: string;
 
+  hypothesesSeries?: HypothesisSeriesItem[];
   customZoneValues?: Record<string, string>;
   bilingualInterrogatoire?: InterrogatoireBilingueData;
+}
+
+export interface HypothesisSeriesItem {
+  diag: string;
+  pour: string;
+  contre: string;
 }
 
 export type InterrogatoireStatut = 'en_cours' | 'a_injecter' | 'validee';

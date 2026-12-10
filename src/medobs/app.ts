@@ -65,6 +65,9 @@ import {
 } from './messenger';
 import {
   buildObservationFromFormOrPatient,
+  collectHypothesesSeriesFromForm,
+  fillHypothesesSeriesIntoForm,
+  formatHypothesesSeriesStrings,
   formatVitalSignsSummary,
   generateEvolutionText,
   isServerSideGeminiSelected,
@@ -644,9 +647,15 @@ function resetAllClinicalInputs(): void {
     'om-pens-free',
     'om-aff-free',
     'field-traitement',
-    'field-hypothese-diag',
-    'field-hypothese-pour',
-    'field-hypothese-contre',
+    'field-hypothese-diag-1',
+    'field-hypothese-pour-1',
+    'field-hypothese-contre-1',
+    'field-hypothese-diag-2',
+    'field-hypothese-pour-2',
+    'field-hypothese-contre-2',
+    'field-hypothese-diag-3',
+    'field-hypothese-pour-3',
+    'field-hypothese-contre-3',
     'field-obs-medicale',
     'evo-jour-tag',
     'evo-resume-text',
@@ -751,6 +760,7 @@ function collectClinicalDetailsFromForm(): PatientClinicalDetails {
     omPensFree: getValue('om-pens-free'),
     omAffFree: getValue('om-aff-free'),
 
+    hypothesesSeries: collectHypothesesSeriesFromForm(),
     customZoneValues: collectCustomZoneValues(),
     bilingualInterrogatoire: exportSerializableInterrogatoireData(),
   };
@@ -784,9 +794,11 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setValue('field-paraclinique-demande', patient.paracliniqueDemande || '');
   setValue('field-paraclinique-attendus', patient.paracliniqueAttendus || '');
   setValue('field-traitement', patient.traitement || '');
-  setValue('field-hypothese-diag', patient.hypotheseDiag || '');
-  setValue('field-hypothese-pour', patient.hypothesePour || '');
-  setValue('field-hypothese-contre', patient.hypotheseContre || '');
+  fillHypothesesSeriesIntoForm(patient.clinicalDetails?.hypothesesSeries || [], {
+    diag: patient.hypotheseDiag || '',
+    pour: patient.hypothesePour || '',
+    contre: patient.hypotheseContre || '',
+  });
   setValue('field-obs-medicale', patient.observationMedicale || patient.obs_medicale || '');
 
   const d = patient.clinicalDetails || {};
@@ -911,6 +923,7 @@ function collectPatientFromForm(): PatientRecord {
   const visMode = (getValue('field-visibility-mode') || 'private') as ShareVisibility;
   const grpId = visMode === 'group' ? getValue('field-shared-group') : '';
 
+  const formattedHyp = formatHypothesesSeriesStrings(collectHypothesesSeriesFromForm(), existing);
   return {
     ...existing,
     authorLabel: existing.authorLabel || getCurrentAuthorLabel(),
@@ -944,9 +957,9 @@ function collectPatientFromForm(): PatientRecord {
     paracliniqueDemande: getValue('field-paraclinique-demande'),
     paracliniqueAttendus: getValue('field-paraclinique-attendus'),
     traitement: getValue('field-traitement'),
-    hypotheseDiag: getValue('field-hypothese-diag'),
-    hypothesePour: getValue('field-hypothese-pour'),
-    hypotheseContre: getValue('field-hypothese-contre'),
+    hypotheseDiag: formattedHyp.hypotheseDiag,
+    hypothesePour: formattedHyp.hypothesePour,
+    hypotheseContre: formattedHyp.hypotheseContre,
     observationMedicale: obsText,
     clinicalDetails: collectClinicalDetailsFromForm(),
     updatedAt: new Date().toISOString(),
