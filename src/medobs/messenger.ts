@@ -1047,20 +1047,19 @@ export async function shareCurrentPatientInChat(): Promise<void> {
     msgState.toast('Ouvrez une conversation avant de partager un dossier');
     return;
   }
-  const nom = getValue('field-nom');
-  const prenom = getValue('field-prenom');
+  const anonCode = getValue('field-anon-code');
   const age = getValue('field-age');
   const motif = getValue('field-motif');
   const obs = getValue('field-obs-medicale');
 
-  if (!nom && !motif && !obs) {
+  if (!anonCode && !motif && !obs) {
     msgState.toast("Aucun dossier patient ouvert dans l'éditeur");
     return;
   }
 
   await sendMessengerMessage({
     type: 'patient_card',
-    patientName: `${nom} ${prenom}`.trim() || 'Patient',
+    patientName: anonCode || 'Patient anonyme',
     age,
     motif: motif || 'Observation clinique',
     excerpt: obs.slice(0, 600),

@@ -11,6 +11,8 @@ import {
   $input,
   STORAGE_KEYS,
   escapeHtml,
+  generateAnonymousCodeFromId,
+  getAnonymousPatientLabel,
   getCheckedValues,
   getValue,
   parseApiJsonResponse,
@@ -21,12 +23,10 @@ import {
 export const PSYCHIATRIE_SKELETON_TEMPLATE = `L'observation en psychiatrie
 
 Identité :
-- Nom : {{nom}}
-- Prénom : {{prenom}}
+- Référence anonyme : {{anonymousCode}}
 - Age : {{age}}
 - Sexe : {{sexe}}
 - Fratrie : {{fratrie}}
-- Originaire de : {{origine}}
 - Etat civil : {{etatcivil}}
 - NSE : {{nse}}
 - Profession : {{profession}}
@@ -40,12 +40,12 @@ Motif d'hospitalisation :
 ATCD :
 ➡ Personnels :
   • Médicaux : {{atcdMed}}
-  • Chirurgicaux : 
+  • Chirurgicaux : Champ vide
   • Psychiatriques : hospitalisations antérieures et suivi : {{atcdPsy}}
   • Habitudes toxiques : quantité et durée : {{atcdTox}}
   • Gyneco-obstetricaux : si femme : {{atcdGyneco}}
-  • Juridiques : 
-➡ Familiaux : 
+  • Juridiques : Champ vide
+➡ Familiaux : Champ vide
 
 Biographie :
 {{biographie}}
@@ -68,23 +68,31 @@ Examen psychiatrique :
   • {{psyAff}}
 
 Examen physique :
-- Constantes hémodynamiques : {{constantes}}
-- Cardiovasculaire : {{phyCardio}}
-- Pulmonaire : {{phyPulmo}}
-- Neurologique : {{phyNeuro}}
-- Compléments somatiques (État général, Abdomen, Aires ganglionnaires) : {{examenPhy}}
+- Constantes vitales : {{constantes}}
+- État général :
+{{phyGen}}
+- Examen cardiovasculaire :
+{{phyCardio}}
+- Examen pleuropulmonaire :
+{{phyPulmo}}
+- Examen abdominal :
+{{phyAbdo}}
+- Examen neurologique :
+{{phyNeuro}}
+- Aires ganglionnaires :
+{{phyGang}}
 
 Conclusion :
-- Résumé syndromique : 
+- Résumé syndromique : Champ vide
 - Discussion diagnostique : {{hypotheseDiag}}
 - Arguments pour : {{hypothesePour}}
 - Arguments contre : {{hypotheseContre}}
 - Bilans paracliniques : {{paracliniqueDemande}}
 - Résultats attendus : {{paracliniqueAttendus}}
 - Conduite à tenir : {{traitement}}
-- Évolution : 
-- Surveillance : 
-- Pronostic : `;
+- Évolution : Champ vide
+- Surveillance : Champ vide
+- Pronostic : Champ vide`;
 
 export const AI_FEW_SHOT_EXAMPLES = [
   {
@@ -99,20 +107,21 @@ export const AI_FEW_SHOT_EXAMPLES = [
 export const AI_PROMPTS_CONFIG = {
   observation: {
     system: `Tu es un assistant clinicien senior expert en psychiatrie et neurologie.
-Ta mission est de rédiger une observation médicale hospitalière en suivant À LA LETTRE la forme exacte du squelette fourni.
+Ta mission est de rédiger une observation médicale hospitalière anonyme en suivant À LA LETTRE la forme exacte du squelette fourni.
 
 RÈGLES ABSOLUES À RESPECTER :
-1. FORME DU SQUELETTE : Conserve strictement toutes les rubriques dans l'ordre exact du modèle.
-   - ZÉRO INVENTION : N'ajoute aucun fait, antécédent, symptôme, constante ou médicament absent des données fournies. Mets "-" si non renseigné.
-   - EXAMEN PSYCHIATRIQUE : Exprime tout élément normal ou absent en signe négatif ("pas de ...").
+1. FORME DU SQUELETTE & ANONYMAT : Conserve strictement toutes les rubriques dans l'ordre exact du modèle sans aucune donnée nominative, adresse ou contact.
+   - ZÉRO INVENTION D'INFORMATIONS : N'ajoute aucun fait, antécédent, symptôme, constante vitale ou médicament absent des données fournies.
+   - CHAMPS NON RENSEIGNÉS : Mets exactement "Champ vide" si une information à fournir n'est pas renseignée (Identité, Motif, ATCD, Biographie, HDM, Constantes vitales, Examen psychiatrique, Conclusion/Bilans/CAT).
+   - EXAMEN PSYCHIATRIQUE : Exprime tout élément normal ou absent en signe négatif ("pas de ...") uniquement si l'examen psychiatrique est renseigné ; sinon laisse "Champ vide".
 2. HISTOIRE DE LA MALADIE (HDM) :
    - INTERDICTION D'UTILISER DES TERMES MÉDICAUX OU SÉMIOLOGIQUES dans l'HDM ("insomnie", "hallucination", "délire", "anorexie", "apyrétique", etc.). Traduis chaque symptôme en faits concrets observables et paroles rapportées au conditionnel ("aurait...", "disait que...").
    - CHRONOLOGIE : Organise le récit de façon claire et chronologique du début des troubles jusqu'à l'hospitalisation, en intégrant les signes négatifs généraux en langage courant (absence de fièvre, etc.).
    - Inspire-toi fidèlement du style narratif de l'exemple fourni.
 3. RÉSUMÉ SYNDROMIQUE (dans Conclusion) :
-   - Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents.
+   - Rédige un résumé syndromique court, rigoureux et en langage sémiologique précis regroupant les grands syndromes retrouvés et les antécédents s'il y a matière clinique ; sinon laisse "Champ vide".
 4. SORTIE PROPRE : Aucune phrase d'introduction, aucun commentaire, aucune balise markdown \`\`\`.
-5. EXAMENS PHYSIQUES : Rédige appareil par appareil avec des puces incluant les signes négatifs.`,
+5. EXAMENS PHYSIQUES : Rédige appareil par appareil avec des puces (•). Pour tout appareil physique dont aucune anomalie n'est fournie, conserve un examen physique normal bien rédigé avec puces (•) ; n'invente aucune constante vitale manquante (mets "Champ vide" si absente).`,
 
     buildUserPrompt: (formData: Record<string, unknown>, filledSkeleton: string) => {
       const formattedExamples = AI_FEW_SHOT_EXAMPLES.map(
@@ -373,9 +382,9 @@ export function formatVitalSignsSummary(fallbackPatient: Partial<PatientRecord> 
 
 export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecord> | null = null) {
   const f = (id: string, fallback = '') => getValue(id) || fallback;
+  const d = fallbackPatient?.clinicalDetails;
 
-  const nom = f('field-nom', fallbackPatient?.nom || '');
-  const prenom = f('field-prenom', fallbackPatient?.prenom || '');
+  const anonymousCode = f('field-anon-code', getAnonymousPatientLabel(fallbackPatient));
   const age = f('field-age', fallbackPatient?.age || '');
   const sexe = f('field-sexe', fallbackPatient?.sexe || 'M');
   const etatcivil = f('field-etatcivil', fallbackPatient?.etatcivil || '');
@@ -384,24 +393,36 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
   const scolarite = f('field-scolarite', fallbackPatient?.scolarite || '');
   const religion = f('field-religion', fallbackPatient?.religion || '');
   const fratrie = f('field-fratrie', fallbackPatient?.fratrie || '');
-  const origine = f('field-origine', fallbackPatient?.origine || '');
   const nationalite = f('field-nationalite', fallbackPatient?.nationalite || 'Malagasy');
   const motif = f('field-motif', fallbackPatient?.motif || '');
-  const atcdGyneco = sexe === 'F' ? getValue('atcd-gyneco-free') : '';
+  const atcdGyneco = sexe === 'F' ? getValue('atcd-gyneco-free') || d?.atcdGynecoFree || '' : '';
   const biographie = f('field-biographie', fallbackPatient?.biographie || '');
   const hdm = f('field-hdm', fallbackPatient?.hdm || '');
 
   const psyNone = ($input('atcd-psy-none') as HTMLInputElement | null)?.checked;
+  const domPsy = [...getCheckedValues('.atcd-psy-chip'), getValue('atcd-psy-free')].filter(Boolean);
+  const fbPsy = [...(d?.atcdPsyChips || []), d?.atcdPsyFree || ''].filter(Boolean);
   const psy = psyNone
     ? "Pas d'ATCD psychiatrique"
-    : [...getCheckedValues('.atcd-psy-chip'), getValue('atcd-psy-free')].filter(Boolean).join(', ');
+    : domPsy.length
+    ? domPsy.join(', ')
+    : d?.atcdPsyNone
+    ? "Pas d'ATCD psychiatrique"
+    : fbPsy.join(', ');
 
-  const tox = buildDetailedToxSummary();
+  const domTox = buildDetailedToxSummary();
+  const tox = domTox || (d?.atcdToxNone ? 'Aucune habitude toxique signalée.' : d?.atcdToxFree || '');
 
   const medNone = ($input('atcd-med-none') as HTMLInputElement | null)?.checked;
+  const domMed = [...getCheckedValues('.atcd-med-chip'), getValue('atcd-med-free')].filter(Boolean);
+  const fbMed = [...(d?.atcdMedChips || []), d?.atcdMedFree || ''].filter(Boolean);
   const med = medNone
     ? "Pas d'ATCD médical"
-    : [...getCheckedValues('.atcd-med-chip'), getValue('atcd-med-free')].filter(Boolean).join(', ');
+    : domMed.length
+    ? domMed.join(', ')
+    : d?.atcdMedNone
+    ? "Pas d'ATCD médical"
+    : fbMed.join(', ');
 
   const traitement = f('field-traitement', fallbackPatient?.traitement || '');
   const hypotheseDiag = f('field-hypothese-diag', fallbackPatient?.hypotheseDiag || '');
@@ -411,25 +432,36 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
   const paracliniqueAttendus = f('field-paraclinique-attendus', fallbackPatient?.paracliniqueAttendus || '');
 
   const constantes = formatVitalSignsSummary(fallbackPatient);
-  const phyCardio = [...getCheckedValues('.om-cardio-chip'), getValue('om-cardio-free')].filter(Boolean).join(' / ');
-  const phyPulmo = [...getCheckedValues('.om-pulmo-chip'), getValue('om-pulmo-free')].filter(Boolean).join(' / ');
-  const phyNeuro = [...getCheckedValues('.om-neuro-chip'), getValue('om-neuro-free')].filter(Boolean).join(' / ');
-  const examenPhy = [
-    ...getCheckedValues('.om-gen-chip'),
-    getValue('om-gen-free'),
-    ...getCheckedValues('.om-abdo-chip'),
-    getValue('om-abdo-free'),
-    ...getCheckedValues('.om-gang-chip'),
-    getValue('om-gang-free'),
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const mergeSub = (chipSel: string, freeId: string, fbChips?: string[], fbFree?: string): string => {
+    const domItems = [...getCheckedValues(chipSel), getValue(freeId)].filter(Boolean);
+    if (domItems.length > 0) return domItems.join(' / ');
+    return [...(fbChips || []), fbFree || ''].filter(Boolean).join(' / ');
+  };
 
-  const psyPres = [...getCheckedValues('.om-pres-chip'), getValue('om-pres-free')].filter(Boolean).join(', ');
-  const psyInst = [...getCheckedValues('.om-inst-chip'), getValue('om-inst-free')].filter(Boolean).join(', ');
-  const psySoc = getValue('om-soc-free');
-  const psyPens = [...getCheckedValues('.om-pens-chip'), getValue('om-pens-free')].filter(Boolean).join(', ');
-  const psyAff = [...getCheckedValues('.om-aff-chip'), getValue('om-aff-free')].filter(Boolean).join(', ');
+  const phyGen = mergeSub('.om-gen-chip', 'om-gen-free', d?.omGenChips, d?.omGenFree);
+  const phyCardio = mergeSub('.om-cardio-chip', 'om-cardio-free', d?.omCardioChips, d?.omCardioFree);
+  const phyPulmo = mergeSub('.om-pulmo-chip', 'om-pulmo-free', d?.omPulmoChips, d?.omPulmoFree);
+  const phyAbdo = mergeSub('.om-abdo-chip', 'om-abdo-free', d?.omAbdoChips, d?.omAbdoFree);
+  const phyNeuro = mergeSub('.om-neuro-chip', 'om-neuro-free', d?.omNeuroChips, d?.omNeuroFree);
+  const phyGang = mergeSub('.om-gang-chip', 'om-gang-free', d?.omGangChips, d?.omGangFree);
+
+  const psyPres =
+    [...getCheckedValues('.om-pres-chip'), getValue('om-pres-free')].filter(Boolean).join(', ') ||
+    d?.omPresFree ||
+    '';
+  const psyInst =
+    [...getCheckedValues('.om-inst-chip'), getValue('om-inst-free')].filter(Boolean).join(', ') ||
+    d?.omInstFree ||
+    '';
+  const psySoc = getValue('om-soc-free') || d?.omSocFree || '';
+  const psyPens =
+    [...getCheckedValues('.om-pens-chip'), getValue('om-pens-free')].filter(Boolean).join(', ') ||
+    d?.omPensFree ||
+    '';
+  const psyAff =
+    [...getCheckedValues('.om-aff-chip'), getValue('om-aff-free')].filter(Boolean).join(', ') ||
+    d?.omAffFree ||
+    '';
 
   const formZoneValues = collectCustomZoneValues();
   const customZoneValues = {
@@ -438,8 +470,7 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
   };
 
   return {
-    nom,
-    prenom,
+    anonymousCode,
     age,
     sexe,
     etatcivil,
@@ -448,7 +479,6 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
     scolarite,
     religion,
     fratrie,
-    origine,
     nationalite,
     motif,
     biographie,
@@ -458,10 +488,12 @@ export function collectFormDataForSkeleton(fallbackPatient: Partial<PatientRecor
     atcdMed: med,
     atcdGyneco,
     constantes,
+    phyGen,
     phyCardio,
     phyPulmo,
+    phyAbdo,
     phyNeuro,
-    examenPhy,
+    phyGang,
     psyPres,
     psyInst,
     psySoc,
@@ -505,9 +537,54 @@ function formatCustomZonesForPlacement(
   return blocks;
 }
 
+const NORMAL_PHYSICAL_EXAM_BULLETS = {
+  gen: [
+    'Bon état général conservé, apyrétique.',
+    'Absence de signes de déshydratation, de dénutrition ou de détresse vitale.',
+  ],
+  cardio: [
+    'Bruits du cœur (B1, B2) réguliers, bien frappés, sans souffle ni bruit surajouté.',
+    "Pouls périphériques perçus et symétriques, temps de recoloration cutanée < 3 secondes.",
+    "Absence de turgescence jugulaire, de cyanose et d'œdèmes des membres inférieurs.",
+  ],
+  pulmo: [
+    'Thorax symétrique avec ampliation thoracique normale et régulière.',
+    'Murmure vésiculaire bien perçu et symétrique aux deux champs pulmonaires, sans râles ni sibilants.',
+  ],
+  abdo: [
+    'Abdomen souple, dépressible et indolore à la palpation.',
+    "Absence de défense, de contracture, de masse palpable ou d'hépatosplénomégalie.",
+  ],
+  neuro: [
+    'Patient conscient, vigilant, score de Glasgow à 15/15 (E4V5M6).',
+    'Paires crâniennes (I à XII) intactes ; pupilles égales et réactives à la lumière.',
+    'Force musculaire conservée et symétrique aux 4 membres (5/5 MRC), tonus normal.',
+    'Réflexes ostéotendineux présents et symétriques ; réflexe cutané plantaire en flexion (Babinski absent).',
+    'Sensibilité, coordination et marche normales (signe de Romberg négatif), sans syndrome méningé.',
+  ],
+  gang: [
+    "Aires ganglionnaires cervicales, sus-claviculaires, axillaires et inguinales libres, sans adénopathie palpable.",
+  ],
+};
+
+function formatExamSubsystemBullets(rawValue: string, normalBullets: string[]): string[] {
+  const cleaned = (rawValue || '').trim();
+  if (!cleaned) {
+    return normalBullets.map((line) => `  • ${line}`);
+  }
+  const parts = cleaned
+    .split(/\s*\/\s*|\r?\n/)
+    .map((item) => item.replace(/^[\s•-]+/, '').trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return normalBullets.map((line) => `  • ${line}`);
+  }
+  return parts.map((line) => `  • ${line}`);
+}
+
 export function buildStrictObservationDraft(data: ReturnType<typeof collectFormDataForSkeleton>): string {
   const cfg = getUserObservationSettings();
-  const emptyMarker = cfg.includeEmptyHyphens ? '-' : '';
+  const emptyMarker = cfg.includeEmptyHyphens ? 'Champ vide' : '';
   const f = (v: string) => (v && String(v).trim() ? String(v).trim() : emptyMarker);
   const zoneValues = data.customZoneValues || {};
 
@@ -517,12 +594,10 @@ export function buildStrictObservationDraft(data: ReturnType<typeof collectFormD
     if (key === 'identite') {
       const lines = [
         heading,
-        `- Nom : ${f(data.nom)}`,
-        `- Prénom : ${f(data.prenom)}`,
+        `- Référence anonyme : ${f(data.anonymousCode)}`,
         `- Age : ${f(data.age)}`,
         `- Sexe : ${f(data.sexe)}`,
         `- Fratrie : ${f(data.fratrie)}`,
-        `- Originaire de : ${f(data.origine)}`,
         `- Etat civil : ${f(data.etatcivil)}`,
         `- NSE : ${f(data.nse)}`,
         `- Profession : ${f(data.profession)}`,
@@ -543,12 +618,12 @@ export function buildStrictObservationDraft(data: ReturnType<typeof collectFormD
         heading,
         '➡ Personnels :',
         `  • Médicaux : ${f(data.atcdMed)}`,
-        '  • Chirurgicaux : ',
+        `  • Chirurgicaux : ${emptyMarker}`,
         `  • Psychiatriques : hospitalisations antérieures et suivi : ${f(data.atcdPsy)}`,
         `  • Habitudes toxiques : quantité et durée : ${f(data.atcdTox)}`,
         `  • Gyneco-obstetricaux : si femme : ${data.sexe === 'F' ? f(data.atcdGyneco) : 'Non applicable'}`,
-        '  • Juridiques : ',
-        '➡ Familiaux : ',
+        `  • Juridiques : ${emptyMarker}`,
+        `➡ Familiaux : ${emptyMarker}`,
         ...formatCustomZonesForPlacement('atcd', zoneValues, emptyMarker),
       ];
       return lines.join('\n');
@@ -587,10 +662,18 @@ export function buildStrictObservationDraft(data: ReturnType<typeof collectFormD
       const lines = [
         heading,
         `- Constantes vitales : ${f(data.constantes)}`,
-        `- Cardiovasculaire : ${f(data.phyCardio)}`,
-        `- Pulmonaire : ${f(data.phyPulmo)}`,
-        `- Neurologique : ${f(data.phyNeuro)}`,
-        `- Compléments somatiques (État général, Abdomen, Aires ganglionnaires) : ${f(data.examenPhy)}`,
+        '- État général :',
+        ...formatExamSubsystemBullets(data.phyGen, NORMAL_PHYSICAL_EXAM_BULLETS.gen),
+        '- Examen cardiovasculaire :',
+        ...formatExamSubsystemBullets(data.phyCardio, NORMAL_PHYSICAL_EXAM_BULLETS.cardio),
+        '- Examen pleuropulmonaire :',
+        ...formatExamSubsystemBullets(data.phyPulmo, NORMAL_PHYSICAL_EXAM_BULLETS.pulmo),
+        '- Examen abdominal :',
+        ...formatExamSubsystemBullets(data.phyAbdo, NORMAL_PHYSICAL_EXAM_BULLETS.abdo),
+        '- Examen neurologique :',
+        ...formatExamSubsystemBullets(data.phyNeuro, NORMAL_PHYSICAL_EXAM_BULLETS.neuro),
+        '- Aires ganglionnaires :',
+        ...formatExamSubsystemBullets(data.phyGang, NORMAL_PHYSICAL_EXAM_BULLETS.gang),
         ...formatCustomZonesForPlacement('examen_phy', zoneValues, emptyMarker),
       ];
       return lines.join('\n');
@@ -599,16 +682,16 @@ export function buildStrictObservationDraft(data: ReturnType<typeof collectFormD
     // conclusion
     const lines = [
       heading,
-      '- Résumé syndromique : ',
+      `- Résumé syndromique : ${emptyMarker}`,
       `- Discussion diagnostique : ${f(data.hypotheseDiag)}`,
       `- Arguments pour : ${f(data.hypothesePour)}`,
       `- Arguments contre : ${f(data.hypotheseContre)}`,
       `- Bilans paracliniques : ${f(data.paracliniqueDemande)}`,
       `- Résultats attendus : ${f(data.paracliniqueAttendus)}`,
       `- Conduite à tenir : ${f(data.traitement)}`,
-      '- Évolution : ',
-      '- Surveillance : ',
-      '- Pronostic : ',
+      `- Évolution : ${emptyMarker}`,
+      `- Surveillance : ${emptyMarker}`,
+      `- Pronostic : ${emptyMarker}`,
       ...formatCustomZonesForPlacement('conclusion', zoneValues, emptyMarker),
     ];
     return lines.join('\n');
@@ -998,8 +1081,9 @@ export async function exportToWordDocx(
   customPatient: Partial<PatientRecord> | null = null
 ): Promise<void> {
   let obsContent = customObsText || '';
-  let nom = customPatient?.nom || '';
-  let prenom = customPatient?.prenom || '';
+  let anonCode = customPatient
+    ? getAnonymousPatientLabel(customPatient)
+    : getValue('field-anon-code') || generateAnonymousCodeFromId(undefined);
   const cfg = getUserObservationSettings();
   const docTitle = (cfg.observationTitle || 'OBSERVATION CLINIQUE EN PSYCHIATRIE').toUpperCase();
 
@@ -1007,11 +1091,10 @@ export async function exportToWordDocx(
     const currentText = getValue('field-obs-medicale');
     obsContent = currentText || buildObservationFromFormOrPatient();
     if (!currentText) setValue('field-obs-medicale', obsContent);
-    nom = getValue('field-nom') || 'Patient';
-    prenom = getValue('field-prenom');
+    anonCode = getValue('field-anon-code') || anonCode || 'Patient';
   }
 
-  const safeBase = `Observation_${(nom || 'Patient').replace(/\s+/g, '_')}_${(prenom || '').replace(/\s+/g, '_')}`.replace(
+  const safeBase = `Observation_${(anonCode || 'Patient').replace(/[^A-Za-z0-9_-]+/g, '_')}`.replace(
     /_+$/,
     ''
   );

@@ -141,6 +141,8 @@ import {
   STORAGE_KEYS,
   escapeHtml,
   formatDateFr,
+  generateAnonymousCodeFromId,
+  getAnonymousPatientLabel,
   getCheckedValues,
   getTodayDateKey,
   getValue,
@@ -163,7 +165,7 @@ const DEFAULT_TEMPLATES: Omit<UserTemplate, 'id' | 'ownerUid' | 'updatedAt'>[] =
     sharedGroupId: '',
     sharedGroupName: '',
     memberIds: [],
-    content: `Patient(e) {{NOM}} {{PRENOM}}, âgé(e) de {{AGE}}, hospitalisé(e) en {{SALLE}} / {{LIT}} pour : {{MOTIF}}.
+    content: `Patient(e) anonyme ({{CODE}}), âgé(e) de {{AGE}}, hospitalisé(e) en {{SALLE}} / {{LIT}} pour : {{MOTIF}}.
 - Présentation et contact : à préciser.
 - Conduites instinctuelles : sommeil, appétit, sphincters.
 - Fonctions supérieures et pensée : orientation, cours, thème délirant, hallucinations, insight.
@@ -323,8 +325,9 @@ function getVisibilityMeta(vis: ShareVisibility, groupName = ''): {
 function createEmptyPatient(): PatientRecord {
   const uid = getActiveUserId();
   const sched = getActiveStageSchedule();
+  const id = 'pat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
   return {
-    id: 'pat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    id,
     ownerId: uid !== 'local_user' ? uid : undefined,
     authorLabel: getCurrentAuthorLabel(),
     memberIds: [],
@@ -336,6 +339,7 @@ function createEmptyPatient(): PatientRecord {
     patientStatus: 'hospitalise',
     statusDate: '',
     statusNote: '',
+    anonymousCode: generateAnonymousCodeFromId(id),
     nom: '',
     prenom: '',
     age: '',
@@ -595,8 +599,7 @@ function setCheckboxGroup(selector: string, values: string[] = []): void {
 
 function resetAllClinicalInputs(): void {
   const textIds = [
-    'field-nom',
-    'field-prenom',
+    'field-anon-code',
     'field-age',
     'field-etatcivil',
     'field-profession',
@@ -604,7 +607,6 @@ function resetAllClinicalInputs(): void {
     'field-scolarite',
     'field-religion',
     'field-fratrie',
-    'field-origine',
     'field-salle',
     'field-lit',
     'field-status-date',
@@ -757,8 +759,7 @@ function collectClinicalDetailsFromForm(): PatientClinicalDetails {
 export function fillFormFromPatient(patient: PatientRecord): void {
   resetAllClinicalInputs();
 
-  setValue('field-nom', patient.nom || '');
-  setValue('field-prenom', patient.prenom || '');
+  setValue('field-anon-code', patient.anonymousCode || generateAnonymousCodeFromId(patient.id));
   setValue('field-age', patient.age || '');
   setValue('field-sexe', patient.sexe || 'M');
   setValue('field-etatcivil', patient.etatcivil || '');
@@ -767,7 +768,6 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   setValue('field-scolarite', patient.scolarite || '');
   setValue('field-religion', patient.religion || '');
   setValue('field-fratrie', patient.fratrie || '');
-  setValue('field-origine', patient.origine || '');
   setValue('field-nationalite', patient.nationalite || 'Malagasy');
   setValue('field-salle', patient.salle || '');
   setValue('field-lit', patient.lit || '');
@@ -859,9 +859,9 @@ export function fillFormFromPatient(patient: PatientRecord): void {
   toggleToxDetails();
   toggleGynecoBlock();
 
-  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Nouveau Patient';
+  const anonLabel = getAnonymousPatientLabel(patient);
   const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
-  setText('display-patient-name', fullName);
+  setText('display-patient-name', anonLabel);
   setText(
     'display-patient-info',
     [
@@ -923,8 +923,9 @@ function collectPatientFromForm(): PatientRecord {
     patientStatus: statusVal,
     statusDate,
     statusNote,
-    nom: getValue('field-nom'),
-    prenom: getValue('field-prenom'),
+    anonymousCode: getValue('field-anon-code') || existing.anonymousCode || generateAnonymousCodeFromId(existing.id),
+    nom: '',
+    prenom: '',
     age: getValue('field-age'),
     sexe: getValue('field-sexe') || 'M',
     etatcivil: getValue('field-etatcivil'),
@@ -933,7 +934,7 @@ function collectPatientFromForm(): PatientRecord {
     scolarite: getValue('field-scolarite'),
     religion: getValue('field-religion'),
     fratrie: getValue('field-fratrie'),
-    origine: getValue('field-origine'),
+    origine: '',
     nationalite: getValue('field-nationalite') || 'Malagasy',
     salle: getValue('field-salle'),
     lit: getValue('field-lit'),
@@ -1248,9 +1249,9 @@ export async function saveCurrentPatient(silent = false): Promise<PatientRecord>
   state.currentPatientId = collected.id;
   await upsertAndSavePatient(collected);
 
-  const fullName = `${collected.nom || ''} ${collected.prenom || ''}`.trim() || 'Nouveau Patient';
+  const anonLabel = getAnonymousPatientLabel(collected);
   const outcomeMeta = getPatientStatusMeta(collected.patientStatus);
-  setText('display-patient-name', fullName);
+  setText('display-patient-name', anonLabel);
   setText(
     'display-patient-info',
     [
@@ -1435,10 +1436,10 @@ export function jumpToTodayEvolution(): void {
 
 export function refreshPresentationTab(): void {
   const patient = state.patients.find((p) => p.id === state.currentPatientId) || collectPatientFromForm();
-  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient sans nom';
+  const anonLabel = getAnonymousPatientLabel(patient);
   const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
 
-  setText('pres-patient-title', fullName);
+  setText('pres-patient-title', anonLabel);
   setText(
     'pres-patient-meta',
     [
@@ -1712,7 +1713,8 @@ export function renderPatientsList(): void {
     if (!queryText) return true;
     const outcomeMeta = getPatientStatusMeta(statusVal);
     const stageName = getStageDisplayName(pStage, p.stageSubPole);
-    const hay = `${p.nom || ''} ${p.prenom || ''} ${p.motif || ''} ${p.age || ''} ${p.salle || ''} ${p.lit || ''} ${outcomeMeta.label} ${p.statusNote || ''} ${stageName}`.toLowerCase();
+    const anonLabel = getAnonymousPatientLabel(p);
+    const hay = `${p.anonymousCode || ''} ${anonLabel} ${p.motif || ''} ${p.age || ''} ${p.salle || ''} ${p.lit || ''} ${outcomeMeta.label} ${p.statusNote || ''} ${stageName}`.toLowerCase();
     return hay.includes(queryText);
   });
 
@@ -1728,7 +1730,7 @@ export function renderPatientsList(): void {
 
   container.innerHTML = filtered
     .map((p) => {
-      const fullName = `${p.nom || ''} ${p.prenom || ''}`.trim() || 'Patient sans nom';
+      const fullName = getAnonymousPatientLabel(p);
       const isPendingDelete = state.pendingDeletePatientId === p.id;
       const outcomeMeta = getPatientStatusMeta(p.patientStatus);
       const patStage = getPatientStageId(p);
@@ -1958,9 +1960,9 @@ export function openRecordsManager(patientId: string): void {
   setHidden('records-manager-panel', false);
   setHidden('mgr-evo-edit-box', true);
 
-  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient';
+  const anonLabel = getAnonymousPatientLabel(patient);
   const outcomeMeta = getPatientStatusMeta(patient.patientStatus);
-  setText('mgr-patient-title', `Gestion — ${fullName}`);
+  setText('mgr-patient-title', `Gestion — ${anonLabel}`);
   setText(
     'mgr-patient-meta',
     [outcomeMeta.label, patient.age, patient.salle, patient.lit, patient.motif].filter(Boolean).join(' · ')
@@ -2599,13 +2601,15 @@ export function applySelectedUserTemplate(targetTextareaId = 'field-obs-medicale
   const tpl = state.userTemplates.find((t) => t.id === tplId);
   if (!tpl) return;
 
+  const anonCode = getValue('field-anon-code') || 'Patient anonyme';
   const filled = tpl.content
-    .replace(/\{\{NOM\}\}/gi, getValue('field-nom') || '-')
-    .replace(/\{\{PRENOM\}\}/gi, getValue('field-prenom') || '-')
-    .replace(/\{\{AGE\}\}/gi, getValue('field-age') || '-')
-    .replace(/\{\{MOTIF\}\}/gi, getValue('field-motif') || '-')
-    .replace(/\{\{SALLE\}\}/gi, getValue('field-salle') || '-')
-    .replace(/\{\{LIT\}\}/gi, getValue('field-lit') || '-');
+    .replace(/\{\{CODE\}\}/gi, anonCode)
+    .replace(/\{\{NOM\}\}/gi, anonCode)
+    .replace(/\{\{PRENOM\}\}/gi, '')
+    .replace(/\{\{AGE\}\}/gi, getValue('field-age') || 'Champ vide')
+    .replace(/\{\{MOTIF\}\}/gi, getValue('field-motif') || 'Champ vide')
+    .replace(/\{\{SALLE\}\}/gi, getValue('field-salle') || 'Champ vide')
+    .replace(/\{\{LIT\}\}/gi, getValue('field-lit') || 'Champ vide');
 
   const targetId =
     tpl.category === 'evo'

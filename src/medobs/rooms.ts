@@ -5,6 +5,8 @@ import {
   $,
   $input,
   escapeHtml,
+  generateAnonymousCodeFromId,
+  getAnonymousPatientLabel,
   getTodayDateKey,
   getValue,
   isEvolutionValidatedOnDate,
@@ -283,8 +285,9 @@ export function renderRoomsView(): void {
           if (filter === 'pending' && isValidated) return '';
           if (filter === 'done' && !isValidated) return '';
 
+          const anonLabel = patient ? getAnonymousPatientLabel(patient) : '';
           const labelText =
-            `${room.name} ${bed.name} ${patient ? `${patient.nom || ''} ${patient.prenom || ''} ${patient.motif || ''}` : 'libre'}`.toLowerCase();
+            `${room.name} ${bed.name} ${patient ? `${anonLabel} ${patient.motif || ''}` : 'libre'}`.toLowerCase();
           if (search && !labelText.includes(search)) return '';
 
           const isSelected = ctx!.getSelectedRoomId() === room.id && ctx!.getSelectedBedId() === bed.id;
@@ -313,7 +316,7 @@ export function renderRoomsView(): void {
                   <div class="text-[11px] text-slate-600 truncate mt-0.5">
                     ${
                       patient
-                        ? escapeHtml(`${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient sans nom')
+                        ? escapeHtml(anonLabel)
                         : "<span class='italic text-slate-400'>Lit libre — Rédaction</span>"
                     }
                   </div>
@@ -420,7 +423,7 @@ export function renderSelectedBedDetail(): void {
           .getPatients()
           .map(
             (p) =>
-              `<option value="${escapeHtml(p.id)}">${escapeHtml(`${p.nom || ''} ${p.prenom || ''}`.trim() || 'Patient')} (${escapeHtml(p.motif || 'Sans motif')})</option>`
+              `<option value="${escapeHtml(p.id)}">${escapeHtml(getAnonymousPatientLabel(p))} (${escapeHtml(p.motif || 'Sans motif')})</option>`
           )
           .join('');
     }
@@ -431,8 +434,8 @@ export function renderSelectedBedDetail(): void {
   setHidden('room-detail-panel', false);
   ctx.setCurrentPatientId(patient.id);
 
-  const fullName = `${patient.nom || ''} ${patient.prenom || ''}`.trim() || 'Patient';
-  setText('room-ws-title', `${fullName} (${patient.age || '?'}, ${patient.sexe || '?'})`);
+  const anonLabel = getAnonymousPatientLabel(patient);
+  setText('room-ws-title', `${anonLabel} (${patient.age || '?'}, ${patient.sexe || '?'})`);
   setText('room-ws-motif', patient.motif || 'Motif non précisé');
   setValue('room-ws-salle', patient.salle || room.name);
   setValue('room-ws-lit', patient.lit || bed.name);
@@ -496,8 +499,7 @@ export function prefillExistingPatientForBed(): void {
   const p = ctx.getPatients().find((item) => item.id === pid);
   if (!p) return;
 
-  setValue('free-bed-nom', p.nom || '');
-  setValue('free-bed-prenom', p.prenom || '');
+  setValue('free-bed-anon-code', p.anonymousCode || getAnonymousPatientLabel(p));
   setValue('free-bed-age', p.age || '');
   setValue('free-bed-sexe', p.sexe || 'M');
   setValue('free-bed-motif', p.motif || '');
@@ -512,8 +514,7 @@ export async function saveBedDraftPatient(openFullAfter = false): Promise<void> 
   const bed = room?.beds?.find((b) => b.id === ctx!.getSelectedBedId()) || room?.beds?.[0];
   const existingId = getValue('free-bed-existing-patient');
 
-  const nom = getValue('free-bed-nom');
-  const prenom = getValue('free-bed-prenom');
+  const anonCodeInput = getValue('free-bed-anon-code');
   const age = getValue('free-bed-age');
   const sexe = getValue('free-bed-sexe') || 'M';
   const motif = getValue('free-bed-motif');
@@ -523,8 +524,10 @@ export async function saveBedDraftPatient(openFullAfter = false): Promise<void> 
   const existing = existingId ? ctx.getPatients().find((p) => p.id === existingId) : null;
   const patient: PatientRecord = existing ? { ...existing } : ctx.createEmptyPatient();
 
-  patient.nom = nom || patient.nom;
-  patient.prenom = prenom || patient.prenom;
+  patient.anonymousCode = anonCodeInput || patient.anonymousCode || generateAnonymousCodeFromId(patient.id);
+  patient.nom = '';
+  patient.prenom = '';
+  patient.origine = '';
   patient.age = age || patient.age;
   patient.sexe = sexe;
   patient.motif = motif || patient.motif;
@@ -538,7 +541,7 @@ export async function saveBedDraftPatient(openFullAfter = false): Promise<void> 
 
   ctx.setCurrentPatientId(patient.id);
   await ctx.upsertAndSavePatient(patient);
-  showToast('Dossier enregistré sur le lit');
+  showToast('Dossier anonyme enregistré sur le lit');
 
   if (openFullAfter) {
     ctx.openPatientEditor(patient.id, 'obs');
@@ -560,8 +563,10 @@ export async function openFullFormForSelectedBed(): Promise<void> {
   const patient = ctx.createEmptyPatient();
   patient.salle = room?.name || '';
   patient.lit = bed?.name || '';
-  patient.nom = getValue('free-bed-nom');
-  patient.prenom = getValue('free-bed-prenom');
+  patient.anonymousCode = getValue('free-bed-anon-code') || patient.anonymousCode || generateAnonymousCodeFromId(patient.id);
+  patient.nom = '';
+  patient.prenom = '';
+  patient.origine = '';
   patient.age = getValue('free-bed-age');
   patient.sexe = getValue('free-bed-sexe') || 'M';
   patient.motif = getValue('free-bed-motif');

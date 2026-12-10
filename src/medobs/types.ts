@@ -276,8 +276,9 @@ export interface PatientRecord {
   patientStatus?: PatientOutcomeStatus;
   statusDate?: string;
   statusNote?: string;
-  nom: string;
-  prenom: string;
+  anonymousCode?: string;
+  nom?: string;
+  prenom?: string;
   age: string;
   sexe: string;
   etatcivil: string;
@@ -286,7 +287,7 @@ export interface PatientRecord {
   scolarite: string;
   religion: string;
   fratrie: string;
-  origine: string;
+  origine?: string;
   nationalite: string;
   salle: string;
   lit: string;

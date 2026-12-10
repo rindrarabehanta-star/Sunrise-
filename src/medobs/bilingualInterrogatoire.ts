@@ -505,8 +505,53 @@ export function setBilingualActiveTab(tab: 'texte' | 'vocale'): void {
   renderBilingualInterrogatoire();
 }
 
+function syncDraftInputsBeforeInject(): void {
+  const quickEl = $input('obs-quick-bilingual-draft');
+  if (quickEl) {
+    const val = quickEl.value;
+    if (val !== runtime.data.brouillonLibre) {
+      runtime.data.brouillonLibre = val;
+      runtime.data.hdm.brouillonTexte = val;
+      runtime.data.hdm.texteCorrige = val;
+    } else if (!runtime.data.hdm.texteCorrige.trim() && val.trim()) {
+      runtime.data.hdm.texteCorrige = val;
+    }
+  }
+  const motifField = getValue('field-motif').trim();
+  if (!runtime.data.motifEntree.trim() && motifField) {
+    runtime.data.motifEntree = motifField;
+  }
+}
+
 export function injectQuickDraftDirectly(): void {
+  syncDraftInputsBeforeInject();
   void structureAndInject(false);
+}
+
+export async function injectQuickDraftWithAI(): Promise<void> {
+  syncDraftInputsBeforeInject();
+  const correctedHdm =
+    runtime.data.hdm.texteCorrige.trim() || buildLocalCorrectedDraft();
+  const validatedAtcds = runtime.data.antecedents.filter((a) => a.statut === 'valide');
+  const validNotes = runtime.data.notesHorsCadre
+    .filter((n) => n.categorieTri === 'note_secondaire' && n.valide)
+    .map((n) => n.texte);
+
+  if (
+    !correctedHdm &&
+    !validatedAtcds.length &&
+    !validNotes.length &&
+    !runtime.data.motifEntree.trim()
+  ) {
+    showToast("Saisissez d'abord des notes dans le brouillon libre");
+    return;
+  }
+
+  showToast('Injection structurée par IA en cours...');
+  await structureAndInject(true);
+  if (runtime.aiErrorMessage) {
+    showToast(runtime.aiErrorMessage);
+  }
 }
 
 function appendToBrouillon(snippet: string): void {
@@ -2279,6 +2324,7 @@ export function initBilingualInterrogatoireModule(opts?: {
       quickDraft.addEventListener('input', () => {
         runtime.data.brouillonLibre = quickDraft.value;
         runtime.data.hdm.brouillonTexte = quickDraft.value;
+        runtime.data.hdm.texteCorrige = quickDraft.value;
         runtime.data.updatedAt = new Date().toISOString();
         const innerBrouillon = $input('bilingual-brouillon-libre');
         if (innerBrouillon && innerBrouillon.value !== quickDraft.value) {

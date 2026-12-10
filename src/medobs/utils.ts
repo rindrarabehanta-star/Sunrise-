@@ -47,6 +47,22 @@ export function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+export function generateAnonymousCodeFromId(id?: string): string {
+  const clean = String(id || '').replace(/[^a-zA-Z0-9]/g, '');
+  const suffix = (clean.slice(-4) || Math.random().toString(36).slice(2, 6)).toUpperCase();
+  return `PAT-${suffix}`;
+}
+
+export function getAnonymousPatientLabel(
+  patient: { id?: string; anonymousCode?: string } | null | undefined
+): string {
+  if (!patient) return 'Patient anonyme';
+  const custom = String(patient.anonymousCode || '').trim();
+  if (custom) return custom;
+  if (patient.id) return `Patient ${generateAnonymousCodeFromId(patient.id)}`;
+  return 'Patient anonyme';
+}
+
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   try {
     if (!raw) return fallback;
