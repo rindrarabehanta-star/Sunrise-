@@ -38,6 +38,12 @@ import type {
   StudentOrigin,
 } from './types';
 import { $, $input, escapeHtml, getValue, parseApiJsonResponse, setValue, showToast } from './utils';
+import {
+  LiveAudioTranslationSession,
+  type LiveTransportStatus,
+  preprocessAudioBlobToStandardWav,
+  speakTranslatedTextWithFallback,
+} from './audioPipeline';
 
 interface SpeechRecognitionResultAlternativeLike {
   transcript: string;
@@ -105,6 +111,7 @@ interface VoiceTranscriptSegment {
 interface EphemeralVoiceCapture {
   id: string;
   blob: Blob;
+  aiBlob?: Blob;
   url: string;
   mimeType: string;
   durationSec: number;
@@ -113,6 +120,9 @@ interface EphemeralVoiceCapture {
   frenchTranslation: string;
   clinicalSummaryFr: string;
   detectedLanguage?: string;
+  preprocessed?: boolean;
+  appliedGainDb?: number;
+  importedFileName?: string;
   segments?: VoiceTranscriptSegment[];
   ambiguities?: string[];
   hasUncertainty?: boolean;
@@ -143,6 +153,18 @@ interface VoiceBufferState {
   speechRecognition: SpeechRecognitionLike | null;
   liveBrowserTranscript: string;
   directDictationActive: boolean;
+  classicMeterCtx: AudioContext | null;
+  classicMeterTimer?: ReturnType<typeof setInterval>;
+  liveSession: LiveAudioTranslationSession | null;
+  liveStatus: LiveTransportStatus;
+  liveStatusDetail: string;
+  liveLevel01: number;
+  liveDb: number;
+  liveVadActive: boolean;
+  liveInterimInput: string;
+  liveSourceLines: string[];
+  liveTranslatedLines: string[];
+  liveLastError: string;
 }
 
 interface BilingualCloudBridge {
@@ -181,20 +203,54 @@ interface BilingualModuleRuntimeState {
   taskMsgDrafts: Record<string, string>;
   openChatTaskIds: Set<string>;
   sendingMsgTaskIds: Set<string>;
-  voiceLanguageMode: 'auto' | 'mg' | 'fr';
+  voiceMode: 'classic' | 'live';
+  voiceLanguageMode: 'auto' | 'mg' | 'fr' | 'en';
+  voiceTargetLanguage: 'fr' | 'mg' | 'en';
+  liveVoiceOutput: boolean;
   onPatientSavedCallback?: (() => void) | null;
 }
 
 const VOICE_LANG_STORAGE_KEY = 'medobs_voice_lang_mode';
+const VOICE_TARGET_LANG_STORAGE_KEY = 'medobs_voice_target_lang';
+const VOICE_MODE_STORAGE_KEY = 'medobs_voice_op_mode';
+const VOICE_TTS_STORAGE_KEY = 'medobs_voice_live_tts';
 
-function loadSavedVoiceLanguageMode(): 'auto' | 'mg' | 'fr' {
+function loadSavedVoiceLanguageMode(): 'auto' | 'mg' | 'fr' | 'en' {
   try {
     const raw = localStorage.getItem(VOICE_LANG_STORAGE_KEY);
-    if (raw === 'mg' || raw === 'fr' || raw === 'auto') return raw;
+    if (raw === 'mg' || raw === 'fr' || raw === 'en' || raw === 'auto') return raw;
   } catch {
     // ignore storage errors
   }
   return 'auto';
+}
+
+function loadSavedVoiceTargetLanguage(): 'fr' | 'mg' | 'en' {
+  try {
+    const raw = localStorage.getItem(VOICE_TARGET_LANG_STORAGE_KEY);
+    if (raw === 'mg' || raw === 'en' || raw === 'fr') return raw;
+  } catch {
+    // ignore
+  }
+  return 'fr';
+}
+
+function loadSavedVoiceMode(): 'classic' | 'live' {
+  try {
+    const raw = localStorage.getItem(VOICE_MODE_STORAGE_KEY);
+    if (raw === 'live' || raw === 'classic') return raw;
+  } catch {
+    // ignore
+  }
+  return 'classic';
+}
+
+function loadSavedVoiceTts(): boolean {
+  try {
+    return localStorage.getItem(VOICE_TTS_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 export function createEmptyInterrogatoireData(): InterrogatoireBilingueData {
@@ -237,7 +293,10 @@ const runtime: BilingualModuleRuntimeState = {
   taskMsgDrafts: {},
   openChatTaskIds: new Set(),
   sendingMsgTaskIds: new Set(),
+  voiceMode: loadSavedVoiceMode(),
   voiceLanguageMode: loadSavedVoiceLanguageMode(),
+  voiceTargetLanguage: loadSavedVoiceTargetLanguage(),
+  liveVoiceOutput: loadSavedVoiceTts(),
   onPatientSavedCallback: null,
 };
 
@@ -434,6 +493,17 @@ const voiceBuffer: VoiceBufferState = {
   speechRecognition: null,
   liveBrowserTranscript: '',
   directDictationActive: false,
+  classicMeterCtx: null,
+  liveSession: null,
+  liveStatus: 'stopped',
+  liveStatusDetail: '',
+  liveLevel01: 0,
+  liveDb: -60,
+  liveVadActive: false,
+  liveInterimInput: '',
+  liveSourceLines: [],
+  liveTranslatedLines: [],
+  liveLastError: '',
 };
 
 let lifecycleBound = false;
@@ -570,10 +640,89 @@ function appendToBrouillon(snippet: string): void {
 export function hasPendingVoiceData(): boolean {
   return (
     voiceBuffer.isRecording ||
+    Boolean(voiceBuffer.liveSession) ||
+    voiceBuffer.liveTranslatedLines.length > 0 ||
     voiceBuffer.captures.length > 0 ||
     voiceBuffer.chunks.length > 0 ||
     Boolean(voiceBuffer.mediaStream)
   );
+}
+
+function stopClassicVumeter(): void {
+  if (voiceBuffer.classicMeterTimer) {
+    clearInterval(voiceBuffer.classicMeterTimer);
+    voiceBuffer.classicMeterTimer = undefined;
+  }
+  if (voiceBuffer.classicMeterCtx) {
+    try {
+      void voiceBuffer.classicMeterCtx.close();
+    } catch {
+      // ignore
+    }
+    voiceBuffer.classicMeterCtx = null;
+  }
+  voiceBuffer.liveLevel01 = 0;
+  voiceBuffer.liveDb = -60;
+  voiceBuffer.liveVadActive = false;
+}
+
+function updateLiveVumeterDom(level01: number, db: number, vadActive: boolean): void {
+  voiceBuffer.liveLevel01 = level01;
+  voiceBuffer.liveDb = db;
+  voiceBuffer.liveVadActive = vadActive;
+  const bar = $('bilingual-vumeter-bar');
+  if (bar) {
+    const pct = Math.max(4, Math.min(100, Math.round(level01 * 100)));
+    bar.style.width = `${pct}%`;
+    bar.className = `h-full rounded-full transition-all duration-75 ${
+      level01 > 0.88
+        ? 'bg-rose-500'
+        : vadActive
+        ? 'bg-emerald-500'
+        : 'bg-sky-500'
+    }`;
+  }
+  const label = $('bilingual-vumeter-label');
+  if (label) {
+    label.textContent = `${db} dBFS · ${vadActive ? 'Voix détectée' : 'Calme'}`;
+  }
+  const vadBadge = $('bilingual-vad-badge');
+  if (vadBadge) {
+    vadBadge.textContent = vadActive ? 'VAD : Voix active' : 'VAD : Silence filtré';
+    vadBadge.className = `px-2 py-0.5 rounded-full text-[10px] font-bold ${
+      vadActive ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
+    }`;
+  }
+}
+
+function startClassicVumeter(stream: MediaStream): void {
+  stopClassicVumeter();
+  const w = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const AudioCtx = w.AudioContext || w.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    src.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    voiceBuffer.classicMeterCtx = ctx;
+    voiceBuffer.classicMeterTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      const db = rms > 1e-6 ? Math.max(-60, Math.min(0, Math.round(20 * Math.log10(rms)))) : -60;
+      const lvl = Math.max(0, Math.min(1, (db + 55) / 50));
+      updateLiveVumeterDom(lvl, db, rms >= 0.012);
+    }, 80);
+  } catch {
+    // non-blocking vumeter
+  }
 }
 
 function stopParallelSpeechRecognition(): string {
@@ -595,8 +744,27 @@ function stopParallelSpeechRecognition(): string {
   return captured;
 }
 
+function stopLiveStreamingSession(): void {
+  if (voiceBuffer.liveSession) {
+    try {
+      voiceBuffer.liveSession.stop();
+    } catch {
+      // ignore
+    }
+    voiceBuffer.liveSession = null;
+  }
+  voiceBuffer.liveStatus = 'stopped';
+  voiceBuffer.liveStatusDetail = '';
+  voiceBuffer.liveInterimInput = '';
+  voiceBuffer.liveLevel01 = 0;
+  voiceBuffer.liveDb = -60;
+  voiceBuffer.liveVadActive = false;
+}
+
 function stopMediaStreamTracks(): void {
   stopParallelSpeechRecognition();
+  stopClassicVumeter();
+  stopLiveStreamingSession();
   if (voiceBuffer.timerInterval) {
     clearInterval(voiceBuffer.timerInterval);
     voiceBuffer.timerInterval = undefined;
@@ -635,6 +803,10 @@ export function purgeAllVoiceDataNow(silent = false): void {
     }
   });
   voiceBuffer.captures = [];
+  voiceBuffer.liveSourceLines = [];
+  voiceBuffer.liveTranslatedLines = [];
+  voiceBuffer.liveInterimInput = '';
+  voiceBuffer.liveLastError = '';
   voiceBuffer.lastError = '';
   voiceBuffer.micEnabled = false;
   void clearAllCapturesFromIndexedDB();
@@ -1028,6 +1200,9 @@ function toggleDirectBrowserDictation(): void {
 
 async function startShortRecording(target: 'question' | 'libre'): Promise<void> {
   if (voiceBuffer.isRecording) return;
+  if (voiceBuffer.liveSession) {
+    stopLiveStreamingSession();
+  }
   if (voiceBuffer.directDictationActive) {
     stopParallelSpeechRecognition();
   }
@@ -1036,8 +1211,16 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
 
   voiceBuffer.lastError = '';
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
     voiceBuffer.mediaStream = stream;
+    startClassicVumeter(stream);
 
     const preferredTypes = [
       'audio/webm;codecs=opus',
@@ -1080,7 +1263,7 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
       }
     };
 
-    recorder.onstop = () => {
+    recorder.onstop = async () => {
       const elapsed = voiceBuffer.secondsElapsed;
       const recordedChunks = [...voiceBuffer.chunks];
       const finalMime = recorder.mimeType || mimeType || 'audio/webm';
@@ -1091,11 +1274,11 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         return;
       }
 
-      const blob = new Blob(recordedChunks, { type: finalMime });
-      const url = URL.createObjectURL(blob);
+      const rawBlob = new Blob(recordedChunks, { type: finalMime });
+      const url = URL.createObjectURL(rawBlob);
       const capture: EphemeralVoiceCapture = {
         id: 'voc_' + Date.now(),
-        blob,
+        blob: rawBlob,
         url,
         mimeType: finalMime,
         durationSec: Math.max(1, elapsed),
@@ -1110,8 +1293,16 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
           minute: '2-digit',
         }),
         status: 'transcribing',
+        retryInfo: 'Optimisation audio (16 kHz mono)...',
       };
       voiceBuffer.captures.unshift(capture);
+      renderBilingualInterrogatoire();
+
+      const prep = await preprocessAudioBlobToStandardWav(rawBlob);
+      capture.aiBlob = prep.wavBlob;
+      capture.preprocessed = prep.preprocessed;
+      capture.appliedGainDb = prep.appliedGainDb;
+      capture.retryInfo = 'Transcription & traduction...';
       void saveCaptureToIndexedDB(capture);
       renderBilingualInterrogatoire();
       void transcribeCaptureViaServer(capture);
@@ -1145,6 +1336,49 @@ async function startShortRecording(target: 'question' | 'libre'): Promise<void> 
         : 'Accès micro impossible. Utilisez la saisie texte libre.';
     renderBilingualInterrogatoire();
   }
+}
+
+async function handleImportedAudioFile(file: File): Promise<void> {
+  if (!file) return;
+  if (file.size > 15 * 1024 * 1024) {
+    voiceBuffer.lastError = 'Fichier audio trop volumineux (max 15 Mo).';
+    renderBilingualInterrogatoire();
+    return;
+  }
+
+  voiceBuffer.lastError = '';
+  const rawUrl = URL.createObjectURL(file);
+  const capture: EphemeralVoiceCapture = {
+    id: 'voc_file_' + Date.now(),
+    blob: file,
+    url: rawUrl,
+    mimeType: file.type || 'audio/wav',
+    durationSec: 1,
+    questionId: runtime.selectedQuestionId || undefined,
+    importedFileName: file.name,
+    rawTranscript: '',
+    frenchTranslation: '',
+    clinicalSummaryFr: '',
+    createdAtLabel: new Date().toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    status: 'transcribing',
+    retryInfo: 'Normalisation fichier (16 kHz, passe-haut 90 Hz)...',
+  };
+
+  voiceBuffer.captures.unshift(capture);
+  renderBilingualInterrogatoire();
+
+  const prep = await preprocessAudioBlobToStandardWav(file);
+  capture.aiBlob = prep.wavBlob;
+  capture.preprocessed = prep.preprocessed;
+  capture.appliedGainDb = prep.appliedGainDb;
+  capture.durationSec = prep.durationSec;
+  capture.retryInfo = 'Transcription & traduction...';
+  void saveCaptureToIndexedDB(capture);
+  renderBilingualInterrogatoire();
+  void transcribeCaptureViaServer(capture);
 }
 
 function stopMediaStreamTracksAndGetSpeech(): string {
@@ -1232,8 +1466,9 @@ function computeCaptureHasUncertainty(cap: EphemeralVoiceCapture): boolean {
   );
 }
 
-async function transcribeCaptureViaGroq(
-  capture: EphemeralVoiceCapture,
+async function transcribeBlobViaGroq(
+  blob: Blob,
+  mimeType: string,
   apiKey: string
 ): Promise<{
   rawTranscript: string;
@@ -1243,20 +1478,22 @@ async function transcribeCaptureViaGroq(
   ambiguities: string[];
   hasUncertainty: boolean;
 }> {
-  const ext = capture.mimeType.includes('mp4')
+  const ext = mimeType.includes('wav')
+    ? 'wav'
+    : mimeType.includes('mp4')
     ? 'mp4'
-    : capture.mimeType.includes('ogg')
+    : mimeType.includes('ogg')
     ? 'ogg'
     : 'webm';
   const fd = new FormData();
-  fd.append('file', capture.blob, `audio.${ext}`);
+  fd.append('file', blob, `audio.${ext}`);
   fd.append('model', 'whisper-large-v3-turbo');
   fd.append(
     'prompt',
     'Consultation médicale à Madagascar en malgache (teny gasy, alphabet latin) et français. Exemples : Salama tompoko, Salama daholo, Marary ny lohako, Tsy mahita tory, Fanaviana, Kohaka.'
   );
-  if (runtime.voiceLanguageMode === 'fr') {
-    fd.append('language', 'fr');
+  if (runtime.voiceLanguageMode === 'fr' || runtime.voiceLanguageMode === 'en') {
+    fd.append('language', runtime.voiceLanguageMode);
   }
 
   const resp = await fetchWithTransientRetry('https://api.groq.com/openai/v1/audio/transcriptions', {
@@ -1274,10 +1511,16 @@ async function transcribeCaptureViaGroq(
   let clinicalSummaryFr = rawTranscript;
   let segments: VoiceTranscriptSegment[] = [];
   let ambiguities: string[] = [];
+  const targetLabel =
+    runtime.voiceTargetLanguage === 'mg'
+      ? 'malgache (teny gasy, alphabet latin)'
+      : runtime.voiceTargetLanguage === 'en'
+      ? 'anglais médical clair'
+      : 'français médical clair';
   try {
     const translated = await callSelectedAIProvider(
       [
-        'Tu es un traducteur médical bilingue malgache (teny gasy) ↔ français strictement anti-hallucination.',
+        `Tu es un traducteur médical bilingue strictement anti-hallucination vers le ${targetLabel}.`,
         'RÈGLES : Zéro invention ; conserve négations et chronologie ; utilise [inaudible], [ambigu : sens A / sens B], [terme original : "..."] en cas de doute.',
         'Retourne uniquement un JSON {"frenchTranslation":"...","clinicalSummaryFr":"...","segments":[{"sourceSegment":"...","frenchSegment":"...","certainty":"clair|ambigu|inaudible|terme_local","note":""}],"ambiguities":[]}.',
       ].join('\n'),
@@ -1308,100 +1551,145 @@ async function transcribeCaptureViaGroq(
   return { rawTranscript, frenchTranslation, clinicalSummaryFr, segments, ambiguities, hasUncertainty };
 }
 
+async function transcribePreprocessedBlob(params: {
+  blob: Blob;
+  questionId?: string;
+  onRetryAttempt?: (attempt: number, total: number) => void;
+}): Promise<{
+  rawTranscript: string;
+  detectedLanguage: string;
+  frenchTranslation: string;
+  clinicalSummaryFr: string;
+  segments: VoiceTranscriptSegment[];
+  ambiguities: string[];
+  hasUncertainty: boolean;
+}> {
+  const providerInfo = getSelectedAIProviderInfo();
+  if (providerInfo.provider === 'groq' && providerInfo.externalApiKey) {
+    const groqRes = await transcribeBlobViaGroq(
+      params.blob,
+      params.blob.type || 'audio/wav',
+      providerInfo.externalApiKey
+    );
+    return {
+      ...groqRes,
+      detectedLanguage:
+        runtime.voiceLanguageMode === 'auto' ? 'mg/fr' : runtime.voiceLanguageMode,
+    };
+  }
+
+  const audioBase64 = await blobToBase64(params.blob);
+  const proto = getActiveProtocol();
+  const q = params.questionId
+    ? proto?.questions.find((item) => item.id === params.questionId)
+    : null;
+
+  const idToken = await cloudBridge.getIdToken();
+  if (!idToken) {
+    throw new Error(
+      "Votre compte n'a pas encore l'autorisation IA ou votre session Firebase est hors-ligne. Utilisez la dictée directe ou contactez l'administrateur."
+    );
+  }
+
+  const response = await fetchWithTransientRetry(
+    '/api/gemini/transcribe',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        audioBase64,
+        mimeType: (params.blob.type || 'audio/wav').split(';')[0],
+        motif: runtime.data.motifEntree || proto?.motif || '',
+        questionMg: q?.texte_mg || '',
+        questionFr: q?.texte_fr || '',
+        preferredLanguage: runtime.voiceLanguageMode,
+        sourceLanguage: runtime.voiceLanguageMode,
+        targetLanguage: runtime.voiceTargetLanguage,
+        model: getSelectedGeminiModel(),
+      }),
+    },
+    params.onRetryAttempt
+  );
+
+  const data = await parseApiJsonResponse<{
+    rawTranscript?: string;
+    detectedLanguage?: string;
+    frenchTranslation?: string;
+    targetTranslation?: string;
+    clinicalSummaryFr?: string;
+    segments?: VoiceTranscriptSegment[];
+    ambiguities?: string[];
+    hasUncertainty?: boolean;
+  }>(response, 'transcription');
+
+  const rawTranscript = normalizeText(data.rawTranscript);
+  const frenchTranslation =
+    normalizeText(data.targetTranslation) || normalizeText(data.frenchTranslation) || rawTranscript;
+  const clinicalSummaryFr = normalizeText(data.clinicalSummaryFr) || frenchTranslation;
+  if (!rawTranscript && !frenchTranslation) {
+    throw new Error('Réponse JSON vide reçue du serveur de transcription.');
+  }
+
+  const segments = Array.isArray(data.segments) ? data.segments : [];
+  const ambiguities = Array.isArray(data.ambiguities)
+    ? data.ambiguities.map((a) => String(a || '').trim()).filter(Boolean)
+    : [];
+  const hasUncertainty =
+    Boolean(data.hasUncertainty) ||
+    ambiguities.length > 0 ||
+    hasUncertaintyMarkerText(rawTranscript) ||
+    hasUncertaintyMarkerText(frenchTranslation) ||
+    segments.some((s) => s.certainty !== 'clair');
+
+  return {
+    rawTranscript,
+    detectedLanguage: normalizeText(data.detectedLanguage) || 'mg/fr',
+    frenchTranslation,
+    clinicalSummaryFr,
+    segments,
+    ambiguities,
+    hasUncertainty,
+  };
+}
+
 async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promise<void> {
   capture.status = 'transcribing';
   capture.errorMsg = undefined;
-  capture.retryInfo = undefined;
+  capture.retryInfo = 'Pré-traitement audio (16 kHz mono)...';
   renderBilingualInterrogatoire();
 
   try {
-    const providerInfo = getSelectedAIProviderInfo();
-    if (providerInfo.provider === 'groq' && providerInfo.externalApiKey) {
-      const groqRes = await transcribeCaptureViaGroq(capture, providerInfo.externalApiKey);
-      capture.rawTranscript = groqRes.rawTranscript;
-      capture.frenchTranslation = groqRes.frenchTranslation;
-      capture.clinicalSummaryFr = groqRes.clinicalSummaryFr;
-      capture.segments = groqRes.segments;
-      capture.ambiguities = groqRes.ambiguities;
-      capture.hasUncertainty = groqRes.hasUncertainty;
-      capture.humanReviewed = !groqRes.hasUncertainty;
-      capture.showSegments = groqRes.hasUncertainty;
-      capture.detectedLanguage = runtime.voiceLanguageMode === 'auto' ? 'mg/fr' : runtime.voiceLanguageMode;
-      capture.usedBrowserFallback = false;
-      capture.status = 'ready';
-      capture.errorMsg = undefined;
-      capture.retryInfo = undefined;
-      void saveCaptureToIndexedDB(capture);
-      renderBilingualInterrogatoire();
-      return;
+    if (!capture.aiBlob) {
+      const prep = await preprocessAudioBlobToStandardWav(capture.blob);
+      capture.aiBlob = prep.wavBlob;
+      capture.preprocessed = prep.preprocessed;
+      capture.appliedGainDb = prep.appliedGainDb;
     }
 
-    const audioBase64 = await blobToBase64(capture.blob);
-    const proto = getActiveProtocol();
-    const q = capture.questionId
-      ? proto?.questions.find((item) => item.id === capture.questionId)
-      : null;
+    capture.retryInfo = 'Transcription & traduction...';
+    renderBilingualInterrogatoire();
 
-    const idToken = await cloudBridge.getIdToken();
-    if (!idToken) {
-      throw new Error(
-        "Votre compte n'a pas encore l'autorisation IA ou votre session Firebase est hors-ligne. Utilisez la dictée directe ou contactez l'administrateur."
-      );
-    }
-
-    const response = await fetchWithTransientRetry(
-      '/api/gemini/transcribe',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType: capture.mimeType.split(';')[0] || 'audio/webm',
-          motif: runtime.data.motifEntree || proto?.motif || '',
-          questionMg: q?.texte_mg || '',
-          questionFr: q?.texte_fr || '',
-          preferredLanguage: runtime.voiceLanguageMode,
-          model: getSelectedGeminiModel(),
-        }),
-      },
-      (attempt, total) => {
+    const result = await transcribePreprocessedBlob({
+      blob: capture.aiBlob,
+      questionId: capture.questionId,
+      onRetryAttempt: (attempt, total) => {
         capture.retryInfo = `Nouvelle tentative IA (${attempt}/${total})...`;
         renderBilingualInterrogatoire();
-      }
-    );
+      },
+    });
 
-    const data = await parseApiJsonResponse<{
-      rawTranscript?: string;
-      detectedLanguage?: string;
-      frenchTranslation?: string;
-      clinicalSummaryFr?: string;
-      segments?: VoiceTranscriptSegment[];
-      ambiguities?: string[];
-      hasUncertainty?: boolean;
-    }>(response, 'transcription');
-
-    const rawText = normalizeText(data.rawTranscript);
-    const frText = normalizeText(data.frenchTranslation) || rawText;
-    const summaryText = normalizeText(data.clinicalSummaryFr) || frText;
-    if (!rawText && !frText) {
-      throw new Error('Réponse JSON vide reçue du serveur de transcription.');
-    }
-
-    capture.rawTranscript = rawText;
-    capture.detectedLanguage = normalizeText(data.detectedLanguage) || 'mg/fr';
-    capture.frenchTranslation = frText;
-    capture.clinicalSummaryFr = summaryText;
-    capture.segments = Array.isArray(data.segments) ? data.segments : [];
-    capture.ambiguities = Array.isArray(data.ambiguities)
-      ? data.ambiguities.map((a) => String(a || '').trim()).filter(Boolean)
-      : [];
-    const uncertain = Boolean(data.hasUncertainty) || computeCaptureHasUncertainty(capture);
-    capture.hasUncertainty = uncertain;
-    capture.humanReviewed = !uncertain;
-    capture.showSegments = uncertain;
+    capture.rawTranscript = result.rawTranscript;
+    capture.detectedLanguage = result.detectedLanguage;
+    capture.frenchTranslation = result.frenchTranslation;
+    capture.clinicalSummaryFr = result.clinicalSummaryFr;
+    capture.segments = result.segments;
+    capture.ambiguities = result.ambiguities;
+    capture.hasUncertainty = result.hasUncertainty;
+    capture.humanReviewed = !result.hasUncertainty;
+    capture.showSegments = result.hasUncertainty;
     capture.usedBrowserFallback = false;
     capture.status = 'ready';
     capture.errorMsg = undefined;
@@ -1426,6 +1714,163 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
     }
   }
   void saveCaptureToIndexedDB(capture);
+  renderBilingualInterrogatoire();
+}
+
+function updateLiveTranscriptPanelsDom(): void {
+  const srcEl = $('bilingual-live-source-text');
+  if (srcEl) {
+    const combined = [
+      ...voiceBuffer.liveSourceLines,
+      voiceBuffer.liveInterimInput ? `... ${voiceBuffer.liveInterimInput}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    srcEl.textContent = combined || 'En attente de parole (détection vocale VAD active)...';
+  }
+  const tgtEl = $('bilingual-live-target-text');
+  if (tgtEl) {
+    const translated = voiceBuffer.liveTranslatedLines.join(' ');
+    tgtEl.textContent = translated || 'La traduction progressive apparaîtra ici au fil de la parole...';
+  }
+}
+
+function updateLiveStatusBadgeDom(): void {
+  const badge = $('bilingual-live-status-badge');
+  if (!badge) return;
+  const labels: Record<LiveTransportStatus, { text: string; cls: string }> = {
+    stopped: { text: 'Micro coupé', cls: 'bg-slate-200 text-slate-700' },
+    connecting: { text: 'Connexion en cours...', cls: 'bg-amber-100 text-amber-800 animate-pulse' },
+    live_ws: { text: 'En direct (Streaming WebSocket)', cls: 'bg-emerald-100 text-emerald-800' },
+    http_vad: { text: 'Temps réel continu (VAD HTTPS)', cls: 'bg-sky-100 text-sky-800' },
+    reconnecting: { text: 'Reconnexion...', cls: 'bg-amber-100 text-amber-900 animate-pulse' },
+    offline: { text: 'Hors ligne', cls: 'bg-rose-100 text-rose-800' },
+  };
+  const info = labels[voiceBuffer.liveStatus] || labels.stopped;
+  badge.textContent = info.text;
+  badge.className = `px-2.5 py-0.5 rounded-full text-[11px] font-bold ${info.cls}`;
+  const detailEl = $('bilingual-live-status-detail');
+  if (detailEl) {
+    detailEl.textContent = voiceBuffer.liveStatusDetail || '';
+  }
+}
+
+async function startLiveTranslationSession(): Promise<void> {
+  if (voiceBuffer.liveSession) return;
+  if (voiceBuffer.isRecording) {
+    stopShortRecording(true);
+  }
+  if (voiceBuffer.directDictationActive) {
+    stopParallelSpeechRecognition();
+  }
+
+  voiceBuffer.liveLastError = '';
+  voiceBuffer.micEnabled = true;
+
+  const session = new LiveAudioTranslationSession({
+    sourceLang: runtime.voiceLanguageMode,
+    targetLang: runtime.voiceTargetLanguage,
+    voiceOutput: runtime.liveVoiceOutput,
+    motif: runtime.data.motifEntree || getActiveProtocol()?.motif || '',
+    getIdToken: () => cloudBridge.getIdToken(),
+    onStatusChange: (status, detail) => {
+      voiceBuffer.liveStatus = status;
+      voiceBuffer.liveStatusDetail = detail || '';
+      updateLiveStatusBadgeDom();
+    },
+    onLevel: (level01, db, vadActive) => {
+      updateLiveVumeterDom(level01, db, vadActive);
+    },
+    onInterimInput: (text) => {
+      voiceBuffer.liveInterimInput = text;
+      updateLiveTranscriptPanelsDom();
+    },
+    onInputTranscript: (text) => {
+      const clean = text.trim();
+      if (!clean) return;
+      voiceBuffer.liveInterimInput = '';
+      voiceBuffer.liveSourceLines.push(clean);
+      updateLiveTranscriptPanelsDom();
+    },
+    onOutputTranscript: (text) => {
+      const clean = text.trim();
+      if (!clean) return;
+      voiceBuffer.liveTranslatedLines.push(clean);
+      updateLiveTranscriptPanelsDom();
+    },
+    onHttpSegmentReady: async (wavBlob) => {
+      try {
+        const res = await transcribePreprocessedBlob({
+          blob: wavBlob,
+          questionId: runtime.selectedQuestionId || undefined,
+        });
+        if (res.rawTranscript) {
+          voiceBuffer.liveSourceLines.push(res.rawTranscript);
+        }
+        const outText = res.frenchTranslation || res.clinicalSummaryFr || res.rawTranscript;
+        if (outText) {
+          voiceBuffer.liveTranslatedLines.push(outText);
+          if (runtime.liveVoiceOutput) {
+            void speakTranslatedTextWithFallback({
+              text: outText,
+              targetLanguage: runtime.voiceTargetLanguage,
+              getIdToken: () => cloudBridge.getIdToken(),
+            });
+          }
+        }
+        voiceBuffer.liveLastError = '';
+        updateLiveTranscriptPanelsDom();
+      } catch (err: unknown) {
+        voiceBuffer.liveLastError =
+          err instanceof Error ? err.message : 'Erreur sur un segment continu.';
+        renderBilingualInterrogatoire();
+      }
+    },
+    onError: (msg) => {
+      voiceBuffer.liveLastError = msg;
+      renderBilingualInterrogatoire();
+    },
+  });
+
+  voiceBuffer.liveSession = session;
+  voiceBuffer.liveStatus = 'connecting';
+  voiceBuffer.liveStatusDetail = 'Demande d’autorisation microphone...';
+  renderBilingualInterrogatoire();
+
+  try {
+    await session.start();
+  } catch (err: unknown) {
+    stopLiveStreamingSession();
+    voiceBuffer.micEnabled = false;
+    voiceBuffer.liveLastError =
+      err instanceof Error
+        ? `Micro ou session temps réel indisponible (${err.message}). Utilisez le mode fichier ou la dictée locale.`
+        : 'Session temps réel impossible.';
+    renderBilingualInterrogatoire();
+  }
+}
+
+function acceptLiveTranslationToDraft(): void {
+  const outText = voiceBuffer.liveTranslatedLines.join(' ').trim();
+  const srcText = voiceBuffer.liveSourceLines.join(' ').trim();
+  const finalText = outText || srcText;
+  if (!finalText) {
+    showToast('Aucune traduction temps réel à insérer');
+    return;
+  }
+  const proto = getActiveProtocol();
+  const q = getSelectedQuestion();
+  if (proto && q) {
+    const entry = getOrCreateQuestionEntry(q, proto.id);
+    entry.statut = 'notee';
+    entry.valeurFr = entry.valeurFr ? `${entry.valeurFr} ; ${finalText}` : finalText;
+    entry.notesBrutes = srcText || finalText;
+    entry.injecteeDansBrouillon = true;
+    appendToBrouillon(`• [${q.axe_clinique}] ${finalText}`);
+  } else {
+    appendToBrouillon(finalText);
+  }
+  showToast('Traduction temps réel ajoutée au brouillon libre');
   renderBilingualInterrogatoire();
 }
 
@@ -2955,60 +3400,152 @@ export function renderBilingualInterrogatoire(): void {
     </div>
   `;
 
+  const liveStatusBadgeMap: Record<LiveTransportStatus, { text: string; cls: string }> = {
+    stopped: { text: 'Micro coupé', cls: 'bg-slate-200 text-slate-700' },
+    connecting: { text: 'Connexion en cours...', cls: 'bg-amber-100 text-amber-800 animate-pulse' },
+    live_ws: { text: 'En direct (Streaming WebSocket)', cls: 'bg-emerald-100 text-emerald-800' },
+    http_vad: { text: 'Temps réel continu (VAD HTTPS)', cls: 'bg-sky-100 text-sky-800' },
+    reconnecting: { text: 'Reconnexion...', cls: 'bg-amber-100 text-amber-900 animate-pulse' },
+    offline: { text: 'Hors ligne', cls: 'bg-rose-100 text-rose-800' },
+  };
+  const liveBadgeInfo = liveStatusBadgeMap[voiceBuffer.liveStatus] || liveStatusBadgeMap.stopped;
+  const liveIsRunning = Boolean(voiceBuffer.liveSession);
+  const vumeterActive = voiceBuffer.isRecording || liveIsRunning;
+  const liveSrcPreview = [
+    ...voiceBuffer.liveSourceLines,
+    voiceBuffer.liveInterimInput ? `... ${voiceBuffer.liveInterimInput}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const liveTgtPreview = voiceBuffer.liveTranslatedLines.join(' ');
+
   const voiceTabHtml = `
     <div class="space-y-3 text-xs">
-      <!-- Contrôle explicite du micro -->
-      <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 flex-wrap">
-        <div class="flex items-center gap-2">
-          <span class="w-2.5 h-2.5 rounded-full ${
-            voiceBuffer.isRecording
-              ? 'bg-rose-500 animate-pulse'
-              : voiceBuffer.micEnabled
-              ? 'bg-emerald-500'
-              : 'bg-slate-400'
-          }"></span>
-          <span class="font-bold text-slate-800">
-            ${
-              voiceBuffer.isRecording
-                ? 'Enregistrement de proximité en cours...'
+      <!-- Sélecteur de mode : Classique (fichier) vs Interprète en direct (temps réel) -->
+      <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200">
+        <button
+          type="button"
+          data-voice-mode="classic"
+          class="py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center justify-center gap-1.5 ${
+            runtime.voiceMode === 'classic'
+              ? 'bg-white text-medical-700 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }"
+        >
+          <i class="fa-solid fa-file-audio"></i> Enregistrement classique (fichier)
+        </button>
+        <button
+          type="button"
+          data-voice-mode="live"
+          class="py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center justify-center gap-1.5 ${
+            runtime.voiceMode === 'live'
+              ? 'bg-white text-indigo-700 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }"
+        >
+          <i class="fa-solid fa-tower-broadcast"></i> Interprète en direct (temps réel)
+        </button>
+      </div>
+
+      <!-- Paramètres langues source / cible & contrôle micro -->
+      <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full ${
+              voiceBuffer.isRecording || liveIsRunning
+                ? 'bg-rose-500 animate-pulse'
                 : voiceBuffer.micEnabled
-                ? 'Micro actif (prêt sur clic explicite)'
-                : 'Micro coupé (aucune écoute passive)'
+                ? 'bg-emerald-500'
+                : 'bg-slate-400'
+            }"></span>
+            <span class="font-bold text-slate-800">
+              ${
+                liveIsRunning
+                  ? 'Interprète temps réel actif (VAD + normalisation)'
+                  : voiceBuffer.isRecording
+                  ? 'Enregistrement optimisé en cours...'
+                  : voiceBuffer.micEnabled
+                  ? 'Micro actif (prêt sur clic explicite)'
+                  : 'Micro coupé (aucune écoute passive)'
+              }
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              data-od-action="toggle-mic"
+              class="px-3 py-1.5 rounded-xl font-bold text-xs touch-btn ${
+                voiceBuffer.micEnabled
+                  ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                  : 'bg-slate-800 text-white'
+              }"
+            >
+              ${voiceBuffer.micEnabled ? 'Micro actif — Couper' : 'Activer le micro'}
+            </button>
+            ${
+              hasPendingVoiceData()
+                ? `<button
+                    type="button"
+                    data-od-action="purge-voice-now"
+                    class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs touch-btn"
+                  >
+                    Effacer saisies vocales (${captureCount || voiceBuffer.liveTranslatedLines.length})
+                  </button>`
+                : ''
             }
-          </span>
+          </div>
         </div>
-        <div class="flex items-center gap-1.5 flex-wrap">
-          <select
-            id="bilingual-voice-lang"
-            class="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-[11px] outline-none focus:ring-2 focus:ring-medical-500"
-            title="Langue attendue pour la transcription vocale"
-          >
-            <option value="auto" ${runtime.voiceLanguageMode === 'auto' ? 'selected' : ''}>🇲🇬/🇫🇷 Auto (Malgache &amp; Français)</option>
-            <option value="mg" ${runtime.voiceLanguageMode === 'mg' ? 'selected' : ''}>🇲🇬 Malgache (Teny Gasy)</option>
-            <option value="fr" ${runtime.voiceLanguageMode === 'fr' ? 'selected' : ''}>🇫🇷 Français uniquement</option>
-          </select>
-          <button
-            type="button"
-            data-od-action="toggle-mic"
-            class="px-3 py-1.5 rounded-xl font-bold text-xs touch-btn ${
-              voiceBuffer.micEnabled
-                ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                : 'bg-slate-800 text-white'
-            }"
-          >
-            ${voiceBuffer.micEnabled ? 'Micro actif — Couper' : 'Activer le micro'}
-          </button>
-          ${
-            hasPendingVoiceData()
-              ? `<button
-                  type="button"
-                  data-od-action="purge-voice-now"
-                  class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs touch-btn"
-                >
-                  Effacer saisies vocales (${captureCount})
-                </button>`
-              : ''
-          }
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div>
+            <label for="bilingual-voice-lang" class="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">Langue source parlée</label>
+            <select
+              id="bilingual-voice-lang"
+              class="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-[11px] outline-none focus:ring-2 focus:ring-medical-500"
+            >
+              <option value="auto" ${runtime.voiceLanguageMode === 'auto' ? 'selected' : ''}>Auto (Malgache &amp; Français)</option>
+              <option value="mg" ${runtime.voiceLanguageMode === 'mg' ? 'selected' : ''}>Malgache (Teny Gasy)</option>
+              <option value="fr" ${runtime.voiceLanguageMode === 'fr' ? 'selected' : ''}>Français</option>
+              <option value="en" ${runtime.voiceLanguageMode === 'en' ? 'selected' : ''}>Anglais</option>
+            </select>
+          </div>
+          <div>
+            <label for="bilingual-voice-target-lang" class="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">Langue cible (traduction)</label>
+            <select
+              id="bilingual-voice-target-lang"
+              class="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-[11px] outline-none focus:ring-2 focus:ring-medical-500"
+            >
+              <option value="fr" ${runtime.voiceTargetLanguage === 'fr' ? 'selected' : ''}>Français médical</option>
+              <option value="mg" ${runtime.voiceTargetLanguage === 'mg' ? 'selected' : ''}>Malgache (Teny Gasy)</option>
+              <option value="en" ${runtime.voiceTargetLanguage === 'en' ? 'selected' : ''}>Anglais médical</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Vumètre temps réel + état VAD -->
+        <div class="pt-1 space-y-1">
+          <div class="flex items-center justify-between text-[10px]">
+            <span class="font-bold text-slate-600 flex items-center gap-1.5">
+              <i class="fa-solid fa-signal text-medical-600"></i> Niveau micro (Vumètre)
+            </span>
+            <div class="flex items-center gap-1.5">
+              <span id="bilingual-vad-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                voiceBuffer.liveVadActive ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
+              }">${voiceBuffer.liveVadActive ? 'VAD : Voix active' : 'VAD : En veille'}</span>
+              <span id="bilingual-vumeter-label" class="text-slate-500 font-mono">
+                ${vumeterActive ? `${voiceBuffer.liveDb} dBFS` : 'Inactif'}
+              </span>
+            </div>
+          </div>
+          <div class="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
+            <div
+              id="bilingual-vumeter-bar"
+              class="h-full rounded-full transition-all duration-75 ${
+                voiceBuffer.liveVadActive ? 'bg-emerald-500' : 'bg-sky-500'
+              }"
+              style="width: ${vumeterActive ? Math.max(4, Math.round(voiceBuffer.liveLevel01 * 100)) : 4}%"
+            ></div>
+          </div>
         </div>
       </div>
 
@@ -3025,7 +3562,76 @@ export function renderBilingualInterrogatoire(): void {
       }
 
       ${
-        voiceBuffer.isRecording
+        runtime.voiceMode === 'live'
+          ? `<div class="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-3">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span id="bilingual-live-status-badge" class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${liveBadgeInfo.cls}">
+                    ${escapeHtml(liveBadgeInfo.text)}
+                  </span>
+                  <span id="bilingual-live-status-detail" class="text-[11px] text-slate-600">
+                    ${escapeHtml(voiceBuffer.liveStatusDetail)}
+                  </span>
+                </div>
+                <label class="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 cursor-pointer">
+                  <input type="checkbox" id="bilingual-voice-tts-toggle" ${runtime.liveVoiceOutput ? 'checked' : ''} class="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500" />
+                  <span>Restitution vocale (TTS)</span>
+                </label>
+              </div>
+
+              <div class="flex flex-wrap gap-2">
+                ${
+                  liveIsRunning
+                    ? `<button type="button" data-od-action="stop-live" class="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow touch-btn flex items-center justify-center gap-2">
+                        <i class="fa-solid fa-stop"></i> Arrêter l&apos;interprète en direct
+                      </button>`
+                    : `<button type="button" data-od-action="start-live" class="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow touch-btn flex items-center justify-center gap-2">
+                        <i class="fa-solid fa-tower-broadcast"></i> Démarrer la traduction en direct
+                      </button>`
+                }
+                <button type="button" data-voice-mode="classic" class="py-2.5 px-3 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold text-[11px] touch-btn">
+                  Basculer en mode fichier
+                </button>
+              </div>
+
+              ${
+                voiceBuffer.liveLastError
+                  ? `<div class="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px]">
+                      ${escapeHtml(voiceBuffer.liveLastError)}
+                    </div>`
+                  : ''
+              }
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <div class="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                  <div class="text-[10px] font-bold uppercase text-slate-500">Transcription en direct (Source)</div>
+                  <div id="bilingual-live-source-text" class="text-xs text-slate-800 min-h-[68px] max-h-40 overflow-y-auto whitespace-pre-wrap leading-relaxed">${escapeHtml(
+                    liveSrcPreview || 'En attente de parole (détection vocale VAD active)...'
+                  )}</div>
+                </div>
+                <div class="p-2.5 rounded-xl bg-white border border-indigo-200 space-y-1">
+                  <div class="text-[10px] font-bold uppercase text-indigo-700">Traduction progressive (${escapeHtml(
+                    runtime.voiceTargetLanguage.toUpperCase()
+                  )})</div>
+                  <div id="bilingual-live-target-text" class="text-xs font-medium text-slate-900 min-h-[68px] max-h-40 overflow-y-auto whitespace-pre-wrap leading-relaxed">${escapeHtml(
+                    liveTgtPreview || 'La traduction progressive apparaîtra ici au fil de la parole...'
+                  )}</div>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" data-od-action="live-to-draft" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]">
+                  <i class="fa-solid fa-plus mr-1"></i> Noter dans le brouillon
+                </button>
+                <button type="button" data-od-action="live-triage" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px]">
+                  <i class="fa-solid fa-wand-magic-sparkles mr-1"></i> Trier avec IA (HDM / ATCD)
+                </button>
+                <button type="button" data-od-action="live-clear" class="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 font-bold text-[11px]">
+                  Effacer le direct
+                </button>
+              </div>
+            </div>`
+          : voiceBuffer.isRecording
           ? `<div class="p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 space-y-3 text-center">
               <div class="text-sm font-extrabold text-rose-800 flex items-center justify-center gap-2">
                 <span class="w-3 h-3 rounded-full bg-rose-600 animate-ping"></span>
@@ -3054,34 +3660,48 @@ export function renderBilingualInterrogatoire(): void {
                 <i class="fa-solid fa-check"></i> Terminer &amp; Ajouter au brouillon
               </button>
             </div>`
-          : `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <button
-                type="button"
-                data-od-action="record-question"
-                ${!activeQ ? 'disabled title="Sélectionnez d’abord une question OD dans Saisie texte"' : ''}
-                class="py-3 px-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow touch-btn ${
-                  activeQ
-                    ? 'bg-medical-600 hover:bg-medical-700 text-white'
-                    : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none border border-slate-300'
-                }"
-              >
-                <i class="fa-solid fa-microphone"></i> Réponse question (20 s)
-              </button>
-              <button
-                type="button"
-                data-od-action="record-libre"
-                class="py-3 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
-              >
-                <i class="fa-solid fa-microphone-lines"></i> Dictée IA (20 s)
-              </button>
-              <button
-                type="button"
-                data-od-action="toggle-browser-dictation"
-                class="py-3 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
-                title="Reconnaissance vocale directe du navigateur (fonctionne même sans serveur Gemini)"
-              >
-                <i class="fa-solid fa-ear-listen"></i> Dictée directe (Sans serveur)
-              </button>
+          : `<div class="space-y-2">
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <button
+                  type="button"
+                  data-od-action="record-question"
+                  ${!activeQ ? 'disabled title="Sélectionnez d’abord une question OD dans Saisie texte"' : ''}
+                  class="py-3 px-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow touch-btn ${
+                    activeQ
+                      ? 'bg-medical-600 hover:bg-medical-700 text-white'
+                      : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none border border-slate-300'
+                  }"
+                >
+                  <i class="fa-solid fa-microphone"></i> Réponse question (20 s)
+                </button>
+                <button
+                  type="button"
+                  data-od-action="record-libre"
+                  class="py-3 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+                >
+                  <i class="fa-solid fa-microphone-lines"></i> Dictée IA (20 s)
+                </button>
+                <button
+                  type="button"
+                  data-od-action="import-audio-file"
+                  class="py-3 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+                  title="Importer un fichier audio existant : pré-traité en WAV 16 kHz normalisé puis transcrit/traduit"
+                >
+                  <i class="fa-solid fa-file-arrow-up"></i> Importer fichier audio
+                </button>
+                <button
+                  type="button"
+                  data-od-action="toggle-browser-dictation"
+                  class="py-3 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center justify-center gap-2 shadow touch-btn"
+                  title="Reconnaissance vocale directe du navigateur (fonctionne même sans serveur Gemini)"
+                >
+                  <i class="fa-solid fa-ear-listen"></i> Dictée directe (Sans serveur)
+                </button>
+              </div>
+              <input type="file" id="bilingual-audio-file-input" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="hidden" />
+              <div class="text-[10px] text-slate-500">
+                Pré-traitement automatique actif : mono 16 kHz 16 bits, filtre passe-haut 90 Hz, compression douce et normalisation sans écrêtage (-1 dBFS).
+              </div>
             </div>`
       }
 
@@ -3102,7 +3722,7 @@ export function renderBilingualInterrogatoire(): void {
         ${
           captureCount === 0
             ? `<div class="p-4 rounded-xl border border-dashed border-slate-300 text-center text-slate-400">
-                Aucune capture vocale en mémoire. Cliquez sur un bouton d'enregistrement explicite pour démarrer.
+                Aucune capture vocale en mémoire. Cliquez sur un bouton d'enregistrement ou importez un audio.
               </div>`
             : voiceBuffer.captures
                 .map((cap) => {
@@ -3113,13 +3733,18 @@ export function renderBilingualInterrogatoire(): void {
                   } space-y-2">
                     <div class="flex items-center justify-between gap-2 flex-wrap">
                       <span class="font-bold text-slate-800">
-                        Audio ${escapeHtml(cap.createdAtLabel)} · ${cap.durationSec}s
+                        ${cap.importedFileName ? `Fichier ${escapeHtml(cap.importedFileName)}` : `Audio ${escapeHtml(cap.createdAtLabel)}`} · ${cap.durationSec}s
                         ${
                           cap.status === 'transcribing'
                             ? `<span class="ml-1.5 text-sky-600">${escapeHtml(cap.retryInfo || 'Transcription & traduction...')}</span>`
                             : cap.status === 'error'
                             ? '<span class="ml-1.5 text-rose-600">Erreur réseau/IA</span>'
                             : '<span class="ml-1.5 text-emerald-600">Prêt à relire</span>'
+                        }
+                        ${
+                          cap.preprocessed
+                            ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">16 kHz optimisé</span>`
+                            : ''
                         }
                         ${
                           cap.detectedLanguage && cap.status === 'ready'
@@ -3554,11 +4179,32 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
     };
   }
 
+  container.querySelectorAll<HTMLButtonElement>('[data-voice-mode]').forEach((btn) => {
+    btn.onclick = () => {
+      const nextMode = btn.dataset.voiceMode === 'live' ? 'live' : 'classic';
+      if (runtime.voiceMode === nextMode) return;
+      if (voiceBuffer.liveSession && nextMode === 'classic') {
+        stopLiveStreamingSession();
+      }
+      if (voiceBuffer.isRecording && nextMode === 'live') {
+        stopShortRecording(true);
+      }
+      runtime.voiceMode = nextMode;
+      try {
+        localStorage.setItem(VOICE_MODE_STORAGE_KEY, nextMode);
+      } catch {
+        // ignore
+      }
+      renderBilingualInterrogatoire();
+    };
+  });
+
   const voiceLangSelect = container.querySelector<HTMLSelectElement>('#bilingual-voice-lang');
   if (voiceLangSelect) {
     voiceLangSelect.onchange = () => {
       const val = voiceLangSelect.value;
-      runtime.voiceLanguageMode = val === 'mg' || val === 'fr' ? val : 'auto';
+      runtime.voiceLanguageMode =
+        val === 'mg' || val === 'fr' || val === 'en' ? val : 'auto';
       try {
         localStorage.setItem(VOICE_LANG_STORAGE_KEY, runtime.voiceLanguageMode);
       } catch {
@@ -3566,11 +4212,51 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
       }
       showToast(
         runtime.voiceLanguageMode === 'mg'
-          ? 'Mode vocal : Malgache (Teny Gasy) prioritaire'
+          ? 'Langue source : Malgache (Teny Gasy)'
           : runtime.voiceLanguageMode === 'fr'
-          ? 'Mode vocal : Français uniquement'
-          : 'Mode vocal : Auto Malgache & Français'
+          ? 'Langue source : Français'
+          : runtime.voiceLanguageMode === 'en'
+          ? 'Langue source : Anglais'
+          : 'Langue source : Auto Malgache & Français'
       );
+    };
+  }
+
+  const voiceTargetSelect = container.querySelector<HTMLSelectElement>('#bilingual-voice-target-lang');
+  if (voiceTargetSelect) {
+    voiceTargetSelect.onchange = () => {
+      const val = voiceTargetSelect.value;
+      runtime.voiceTargetLanguage = val === 'mg' || val === 'en' ? val : 'fr';
+      try {
+        localStorage.setItem(VOICE_TARGET_LANG_STORAGE_KEY, runtime.voiceTargetLanguage);
+      } catch {
+        // ignore
+      }
+      renderBilingualInterrogatoire();
+    };
+  }
+
+  const ttsToggle = container.querySelector<HTMLInputElement>('#bilingual-voice-tts-toggle');
+  if (ttsToggle) {
+    ttsToggle.onchange = () => {
+      runtime.liveVoiceOutput = ttsToggle.checked;
+      voiceBuffer.liveSession?.setVoiceOutput(ttsToggle.checked);
+      try {
+        localStorage.setItem(VOICE_TTS_STORAGE_KEY, ttsToggle.checked ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    };
+  }
+
+  const audioFileInput = container.querySelector<HTMLInputElement>('#bilingual-audio-file-input');
+  if (audioFileInput) {
+    audioFileInput.onchange = () => {
+      const file = audioFileInput.files?.[0];
+      if (file) {
+        void handleImportedAudioFile(file);
+      }
+      audioFileInput.value = '';
     };
   }
 
@@ -3859,11 +4545,40 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
         if (voiceBuffer.isRecording) {
           stopShortRecording(true);
         }
+        if (voiceBuffer.liveSession) {
+          stopLiveStreamingSession();
+        }
         if (voiceBuffer.directDictationActive) {
           stopParallelSpeechRecognition();
         }
         voiceBuffer.micEnabled = !voiceBuffer.micEnabled;
         renderBilingualInterrogatoire();
+      } else if (action === 'start-live') {
+        void startLiveTranslationSession();
+      } else if (action === 'stop-live') {
+        stopLiveStreamingSession();
+        voiceBuffer.micEnabled = false;
+        renderBilingualInterrogatoire();
+      } else if (action === 'live-to-draft') {
+        acceptLiveTranslationToDraft();
+      } else if (action === 'live-triage') {
+        const text =
+          voiceBuffer.liveTranslatedLines.join(' ').trim() ||
+          voiceBuffer.liveSourceLines.join(' ').trim();
+        if (!text) {
+          showToast('Aucune traduction temps réel à trier');
+          return;
+        }
+        void triageTextWithAI(text);
+      } else if (action === 'live-clear') {
+        voiceBuffer.liveSourceLines = [];
+        voiceBuffer.liveTranslatedLines = [];
+        voiceBuffer.liveInterimInput = '';
+        voiceBuffer.liveLastError = '';
+        renderBilingualInterrogatoire();
+      } else if (action === 'import-audio-file') {
+        const fileEl = container.querySelector<HTMLInputElement>('#bilingual-audio-file-input');
+        fileEl?.click();
       } else if (action === 'toggle-browser-dictation') {
         toggleDirectBrowserDictation();
       } else if (action === 'record-question') {

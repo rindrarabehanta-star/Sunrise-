@@ -36,14 +36,38 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/mp4',
   'audio/ogg',
   'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
   'audio/mpeg',
   'audio/mp3',
   'audio/aac',
   'audio/flac',
 ]);
 
+let cachedBetaApiKey = resolveEnvGeminiApiKey();
+let cachedBetaAi: GoogleGenAI | null = cachedBetaApiKey
+  ? new GoogleGenAI({
+      apiKey: cachedBetaApiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+function getOrCreateBetaClient(apiKey: string): GoogleGenAI {
+  if (cachedBetaAi && cachedBetaApiKey === apiKey) {
+    return cachedBetaAi;
+  }
+  cachedBetaApiKey = apiKey;
+  cachedBetaAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  return cachedBetaAi;
+}
+
 async function authorizeAndGetGeminiClient(authHeader?: string): Promise<
-  | { ok: true; ai: GoogleGenAI; defaultModel: string }
+  | { ok: true; ai: GoogleGenAI; defaultModel: string; apiKey: string }
   | { ok: false; result: HandlerResult }
 > {
   const authCheck = await verifyCallerAuth(authHeader);
@@ -87,6 +111,20 @@ async function authorizeAndGetGeminiClient(authHeader?: string): Promise<
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     }),
     defaultModel: dyn.defaultModel,
+    apiKey: dyn.apiKey,
+  };
+}
+
+export async function authorizeLiveGeminiClient(authHeader?: string): Promise<
+  | { ok: true; liveAi: GoogleGenAI; defaultModel: string }
+  | { ok: false; result: HandlerResult }
+> {
+  const clientRes = await authorizeAndGetGeminiClient(authHeader);
+  if (!clientRes.ok) return clientRes;
+  return {
+    ok: true,
+    liveAi: getOrCreateBetaClient(clientRes.apiKey),
+    defaultModel: clientRes.defaultModel,
   };
 }
 
@@ -428,8 +466,10 @@ export async function executeGeminiTranscribe(
       typeof payload.mimeType === 'string'
         ? payload.mimeType.split(';')[0].trim().toLowerCase()
         : '';
-    const mimeType = ALLOWED_AUDIO_MIME_TYPES.has(rawMimeType)
-      ? rawMimeType
+    const normalizedWavMime =
+      rawMimeType === 'audio/x-wav' || rawMimeType === 'audio/wave' ? 'audio/wav' : rawMimeType;
+    const mimeType = ALLOWED_AUDIO_MIME_TYPES.has(normalizedWavMime)
+      ? normalizedWavMime
       : 'audio/webm';
     const questionFr =
       typeof payload.questionFr === 'string' ? payload.questionFr.trim() : '';
@@ -437,11 +477,27 @@ export async function executeGeminiTranscribe(
       typeof payload.questionMg === 'string' ? payload.questionMg.trim() : '';
     const motif = typeof payload.motif === 'string' ? payload.motif.trim() : '';
     const rawPreferredLang =
-      typeof payload.preferredLanguage === 'string'
+      typeof payload.sourceLanguage === 'string'
+        ? payload.sourceLanguage.trim().toLowerCase()
+        : typeof payload.preferredLanguage === 'string'
         ? payload.preferredLanguage.trim().toLowerCase()
         : 'auto';
-    const preferredLanguage: 'mg' | 'fr' | 'auto' =
-      rawPreferredLang === 'mg' || rawPreferredLang === 'fr' ? rawPreferredLang : 'auto';
+    const preferredLanguage: 'mg' | 'fr' | 'en' | 'auto' =
+      rawPreferredLang === 'mg' || rawPreferredLang === 'fr' || rawPreferredLang === 'en'
+        ? rawPreferredLang
+        : 'auto';
+    const rawTargetLang =
+      typeof payload.targetLanguage === 'string'
+        ? payload.targetLanguage.trim().toLowerCase()
+        : 'fr';
+    const targetLanguage: 'fr' | 'mg' | 'en' =
+      rawTargetLang === 'mg' || rawTargetLang === 'en' ? rawTargetLang : 'fr';
+    const targetLanguageLabel =
+      targetLanguage === 'mg'
+        ? 'MALGACHE (Teny Gasy, alphabet latin uniquement)'
+        : targetLanguage === 'en'
+        ? 'ANGLAIS médical clair'
+        : 'FRANÇAIS médical clair';
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
     const translationModel = resolveChosenModel(rawModel, defaultModel);
 
@@ -467,7 +523,9 @@ export async function executeGeminiTranscribe(
         ? 'Langue parlée attendue : MALGACHE (Teny Gasy, Madagascar) uniquement.'
         : preferredLanguage === 'fr'
         ? 'Langue parlée attendue : FRANÇAIS uniquement.'
-        : 'Langues possibles uniquement : MALGACHE (Teny Gasy, Madagascar) ou FRANÇAIS (ou mélange malgache-français).';
+        : preferredLanguage === 'en'
+        ? 'Langue parlée attendue : ANGLAIS uniquement.'
+        : 'Langues possibles uniquement : MALGACHE (Teny Gasy, Madagascar), FRANÇAIS ou mélange malgache-français.';
 
     const transcribePrompt = [
       'Étape 1 — Transcription brute fidèle d’une consultation médicale à Madagascar.',
@@ -514,8 +572,8 @@ export async function executeGeminiTranscribe(
       .join('\n\n');
 
     const step2SystemInstruction = [
-      'Tu es un transcripteur et traducteur médical clinique rigoureux à Madagascar (Malgache / Teny Gasy & dialectes ↔ Français médical).',
-      'Écoute directement l’audio ci-joint. Le locuteur parle EXCLUSIVEMENT en malgache ou en français (jamais en hindi, arabe, ourdou, indonésien ou swahili).',
+      `Tu es un transcripteur et traducteur médical clinique rigoureux à Madagascar (langue cible demandée : ${targetLanguageLabel}).`,
+      'Écoute directement l’audio ci-joint. Ne transcris que ce qui est réellement audible (jamais en devanagari, arabe ou écriture non latine).',
       'RÈGLES ANTI-HALLUCINATION OBLIGATOIRES :',
       '- ZÉRO INVENTION : ne déduis JAMAIS un symptôme, une durée, une localisation anatomique, une posologie ou un antécédent absent de la source.',
       '- INTERDICTION d’interprétation diagnostique, de complétion logique ou de reformulation modifiant le sens clinique.',
@@ -527,10 +585,10 @@ export async function executeGeminiTranscribe(
       '- [terme original : "..."] : expression locale sans équivalent exact (ex. tambavy, tromba, mosavy), conservée telle quelle entre crochets après une traduction littérale prudente.',
       'SORTIE JSON STRICTE :',
       '1) correctedRawTranscript : transcription brute exacte en alphabet latin uniquement (corrigée d’après l’audio si l’étape 1 contenait une erreur de langue).',
-      '2) detectedLanguage : "mg", "fr" ou "mg/fr".',
-      '3) segments : découpage segment par segment (sourceSegment exactement tel que prononcé ↔ frenchSegment traduit littéralement avec marqueurs si besoin, certainty parmi "clair" | "ambigu" | "inaudible" | "terme_local", note brève si ambigu/inaudible/terme_local).',
-      '4) frenchTranslation : assemblage fidèle des segments traduits en français clinique (avec les marqueurs [inaudible] / [ambigu : ...] / [terme original : "..."]).',
-      '5) clinicalSummaryFr : synthèse courte strictement factuelle reprenant uniquement les faits présents et conservant les marqueurs d’incertitude.',
+      '2) detectedLanguage : "mg", "fr", "en" ou "mg/fr".',
+      `3) segments : découpage segment par segment (sourceSegment exactement tel que prononcé ↔ frenchSegment traduit fidèlement vers ${targetLanguageLabel} avec marqueurs si besoin, certainty parmi "clair" | "ambigu" | "inaudible" | "terme_local", note brève si ambigu/inaudible/terme_local).`,
+      `4) frenchTranslation : assemblage fidèle des segments traduits vers ${targetLanguageLabel} (avec les marqueurs [inaudible] / [ambigu : ...] / [terme original : "..."]).`,
+      `5) clinicalSummaryFr : synthèse courte strictement factuelle en ${targetLanguageLabel} reprenant uniquement les faits présents et conservant les marqueurs d’incertitude.`,
       '6) ambiguities : liste des passages ambigus, inaudibles ou termes locaux relevés (tableau vide [] si tout est clair).',
     ].join('\n');
 
@@ -690,6 +748,8 @@ export async function executeGeminiTranscribe(
         detectedLanguage:
           parsed.detectedLanguage || (preferredLanguage === 'auto' ? 'mg/fr' : preferredLanguage),
         frenchTranslation,
+        targetTranslation: frenchTranslation,
+        targetLanguage,
         clinicalSummaryFr,
         segments: normalizedSegments,
         ambiguities,
@@ -702,6 +762,78 @@ export async function executeGeminiTranscribe(
     const lower = msg.toLowerCase();
     const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
     console.error('[/api/gemini/transcribe] Error:', err);
+    return { status, body: { error: msg } };
+  }
+}
+
+export async function executeGeminiTts(
+  payload: Record<string, unknown>,
+  authHeader?: string
+): Promise<HandlerResult> {
+  try {
+    const clientRes = await authorizeAndGetGeminiClient(authHeader);
+    if (!clientRes.ok) return clientRes.result;
+    const ttsAi = getOrCreateBetaClient(clientRes.apiKey);
+
+    const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 1200) : '';
+    const voiceName =
+      typeof payload.voiceName === 'string' && /^[A-Za-z0-9_-]{2,40}$/.test(payload.voiceName.trim())
+        ? payload.voiceName.trim()
+        : 'Kore';
+    const langHint = typeof payload.targetLanguage === 'string' ? payload.targetLanguage.trim() : 'fr';
+
+    if (!text) {
+      return { status: 400, body: { error: 'Texte à synthétiser vide.' } };
+    }
+
+    const response = await ttsAi.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text,
+              speechMetadata: {
+                style:
+                  langHint === 'mg'
+                    ? 'Clear, calm Malagasy medical interpreter pronunciation'
+                    : langHint === 'en'
+                    ? 'Clear, calm English medical interpreter'
+                    : 'Voix posée et claire d’interprète médical francophone',
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName },
+          },
+        },
+      },
+    });
+
+    const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || '';
+    if (!audioBase64) {
+      return { status: 502, body: { error: 'Aucun flux audio généré par le modèle TTS.' } };
+    }
+
+    return {
+      status: 200,
+      body: {
+        audioBase64,
+        mimeType: 'audio/wav',
+        model: 'gemini-3.8-flash-lite-tts',
+      },
+    };
+  } catch (err: unknown) {
+    const msg = formatGeminiError(err);
+    const lower = msg.toLowerCase();
+    const status = lower.includes('429') ? 429 : lower.includes('502') || lower.includes('503') ? 503 : 500;
+    console.error('[/api/gemini/tts] Error:', err);
     return { status, body: { error: msg } };
   }
 }
@@ -887,6 +1019,9 @@ export async function executeGeminiUnified(
   authHeader?: string
 ): Promise<HandlerResult> {
   const task = typeof payload.task === 'string' ? payload.task.trim() : '';
+  if (task === 'tts') {
+    return executeGeminiTts(payload, authHeader);
+  }
   if (task === 'transcribe' || typeof payload.audioBase64 === 'string') {
     return executeGeminiTranscribe(payload, authHeader);
   }
