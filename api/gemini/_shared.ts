@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   getDynamicGeminiConfig,
@@ -191,24 +191,49 @@ function supportsTemperatureParam(model: string): boolean {
   return !lower.startsWith('gemini-4-');
 }
 
+function resolveFastThinkingLevel(model: string): ThinkingLevel | null {
+  const lower = String(model || '').trim().toLowerCase();
+  if (!lower || lower.includes('transcribe') || lower.includes('tts') || lower.includes('live')) {
+    return null;
+  }
+  if (lower === 'gemini-3.5-flash-lite' || lower === 'gemini-3.1-flash-lite') {
+    return ThinkingLevel.MINIMAL;
+  }
+  if (lower.startsWith('gemini-4-') || lower.startsWith('gemini-3')) {
+    return ThinkingLevel.LOW;
+  }
+  return null;
+}
+
 async function callModelWithRetry(
   ai: GoogleGenAI,
   model: string,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
   maxAttempts = 2,
-  options?: { deterministic?: boolean }
+  options?: { deterministic?: boolean; fastThinking?: boolean }
 ) {
   let lastError: unknown;
+  const existingConfig = (params.config ?? {}) as Record<string, unknown>;
+  const nextConfig: Record<string, unknown> = { ...existingConfig };
+
+  if (options?.deterministic && supportsTemperatureParam(model) && nextConfig.temperature === undefined) {
+    nextConfig.temperature = 0.1;
+  }
+  if (options?.fastThinking !== false && nextConfig.thinkingConfig === undefined) {
+    const level = resolveFastThinkingLevel(model);
+    if (level) {
+      nextConfig.thinkingConfig = { thinkingLevel: level };
+    }
+  }
+
   const effectiveParams =
-    options?.deterministic && supportsTemperatureParam(model)
+    Object.keys(nextConfig).length > 0
       ? {
           ...params,
-          config: {
-            ...(params.config ?? {}),
-            temperature: 0.1,
-          },
+          config: nextConfig,
         }
       : params;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return await ai.models.generateContent({
@@ -499,7 +524,14 @@ export async function executeGeminiTranscribe(
         ? 'ANGLAIS médical clair'
         : 'FRANÇAIS médical clair';
     const rawModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-    const translationModel = resolveChosenModel(rawModel, defaultModel);
+    const fastMode = Boolean(payload.fastMode);
+    const chosenModel = resolveChosenModel(rawModel, defaultModel);
+    // For audio transcription/translation, prefer ultra-fast Flash-Lite / Flash models over heavy reasoning models
+    const translationModel = fastMode
+      ? 'gemini-3.5-flash-lite'
+      : chosenModel === 'gemini-4-carbon' || chosenModel === 'gemini-4-neon'
+      ? 'gemini-3.8-flash'
+      : chosenModel;
 
     if (!audioBase64) {
       return { status: 400, body: { error: 'Données audio vides.' } };
@@ -527,36 +559,92 @@ export async function executeGeminiTranscribe(
         ? 'Langue parlée attendue : ANGLAIS uniquement.'
         : 'Langues possibles uniquement : MALGACHE (Teny Gasy, Madagascar), FRANÇAIS ou mélange malgache-français.';
 
-    const transcribePrompt = [
-      'Étape 1 — Transcription brute fidèle d’une consultation médicale à Madagascar.',
-      langRuleText,
-      'RÈGLES STRICTES :',
-      '1) Écris EXCLUSIVEMENT en alphabet latin (orthographe malgache officielle ou française), y compris les tournures familiales, dialectales ou abréviations courantes.',
-      '2) N’utilise JAMAIS d’alphabet devanagari/hindi, arabe, cyrillique ou asiatique (ex. « Salama », « Salama tompoko », « Salama daholo » sont du malgache en alphabet latin).',
-      '3) ZÉRO correction ni interprétation médicale, ZÉRO mot inventé. Si un passage est coupé, bruité ou incompréhensible, écris exactement [inaudible] à cet endroit.',
-    ].join(' ');
+    // Fast path for live continuous HTTP VAD streaming segments (single ultra-fast JSON call ~0.6-1.5s)
+    if (fastMode) {
+      const fastSystem = [
+        `Tu es un interprète médical en temps réel à Madagascar. Traduis fidèlement vers le ${targetLanguageLabel}.`,
+        langRuleText,
+        'RÈGLES : Écris exclusivement en alphabet latin (jamais de devanagari/arabe). Zéro invention, respecte négations et chronologie. Si c’est du bruit ou un silence sans parole intelligible, retourne {"rawTranscript":"","targetTranslation":"","detectedLanguage":"silence"}.',
+        'Retourne UNIQUEMENT un JSON valide : {"rawTranscript":"...","targetTranslation":"...","detectedLanguage":"mg|fr|en|mg/fr"}.',
+      ].join(' ');
+      const fastPrompt = [
+        motif ? `Motif : ${motif}` : '',
+        questionFr ? `Question : ${questionFr}` : '',
+        'Transcris exactement ce qui est dit dans cet extrait audio court et traduis-le immédiatement.',
+      ]
+        .filter(Boolean)
+        .join(' | ');
 
-    let candidateTranscript = '';
-    try {
-      const { response: transcribeResponse } = await generateWithFallbackModel(
+      const fastSchema = {
+        type: Type.OBJECT,
+        properties: {
+          rawTranscript: { type: Type.STRING },
+          targetTranslation: { type: Type.STRING },
+          detectedLanguage: { type: Type.STRING },
+        },
+        required: ['rawTranscript', 'targetTranslation', 'detectedLanguage'],
+      };
+
+      const { response: fastResp, modelUsed: fastModelUsed } = await generateWithFallbackModel(
         ai,
-        'gemini-3.5-transcribe',
+        'gemini-3.5-flash-lite',
         'gemini-3.8-flash',
         {
           contents: {
-            parts: [audioPart, { text: transcribePrompt }],
+            parts: [audioPart, { text: fastPrompt }],
+          },
+          config: {
+            systemInstruction: fastSystem,
+            responseMimeType: 'application/json',
+            responseSchema: fastSchema,
           },
         },
         { deterministic: true }
       );
-      const rawStep1 = (transcribeResponse.text || '').trim();
-      if (rawStep1 && !containsNonLatinScript(rawStep1)) {
-        candidateTranscript = rawStep1;
+
+      const fastParsed = safeParseModelJson<{
+        rawTranscript?: string;
+        targetTranslation?: string;
+        detectedLanguage?: string;
+      }>(fastResp.text);
+
+      const rawT = (fastParsed?.rawTranscript || '').trim();
+      const targetT = (fastParsed?.targetTranslation || rawT).trim();
+      if (!rawT || containsNonLatinScript(rawT)) {
+        return {
+          status: 200,
+          body: {
+            rawTranscript: '',
+            frenchTranslation: '',
+            targetTranslation: '',
+            clinicalSummaryFr: '',
+            detectedLanguage: 'silence',
+            segments: [],
+            ambiguities: [],
+            hasUncertainty: false,
+            model: fastModelUsed,
+          },
+        };
       }
-    } catch (step1Err) {
-      console.warn('[/api/gemini/transcribe] Step 1 ASR fallback vers écoute multimodale:', step1Err);
+      return {
+        status: 200,
+        body: {
+          rawTranscript: rawT,
+          detectedLanguage: fastParsed?.detectedLanguage || (preferredLanguage === 'auto' ? 'mg/fr' : preferredLanguage),
+          frenchTranslation: targetT,
+          targetTranslation: targetT,
+          targetLanguage,
+          clinicalSummaryFr: targetT,
+          segments: [],
+          ambiguities: [],
+          hasUncertainty: textHasUncertaintyMarker(rawT) || textHasUncertaintyMarker(targetT),
+          model: fastModelUsed,
+        },
+      };
     }
 
+    // Standard Mode 1: Single-pass direct multimodal transcription + structured translation (2x faster)
+    let candidateTranscript = '';
     const step2ContextPrompt = [
       `Contexte géographique : consultation hospitalière à Madagascar.`,
       langRuleText,
@@ -564,9 +652,7 @@ export async function executeGeminiTranscribe(
       questionMg ? `Question posée (MG) : ${questionMg}` : '',
       questionFr ? `Question posée (FR) : ${questionFr}` : '',
       MG_FR_CLINICAL_GLOSSARY,
-      candidateTranscript
-        ? `Pré-transcription brute de l'étape 1 (vérifier contre l'audio et segmenter fidèlement) : ${candidateTranscript}`
-        : `Aucune pré-transcription valide retenue à l'étape 1 : transcris directement depuis l'audio ci-joint en malgache (teny gasy) ou français (alphabet latin uniquement), puis traduis segment par segment.`,
+      'Écoute directement l’audio ci-joint : transcris fidèlement en alphabet latin (teny gasy / français) et traduis segment par segment.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -584,7 +670,7 @@ export async function executeGeminiTranscribe(
       '- [ambigu : sens A / sens B] : mot ou tournure pouvant avoir plusieurs significations cliniques distinctes.',
       '- [terme original : "..."] : expression locale sans équivalent exact (ex. tambavy, tromba, mosavy), conservée telle quelle entre crochets après une traduction littérale prudente.',
       'SORTIE JSON STRICTE :',
-      '1) correctedRawTranscript : transcription brute exacte en alphabet latin uniquement (corrigée d’après l’audio si l’étape 1 contenait une erreur de langue).',
+      '1) correctedRawTranscript : transcription brute exacte en alphabet latin uniquement.',
       '2) detectedLanguage : "mg", "fr", "en" ou "mg/fr".',
       `3) segments : découpage segment par segment (sourceSegment exactement tel que prononcé ↔ frenchSegment traduit fidèlement vers ${targetLanguageLabel} avec marqueurs si besoin, certainty parmi "clair" | "ambigu" | "inaudible" | "terme_local", note brève si ambigu/inaudible/terme_local).`,
       `4) frenchTranslation : assemblage fidèle des segments traduits vers ${targetLanguageLabel} (avec les marqueurs [inaudible] / [ambigu : ...] / [terme original : "..."]).`,
@@ -633,7 +719,7 @@ export async function executeGeminiTranscribe(
       const res = await generateWithFallbackModel(
         ai,
         translationModel,
-        'gemini-3.5-flash-lite',
+        'gemini-3.8-flash',
         {
           contents: {
             parts: [audioPart, { text: step2ContextPrompt }],
@@ -649,6 +735,30 @@ export async function executeGeminiTranscribe(
       translateResponse = res.response;
       modelUsed = res.modelUsed;
     } catch (multimodalErr) {
+      // Fallback via gemini-3.5-transcribe if direct multimodal JSON call failed
+      const transcribePrompt = [
+        'Transcription brute fidèle d’une consultation médicale à Madagascar en alphabet latin uniquement.',
+        langRuleText,
+      ].join(' ');
+      try {
+        const { response: transcribeResponse } = await generateWithFallbackModel(
+          ai,
+          'gemini-3.5-transcribe',
+          'gemini-3.8-flash',
+          {
+            contents: {
+              parts: [audioPart, { text: transcribePrompt }],
+            },
+          },
+          { deterministic: true }
+        );
+        const rawStep1 = (transcribeResponse.text || '').trim();
+        if (rawStep1 && !containsNonLatinScript(rawStep1)) {
+          candidateTranscript = rawStep1;
+        }
+      } catch {
+        throw multimodalErr;
+      }
       if (!candidateTranscript) {
         throw multimodalErr;
       }
@@ -657,7 +767,7 @@ export async function executeGeminiTranscribe(
         translationModel,
         'gemini-3.5-flash-lite',
         {
-          contents: step2ContextPrompt,
+          contents: `${step2ContextPrompt}\n\nTranscription brute :\n${candidateTranscript}`,
           config: {
             systemInstruction: step2SystemInstruction,
             responseMimeType: 'application/json',

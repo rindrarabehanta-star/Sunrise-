@@ -327,6 +327,7 @@ export interface LiveStreamControllerOptions {
   onInterimInput: (text: string) => void;
   onInputTranscript: (text: string) => void;
   onOutputTranscript: (text: string) => void;
+  onTurnComplete?: () => void;
   onHttpSegmentReady?: (wavBlob: Blob, durationSec: number) => Promise<void>;
   onError?: (msg: string) => void;
 }
@@ -359,10 +360,10 @@ export class LiveAudioTranslationSession {
   // VAD state (100 ms frames @ 16 kHz = 1600 samples)
   private pcmAccumulator: number[] = [];
   private preRollRing: Float32Array[] = [];
-  private readonly preRollMaxFrames = 3; // ~300 ms pre-roll
+  private readonly preRollMaxFrames = 4; // ~400 ms pre-roll
   private vadHangoverFrames = 0;
   private readonly vadHangoverMaxFrames = 3; // ~300 ms post-speech margin
-  private noiseFloorRms = 0.008;
+  private noiseFloorRms = 0.004;
   private isSpeaking = false;
 
   // HTTP VAD utterance accumulator (used seamlessly when wsFailedPermanently)
@@ -385,6 +386,13 @@ export class LiveAudioTranslationSession {
 
   public setVoiceOutput(enabled: boolean): void {
     this.opts.voiceOutput = enabled;
+    if (this.ws && this.wsReady && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'setVoiceOutput', voiceOutput: enabled }));
+      } catch {
+        // ignore
+      }
+    }
   }
 
   public async start(): Promise<void> {
@@ -494,9 +502,9 @@ export class LiveAudioTranslationSession {
 
     // Adaptive noise floor update when below threshold
     if (!this.isSpeaking) {
-      this.noiseFloorRms = this.noiseFloorRms * 0.92 + Math.min(rms, 0.04) * 0.08;
+      this.noiseFloorRms = this.noiseFloorRms * 0.92 + Math.min(rms, 0.015) * 0.08;
     }
-    const speechThreshold = Math.max(0.011, this.noiseFloorRms * 2.4);
+    const speechThreshold = Math.max(0.0045, this.noiseFloorRms * 1.85);
     const hasSpeechNow = rms >= speechThreshold;
 
     let transmitNow = false;
@@ -505,7 +513,7 @@ export class LiveAudioTranslationSession {
         // Entering speech: flush pre-roll frames first so word beginnings aren't cut!
         this.isSpeaking = true;
         for (const preFrame of this.preRollRing) {
-          this.dispatchVadFrame(preFrame);
+          this.dispatchVadFrame(preFrame, true);
         }
         this.preRollRing = [];
       }
@@ -526,11 +534,29 @@ export class LiveAudioTranslationSession {
       this.opts.onLevel(level01, Math.round(db), this.isSpeaking || transmitNow);
     }
 
+    // In WebSocket Live mode, stream continuous 100 ms PCM frames (including attenuated silence tail)
+    // so Gemini Live's server-side VAD detects end-of-utterance immediately!
+    if (this.ws && this.wsReady && this.ws.readyState === WebSocket.OPEN) {
+      if (transmitNow) {
+        this.sendWsPcmFrame(frame);
+        zeroFloat32Buffer(frame);
+      } else {
+        const quiet = new Float32Array(frame.length);
+        for (let i = 0; i < frame.length; i += 1) {
+          quiet[i] = frame[i] * 0.15;
+        }
+        this.sendWsPcmFrame(quiet);
+        zeroFloat32Buffer(quiet);
+        zeroFloat32Buffer(frame);
+      }
+      return;
+    }
+
     if (transmitNow) {
-      this.dispatchVadFrame(frame);
+      this.dispatchVadFrame(frame, false);
       this.httpSilenceFrames = 0;
     } else {
-      // Keep sliding pre-roll buffer (last ~300 ms)
+      // Keep sliding pre-roll buffer (last ~400 ms)
       this.preRollRing.push(frame);
       if (this.preRollRing.length > this.preRollMaxFrames) {
         const dropped = this.preRollRing.shift();
@@ -538,32 +564,39 @@ export class LiveAudioTranslationSession {
       }
       if (this.wsFailedPermanently && this.httpSpeechChunks.length > 0) {
         this.httpSilenceFrames += 1;
-        // Flush utterance to HTTP ASR after 600 ms of silence
-        if (this.httpSilenceFrames >= 6) {
+        // Flush utterance to fast HTTP ASR after 400 ms of silence
+        if (this.httpSilenceFrames >= 4) {
           this.flushHttpUtterance();
         }
       }
     }
   }
 
-  private dispatchVadFrame(frame: Float32Array): void {
+  private sendWsPcmFrame(frame: Float32Array): void {
+    if (!this.ws || !this.wsReady || this.ws.readyState !== WebSocket.OPEN) return;
+    const b64 = encodeFloat32ChunkToPcm16Base64(frame);
+    try {
+      this.ws.send(JSON.stringify({ type: 'audio', data: b64 }));
+    } catch {
+      // ignore transient send error
+    }
+  }
+
+  private dispatchVadFrame(frame: Float32Array, fromPreRoll: boolean): void {
     // WebSocket Live streaming path
     if (this.ws && this.wsReady && this.ws.readyState === WebSocket.OPEN) {
-      const b64 = encodeFloat32ChunkToPcm16Base64(frame);
-      try {
-        this.ws.send(JSON.stringify({ type: 'audio', data: b64 }));
-      } catch {
-        // ignore transient send error
-      }
+      this.sendWsPcmFrame(frame);
+      if (fromPreRoll) zeroFloat32Buffer(frame);
       return;
     }
 
     // Continuous HTTP VAD utterance streaming fallback path (Vercel / WS unavailable)
     if (this.wsFailedPermanently) {
       this.httpSpeechChunks.push(new Float32Array(frame));
+      if (fromPreRoll) zeroFloat32Buffer(frame);
       const totalSamples = this.httpSpeechChunks.reduce((acc, c) => acc + c.length, 0);
-      // Max ~6 seconds per streaming utterance for low perceived latency
-      if (totalSamples >= TARGET_SAMPLE_RATE * 6) {
+      // Max ~3.5 seconds per streaming utterance for responsive near-real-time output
+      if (totalSamples >= TARGET_SAMPLE_RATE * 3.5) {
         this.flushHttpUtterance();
       }
     }
@@ -584,7 +617,7 @@ export class LiveAudioTranslationSession {
     }
 
     const totalSamples = chunks.reduce((acc, c) => acc + c.length, 0);
-    if (totalSamples < TARGET_SAMPLE_RATE * 0.45) {
+    if (totalSamples < TARGET_SAMPLE_RATE * 0.35) {
       chunks.forEach(zeroFloat32Buffer);
       return;
     }
@@ -601,6 +634,8 @@ export class LiveAudioTranslationSession {
     const wavBlob = encodeMonoFloat32ToWavBlob(merged, TARGET_SAMPLE_RATE);
     zeroFloat32Buffer(merged);
     const durationSec = Math.max(1, Math.round(totalSamples / TARGET_SAMPLE_RATE));
+
+    this.opts.onInterimInput('Parole capturée — traduction en cours...');
 
     const cb = this.opts.onHttpSegmentReady;
     this.httpQueue = this.httpQueue.then(async () => {
@@ -635,6 +670,15 @@ export class LiveAudioTranslationSession {
       this.wsReady = false;
 
       let opened = false;
+      let readyTimeout: ReturnType<typeof setTimeout> | null = null;
+      const clearTimeouts = () => {
+        clearTimeout(connectTimeout);
+        if (readyTimeout) {
+          clearTimeout(readyTimeout);
+          readyTimeout = null;
+        }
+      };
+
       const connectTimeout = setTimeout(() => {
         if (!opened && !this.stopped) {
           try {
@@ -644,7 +688,7 @@ export class LiveAudioTranslationSession {
           }
           this.switchToHttpVadFallback('Délai WebSocket dépassé — bascule automatique en continu HTTPS.');
         }
-      }, 4500);
+      }, 4000);
 
       ws.onopen = () => {
         opened = true;
@@ -653,6 +697,11 @@ export class LiveAudioTranslationSession {
           ws.close();
           return;
         }
+        readyTimeout = setTimeout(() => {
+          if (!this.wsReady && !this.stopped && !this.wsFailedPermanently) {
+            this.switchToHttpVadFallback('Initialisation Live lente — bascule automatique en continu HTTPS rapide.');
+          }
+        }, 4500);
         ws.send(
           JSON.stringify({
             type: 'init',
@@ -683,8 +732,14 @@ export class LiveAudioTranslationSession {
 
         const type = String(msg.type || '');
         if (type === 'ready') {
+          clearTimeouts();
           this.wsReady = true;
           this.wsReconnectAttempts = 0;
+          for (const preFrame of this.preRollRing) {
+            this.sendWsPcmFrame(preFrame);
+            zeroFloat32Buffer(preFrame);
+          }
+          this.preRollRing = [];
           this.setStatus('live_ws', 'En direct (streaming temps réel)');
         } else if (type === 'interimInput' && typeof msg.text === 'string') {
           this.opts.onInterimInput(msg.text);
@@ -692,6 +747,8 @@ export class LiveAudioTranslationSession {
           this.opts.onInputTranscript(msg.text);
         } else if (type === 'outputTranscript' && typeof msg.text === 'string') {
           this.opts.onOutputTranscript(msg.text);
+        } else if (type === 'turnComplete') {
+          this.opts.onTurnComplete?.();
         } else if (type === 'audio' && typeof msg.data === 'string') {
           if (this.opts.voiceOutput) {
             void this.playPcm24kBase64(msg.data);
@@ -699,6 +756,7 @@ export class LiveAudioTranslationSession {
         } else if (type === 'interrupted') {
           this.resetPlaybackQueue();
         } else if (type === 'error' || type === 'closed') {
+          clearTimeouts();
           const text = typeof msg.message === 'string' ? msg.message : 'Session interrompue';
           if (msg.fallbackSuggested) {
             this.switchToHttpVadFallback(text);
@@ -709,11 +767,11 @@ export class LiveAudioTranslationSession {
       };
 
       ws.onerror = () => {
-        clearTimeout(connectTimeout);
+        clearTimeouts();
       };
 
       ws.onclose = () => {
-        clearTimeout(connectTimeout);
+        clearTimeouts();
         this.wsReady = false;
         if (this.pingTimer) {
           clearInterval(this.pingTimer);

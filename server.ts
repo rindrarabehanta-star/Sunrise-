@@ -1,4 +1,4 @@
-import { type GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { type GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
@@ -27,12 +27,17 @@ const __dirname = path.dirname(__filename);
 
 type LiveSessionHandle = Awaited<ReturnType<GoogleGenAI['live']['connect']>>;
 
-function mapLiveTargetLanguageCode(raw: unknown): string {
+function mapLiveTargetLanguageCode(raw: unknown): 'fr' | 'mg' | 'en' {
   const code = typeof raw === 'string' ? raw.trim().toLowerCase() : 'fr';
   if (code === 'en' || code === 'en-us') return 'en';
   if (code === 'mg' || code === 'mg-mg') return 'mg';
-  if (code === 'es' || code === 'es-es') return 'es';
   return 'fr';
+}
+
+function getLiveTargetLanguageLabel(code: 'fr' | 'mg' | 'en'): string {
+  if (code === 'mg') return 'malgache (teny gasy, écriture en alphabet latin uniquement)';
+  if (code === 'en') return 'anglais médical clair';
+  return 'français médical clair';
 }
 
 function attachLiveWebSocketServer(httpServer: http.Server): void {
@@ -156,37 +161,19 @@ function attachLiveWebSocketServer(httpServer: http.Server): void {
         const sourceLang = typeof msg.sourceLang === 'string' ? msg.sourceLang.trim().toLowerCase() : 'auto';
         const targetLang = mapLiveTargetLanguageCode(msg.targetLang);
         voiceOutputEnabled = Boolean(msg.voiceOutput);
-        const liveModel =
-          mode === 'transcribe' ? 'gemini-3.5-transcribe-live' : 'gemini-4-live-translate';
+        const involvesMalagasy =
+          sourceLang === 'mg' || sourceLang === 'auto' || targetLang === 'mg';
 
-        try {
-          const liveConfig =
-            mode === 'transcribe'
-              ? {
-                  responseModalities: [Modality.TEXT],
-                  inputAudioTranscription: {
-                    languageCodes:
-                      sourceLang && sourceLang !== 'auto'
-                        ? [sourceLang]
-                        : [],
-                  },
-                }
-              : {
-                  responseModalities: [Modality.AUDIO],
-                  inputAudioTranscription: {},
-                  outputAudioTranscription: {},
-                  translationConfig: {
-                    targetLanguageCode: targetLang,
-                    echoTargetLanguage: false,
-                  },
-                };
-
-          liveSession = await authRes.liveAi.live.connect({
-            model: liveModel,
-            config: liveConfig,
+        const connectGeminiLive = async (
+          modelName: string,
+          configObj: Record<string, unknown>
+        ) => {
+          return authRes.liveAi.live.connect({
+            model: modelName,
+            config: configObj,
             callbacks: {
               onopen: () => {
-                sendSafe({ type: 'ready', model: liveModel, mode, targetLang });
+                sendSafe({ type: 'ready', model: modelName, mode, targetLang });
               },
               onmessage: (serverMsg: LiveServerMessage) => {
                 const content = serverMsg.serverContent;
@@ -250,6 +237,49 @@ function attachLiveWebSocketServer(httpServer: http.Server): void {
               },
             },
           });
+        };
+
+        try {
+          if (mode === 'transcribe') {
+            liveSession = await connectGeminiLive('gemini-3.5-transcribe-live', {
+              responseModalities: [Modality.TEXT],
+              inputAudioTranscription: {
+                languageCodes:
+                  sourceLang && sourceLang !== 'auto' ? [sourceLang] : [],
+              },
+            });
+          } else {
+            const targetLabel = getLiveTargetLanguageLabel(targetLang);
+            const unifiedLiveConfig = {
+              responseModalities: [Modality.AUDIO],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              systemInstruction: [
+                `Tu es un interprète médical simultané instantané (malgache teny gasy, français, anglais).`,
+                `Traduis IMMÉDIATEMENT chaque phrase prononcée en ${targetLabel}.`,
+                `RÈGLES : Zéro bavardage, zéro commentaire, zéro question en retour ; énonce uniquement la traduction directe fidèle (conserve négations, durées et chiffres ; n'invente rien).`,
+              ].join(' '),
+            };
+
+            if (involvesMalagasy) {
+              liveSession = await connectGeminiLive('gemini-4-live', unifiedLiveConfig);
+            } else {
+              try {
+                liveSession = await connectGeminiLive('gemini-4-live-translate', {
+                  responseModalities: [Modality.AUDIO],
+                  inputAudioTranscription: {},
+                  outputAudioTranscription: {},
+                  translationConfig: {
+                    targetLanguageCode: targetLang,
+                    echoTargetLanguage: false,
+                  },
+                });
+              } catch {
+                liveSession = await connectGeminiLive('gemini-4-live', unifiedLiveConfig);
+              }
+            }
+          }
         } catch (err: unknown) {
           sendSafe({
             type: 'error',
@@ -263,6 +293,11 @@ function attachLiveWebSocketServer(httpServer: http.Server): void {
             // ignore
           }
         }
+        return;
+      }
+
+      if (msgType === 'setVoiceOutput') {
+        voiceOutputEnabled = Boolean(msg.voiceOutput);
         return;
       }
 

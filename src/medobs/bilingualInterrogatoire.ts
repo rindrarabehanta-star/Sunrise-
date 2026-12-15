@@ -1554,6 +1554,7 @@ async function transcribeBlobViaGroq(
 async function transcribePreprocessedBlob(params: {
   blob: Blob;
   questionId?: string;
+  fastMode?: boolean;
   onRetryAttempt?: (attempt: number, total: number) => void;
 }): Promise<{
   rawTranscript: string;
@@ -1609,6 +1610,7 @@ async function transcribePreprocessedBlob(params: {
         sourceLanguage: runtime.voiceLanguageMode,
         targetLanguage: runtime.voiceTargetLanguage,
         model: getSelectedGeminiModel(),
+        fastMode: Boolean(params.fastMode),
       }),
     },
     params.onRetryAttempt
@@ -1629,7 +1631,7 @@ async function transcribePreprocessedBlob(params: {
   const frenchTranslation =
     normalizeText(data.targetTranslation) || normalizeText(data.frenchTranslation) || rawTranscript;
   const clinicalSummaryFr = normalizeText(data.clinicalSummaryFr) || frenchTranslation;
-  if (!rawTranscript && !frenchTranslation) {
+  if (!rawTranscript && !frenchTranslation && !params.fastMode) {
     throw new Error('Réponse JSON vide reçue du serveur de transcription.');
   }
 
@@ -1717,20 +1719,45 @@ async function transcribeCaptureViaServer(capture: EphemeralVoiceCapture): Promi
   renderBilingualInterrogatoire();
 }
 
+function appendStreamingLiveChunk(lines: string[], rawChunk: string): void {
+  if (!rawChunk) return;
+  if (lines.length === 0) {
+    lines.push(rawChunk.trimStart());
+    return;
+  }
+  const idx = lines.length - 1;
+  lines[idx] = `${lines[idx]}${rawChunk}`;
+}
+
+function finalizeStreamingTurnSlot(lines: string[]): void {
+  if (lines.length > 0 && lines[lines.length - 1].trim()) {
+    lines[lines.length - 1] = lines[lines.length - 1].trim();
+    lines.push('');
+  }
+}
+
+function formatLiveLinesText(lines: string[]): string {
+  return lines
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
 function updateLiveTranscriptPanelsDom(): void {
   const srcEl = $('bilingual-live-source-text');
   if (srcEl) {
+    const baseText = formatLiveLinesText(voiceBuffer.liveSourceLines);
     const combined = [
-      ...voiceBuffer.liveSourceLines,
+      baseText,
       voiceBuffer.liveInterimInput ? `... ${voiceBuffer.liveInterimInput}` : '',
     ]
       .filter(Boolean)
-      .join(' ');
+      .join('\n');
     srcEl.textContent = combined || 'En attente de parole (détection vocale VAD active)...';
   }
   const tgtEl = $('bilingual-live-target-text');
   if (tgtEl) {
-    const translated = voiceBuffer.liveTranslatedLines.join(' ');
+    const translated = formatLiveLinesText(voiceBuffer.liveTranslatedLines);
     tgtEl.textContent = translated || 'La traduction progressive apparaîtra ici au fil de la parole...';
   }
 }
@@ -1786,16 +1813,20 @@ async function startLiveTranslationSession(): Promise<void> {
       updateLiveTranscriptPanelsDom();
     },
     onInputTranscript: (text) => {
-      const clean = text.trim();
-      if (!clean) return;
+      if (!text) return;
       voiceBuffer.liveInterimInput = '';
-      voiceBuffer.liveSourceLines.push(clean);
+      appendStreamingLiveChunk(voiceBuffer.liveSourceLines, text);
       updateLiveTranscriptPanelsDom();
     },
     onOutputTranscript: (text) => {
-      const clean = text.trim();
-      if (!clean) return;
-      voiceBuffer.liveTranslatedLines.push(clean);
+      if (!text) return;
+      voiceBuffer.liveInterimInput = '';
+      appendStreamingLiveChunk(voiceBuffer.liveTranslatedLines, text);
+      updateLiveTranscriptPanelsDom();
+    },
+    onTurnComplete: () => {
+      finalizeStreamingTurnSlot(voiceBuffer.liveSourceLines);
+      finalizeStreamingTurnSlot(voiceBuffer.liveTranslatedLines);
       updateLiveTranscriptPanelsDom();
     },
     onHttpSegmentReady: async (wavBlob) => {
@@ -1803,13 +1834,19 @@ async function startLiveTranslationSession(): Promise<void> {
         const res = await transcribePreprocessedBlob({
           blob: wavBlob,
           questionId: runtime.selectedQuestionId || undefined,
+          fastMode: true,
         });
+        voiceBuffer.liveInterimInput = '';
         if (res.rawTranscript) {
-          voiceBuffer.liveSourceLines.push(res.rawTranscript);
+          finalizeStreamingTurnSlot(voiceBuffer.liveSourceLines);
+          appendStreamingLiveChunk(voiceBuffer.liveSourceLines, res.rawTranscript);
+          finalizeStreamingTurnSlot(voiceBuffer.liveSourceLines);
         }
         const outText = res.frenchTranslation || res.clinicalSummaryFr || res.rawTranscript;
         if (outText) {
-          voiceBuffer.liveTranslatedLines.push(outText);
+          finalizeStreamingTurnSlot(voiceBuffer.liveTranslatedLines);
+          appendStreamingLiveChunk(voiceBuffer.liveTranslatedLines, outText);
+          finalizeStreamingTurnSlot(voiceBuffer.liveTranslatedLines);
           if (runtime.liveVoiceOutput) {
             void speakTranslatedTextWithFallback({
               text: outText,
@@ -1821,12 +1858,14 @@ async function startLiveTranslationSession(): Promise<void> {
         voiceBuffer.liveLastError = '';
         updateLiveTranscriptPanelsDom();
       } catch (err: unknown) {
+        voiceBuffer.liveInterimInput = '';
         voiceBuffer.liveLastError =
           err instanceof Error ? err.message : 'Erreur sur un segment continu.';
         renderBilingualInterrogatoire();
       }
     },
     onError: (msg) => {
+      voiceBuffer.liveInterimInput = '';
       voiceBuffer.liveLastError = msg;
       renderBilingualInterrogatoire();
     },
@@ -1851,8 +1890,8 @@ async function startLiveTranslationSession(): Promise<void> {
 }
 
 function acceptLiveTranslationToDraft(): void {
-  const outText = voiceBuffer.liveTranslatedLines.join(' ').trim();
-  const srcText = voiceBuffer.liveSourceLines.join(' ').trim();
+  const outText = formatLiveLinesText(voiceBuffer.liveTranslatedLines);
+  const srcText = formatLiveLinesText(voiceBuffer.liveSourceLines);
   const finalText = outText || srcText;
   if (!finalText) {
     showToast('Aucune traduction temps réel à insérer');
@@ -3412,12 +3451,12 @@ export function renderBilingualInterrogatoire(): void {
   const liveIsRunning = Boolean(voiceBuffer.liveSession);
   const vumeterActive = voiceBuffer.isRecording || liveIsRunning;
   const liveSrcPreview = [
-    ...voiceBuffer.liveSourceLines,
+    formatLiveLinesText(voiceBuffer.liveSourceLines),
     voiceBuffer.liveInterimInput ? `... ${voiceBuffer.liveInterimInput}` : '',
   ]
     .filter(Boolean)
-    .join(' ');
-  const liveTgtPreview = voiceBuffer.liveTranslatedLines.join(' ');
+    .join('\n');
+  const liveTgtPreview = formatLiveLinesText(voiceBuffer.liveTranslatedLines);
 
   const voiceTabHtml = `
     <div class="space-y-3 text-xs">
@@ -4563,8 +4602,8 @@ function bindBilingualContainerEvents(container: HTMLElement): void {
         acceptLiveTranslationToDraft();
       } else if (action === 'live-triage') {
         const text =
-          voiceBuffer.liveTranslatedLines.join(' ').trim() ||
-          voiceBuffer.liveSourceLines.join(' ').trim();
+          formatLiveLinesText(voiceBuffer.liveTranslatedLines) ||
+          formatLiveLinesText(voiceBuffer.liveSourceLines);
         if (!text) {
           showToast('Aucune traduction temps réel à trier');
           return;
